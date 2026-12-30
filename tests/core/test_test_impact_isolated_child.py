@@ -1,0 +1,269 @@
+"""A child Python that can run nothing but its own script -- started isolated and without `site`
+(`python -I -S script.py`), the script importing only the standard library -- never measures itself,
+but what it can run is known: the whole script, credited to the test that started it. Such a child
+started by a session fixture (a watchdog beside an embedded database) used to leave every test using
+the fixture marked "starts processes whose coverage wasn't recorded", run on every change. Real
+pytest runs in a temp project."""
+
+from __future__ import annotations
+
+import json
+import sys
+import textwrap
+
+import git
+import pytest
+from click.testing import CliRunner
+
+from auryn import cli
+from auryn.core import child_coverage, ingest, test_collect, test_impact
+from auryn.core.graph_client import GraphWriter
+
+LIB = """\
+def a():
+    return 1
+
+
+def b():
+    return 2
+
+
+def plain():
+    return 3
+"""
+
+# what a session fixture starts beside the suite, alive until the suite ends: standard library only
+WATCH = """\
+import os
+import sys
+
+
+def beat():
+    return os.getpid()
+
+
+def main():
+    beat()
+    sys.stdin.read()  # until its owner is gone
+
+
+if __name__ == "__main__":
+    main()
+"""
+
+# isolated too, but it puts the project back on its import path: what it runs is not known
+LOADER = """\
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from pkg import lib
+
+lib.plain()
+"""
+
+CONFTEST = """\
+import os
+import subprocess
+import sys
+
+import pytest
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+@pytest.fixture(scope="session")
+def watched():
+    p = subprocess.Popen([sys.executable, "-I", "-S", os.path.join(HERE, "pkg", "watch.py")], stdin=subprocess.PIPE)
+    yield p
+    p.stdin.close()
+    p.wait()
+"""
+
+TESTS = """\
+import os
+import subprocess
+import sys
+
+from pkg import lib
+
+HERE = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def test_a(watched):
+    assert lib.a() == 1
+
+
+def test_b(watched):
+    assert lib.b() == 2
+
+
+def test_loader():
+    subprocess.run([sys.executable, "-I", "-S", os.path.join(HERE, "pkg", "loader.py")], check=True)
+
+
+def test_plain():
+    assert lib.plain() == 3
+"""
+
+T = "tests/test_watched.py::"
+UNRECORDED = "starts processes whose coverage wasn't recorded"
+
+
+def _project(tmp_path):
+    root = tmp_path / "proj"
+    for rel, text in {"pytest.ini": "[pytest]\n", "pkg/__init__.py": "", "pkg/lib.py": LIB, "pkg/watch.py": WATCH,
+                      "pkg/loader.py": LOADER, "tests/__init__.py": "", "tests/conftest.py": CONFTEST,
+                      "tests/test_watched.py": TESTS}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(textwrap.dedent(text))
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    return root, repo
+
+
+def _commit(repo, msg):
+    repo.git.add(A=True)
+    repo.index.commit(msg, author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    return repo.head.commit.hexsha
+
+
+def _run(root):
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(root), runner, out, False, lambda m: None)
+    assert not out.errors and not out.failed, (out.errors, out.failed)
+    return out
+
+
+@pytest.fixture(scope="module")
+def collected(tmp_path_factory):
+    pytest.importorskip("pytest_cov")
+    return _run(_project(tmp_path_factory.mktemp("isolated"))[0])
+
+
+def test_only_the_test_whose_child_may_run_unknown_code_is_marked(collected):
+    # test_a and test_b share the fixture's isolated child: its code is the script's, known
+    assert collected.unrecorded == [T + "test_loader"]
+
+
+def test_an_isolated_childs_script_is_credited_to_the_tests_using_its_fixture(collected):
+    for test in ("test_a", "test_b"):
+        watch = collected.coverage[T + test].get("pkg/watch.py", set())
+        assert {6, 10, 11} <= watch, (test, watch)  # beat's body, main's body
+    assert "pkg/watch.py" not in collected.coverage[T + "test_plain"]
+    assert "pkg/watch.py" not in collected.everywhere
+
+
+def test_a_change_selects_by_what_the_isolated_child_runs(monkeypatch, graph, tmp_path):
+    pytest.importorskip("pytest_cov")
+    root, repo = _project(tmp_path)
+    base = _commit(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    out = _run(root)
+    test_impact.mark_tests(graph, out.listed, str(root), unmark=True)
+    test_impact.ingest_coverage(graph, out.coverage, everywhere=out.everywhere, complete=True,
+                                unmeasured=out.unmeasured, measured=out.measured, unrecorded=out.unrecorded)
+    assert test_impact.unrecorded_children(graph) == [T + "test_loader"]
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+
+    def tests_for(path, old, new):
+        f = root / path
+        f.write_text(f.read_text().replace(old, new))
+        head = _commit(repo, f"{old} -> {new}")
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+        repo.git.reset("--hard", base)
+        assert res.exit_code == 0, res.output
+        sel = json.loads(res.stdout)
+        assert not sel["run_all"], sel["run_all"]
+        assert sel["tests"].get(T + "test_loader") == [UNRECORDED]
+        return set(sel["tests"]) - {T + "test_loader"}
+
+    # the fixture's users no longer run on every change: each by its own code
+    assert tests_for("pkg/lib.py", "return 1", "return 11") == {T + "test_a"}
+    assert tests_for("pkg/lib.py", "return 2", "return 22") == {T + "test_b"}
+    # a change to the script the isolated child runs selects every test whose fixture started it
+    assert tests_for("pkg/watch.py", "return os.getpid()", "return os.getppid()") == {T + "test_a", T + "test_b"}
+
+
+@pytest.mark.parametrize("argv, script", [
+    (["-I", "-S", "{s}"], True),
+    (["-IS", "{s}", "arg"], True),
+    (["-SI", "-u", "{s}"], True),
+    (["-X", "dev", "-W", "ignore", "-I", "-S", "{s}"], True),
+    (["-Xdev", "-I", "-S", "--", "{s}"], True),
+    (["-I", "{s}"], False),            # site-packages: the project, installed, is importable
+    (["-S", "{s}"], False),            # the script's folder and $PYTHONPATH are on the import path
+    (["-E", "-s", "-S", "{s}"], False),  # the script's folder still is (no -P)
+    (["-I", "-S", "-c", "pass"], False),
+    (["-I", "-S", "-m", "json.tool"], False),
+    (["-I", "-S", "-i", "{s}"], False),
+    (["-I", "-S", "--check-hash-based-pycs", "always", "{s}"], False),
+    (["-I", "-S"], False),
+])
+def test_what_counts_as_an_isolated_script_run(tmp_path, argv, script):
+    s = tmp_path / "w.py"
+    s.write_text(WATCH)
+    got = child_coverage.isolated_script([sys.executable, *(a.replace("{s}", str(s)) for a in argv)])
+    assert (got is not None) == script, got
+    if script:
+        assert got == (str(s.resolve()), WATCH.count("\n"))
+
+
+def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
+    (tmp_path / "w.py").write_text(WATCH)
+    assert child_coverage.isolated_script([sys.executable, "-I", "-S", "w.py"], cwd=str(tmp_path)) is not None
+    assert child_coverage.isolated_script([sys.executable, "-I", "-S", "w.py"], cwd=str(tmp_path / "x")) is None
+    assert child_coverage.isolated_script(f"{sys.executable} -I -S w.py") is None  # one string: not parsed
+    assert child_coverage.isolated_script([sys.executable, "-I", "-S", "w.py"], cwd=str(tmp_path), shell=True) is None
+
+
+@pytest.mark.skipif(not hasattr(sys, "stdlib_module_names"), reason="the standard library's names: Python 3.10+")
+@pytest.mark.parametrize("source, contained", [
+    (WATCH, True),
+    ("from __future__ import annotations\nimport os.path, json\nfrom collections import abc\n", True),
+    ("getattr(object, 'x', None)\n", True),
+    (LOADER, False),                                  # sys.path
+    ("import sys\nsys.meta_path.append(None)\n", False),
+    ("from sys import path\npath.append('x')\n", False),
+    ("from sys import *\n", False),
+    ("import pkg\n", False),                          # not the standard library's
+    ("from . import x\n", False),
+    ("import importlib\nimportlib.import_module('x')\n", False),
+    ("import runpy\nrunpy.run_path('x.py')\n", False),
+    ("from importlib import util\n", False),
+    ("import site\nsite.main()\n", False),
+    ("exec(open('x.py').read())\n", False),
+    ("eval('1')\n", False),
+    ("__import__('os')\n", False),
+    ("import builtins\nbuiltins.exec('pass')\n", False),
+    ("import sys\ngetattr(sys, 'pa' + 'th')\n", False),
+    ("def f(:\n", False),                             # not Python
+    ("import sys as s\ns.path.append('x')\n", False),  # sys.path under another name
+    ("import os\nos = __import__('sys')\n", False),
+    ("import os\nos.path.join('a')\nfrom os import path\n", True),
+    ("x: 'subprocess.Popen'\nimport subprocess\ny: subprocess.Popen | None = None\n", True),
+    # what it starts: a program that isn't Python, or itself isolated (what it runs is credited)
+    ("import subprocess\nsubprocess.run(['ps', '-p', '1'], capture_output=True)\n", True),
+    ("import subprocess, sys\nsubprocess.Popen([sys.executable, '-I', '-S', __file__, 'x'])\n", True),
+    ("import subprocess, sys\nsubprocess.Popen([sys.executable, '-I', __file__])\n", False),
+    ("import subprocess, sys\nsubprocess.run([sys.executable, '-c', 'pass'])\n", False),
+    ("import subprocess\nsubprocess.run(['python3', 'x.py'])\n", False),
+    ("import subprocess\nsubprocess.run('python3 x.py', shell=True)\n", False),
+    ("import subprocess\nsubprocess.run(['ps'], executable='/usr/bin/python3')\n", False),
+    ("import subprocess, sys\nsubprocess.run(sys.argv[1:])\n", False),
+    ("import subprocess\nrun = subprocess.run\n", False),
+    ("from subprocess import run\n", False),
+    ("import os\nos.system('python3 x.py')\n", False),
+    ("import os\nos.execv('/bin/sh', ['sh'])\n", False),
+    ("import os, sys\nos.posix_spawn(sys.executable, [], {})\n", False),
+    ("import multiprocessing\n", False),
+    ("from concurrent import futures\n", False),
+    ("import sys\nprint(sys.executable)\n", False),
+])
+def test_what_counts_as_a_self_contained_script(tmp_path, source, contained):
+    s = tmp_path / "w.py"
+    s.write_text(source)
+    assert (child_coverage._self_contained(str(s)) is not None) == contained
