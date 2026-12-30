@@ -5356,7 +5356,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             for sp in spans.get(f, ()):
                 near = min(by_name.get(sp.name, ()), key=lambda b: abs(b.head - sp.lo), default=None)
                 sig = "".join(_decl_context(got[0], f).code[sp.lo - 1:sp.hi]) if got else "{"
-                if "{" not in sig and (near is None or sig.rstrip().endswith(";")):
+                if "{" not in sig and (near is None or (sig.rstrip().endswith(";") and re.search(
+                        rf"\bfn\s+{re.escape(sp.name)}\b", sig))):
                     continue  # (a trait's function with no body, `fn f(..);`: a declaration, which no test runs)
                 count[sp.name] += 1
                 where[sp.id] = (near.head, near.close) if near is not None else (sp.lo, sp.hi)
@@ -5430,7 +5431,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                         # module's or a function's binding no code reads is no one's)
                     elif not named or any(trait.search(code_p[k - 1]) for k in named) or (
                             (scope, name) not in added and lang.may_be_trait(name)
-                            and not any(known_type.search(t[0]) for t in texts.values())):
+                            and not any(known_type.search("\n".join(_decl_context(t[0], g).code))
+                                        for g, t in texts.items())):
                         # (a trait rebound, or what may be one -- not a type the project declares:
                         # code calling its methods names it nowhere, wherever else code does)
                         scoped.append((a, z, None))
@@ -5590,14 +5592,21 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.add([r for r in tids or () if live(r)], why)
         # a reader no test is credited with, inside another function: a recording that measured no
         # inner function credits its lines to the one around it
-        around = sorted({i for r in readers if r.id not in covered for i in outer.get(r.id, {})})
-        for rows in _chunks(around, 500):
-            for (tids,) in graph.ro_query(f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
-                                          "RETURN DISTINCT t.test_ids", {"ids": rows}).result_set:
-                sel.add([r for r in tids or () if live(r)], f"{why} (around the function naming it)")
+        # (as _changed_inside: every test credited with one the order check flagged, and each of the
+        # others' tests whose recording didn't measure the reader apart)
+        around = sorted({i for r in readers for i in outer.get(r.id, {})})
+        flagged = {i for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (f:Entity {id: id}) WHERE "
+                                              "f._order_dependent = true OR f._order_scope IS NOT NULL RETURN f.id", around)}
+        for r in readers:
+            for i in outer.get(r.id, {}):
+                every = r.id not in covered or i in flagged
+                for (tids,) in graph.ro_query(
+                        f"MATCH (t)-[c:{COVERS}]->(:Entity {{id: $id}}) WHERE $every OR c._inner IS NULL "
+                        "OR NOT $name IN c._inner RETURN t.test_ids", {"id": i, "every": every, "name": r.name}).result_set:
+                    sel.add([x for x in tids or () if live(x)], f"{why} (around the function naming it)")
         # what the readers compute may reach other tests: a shared setup's, code run once per process
-        # (the order check's flags, as for a changed function)
-        shared = shared_by([r.id for r in readers])
+        # (the order check's flags, as for a changed function -- the functions' around them too)
+        shared = shared_by([r.id for r in readers] + around)
         if shared is None:
             if path not in sel.run_all:
                 sel.run_all.append(path)
@@ -7011,6 +7020,7 @@ def _declared_names(line: str) -> set[str]:
 
 
 _IDENT = re.compile(r"[A-Za-z_$][\w$]*")
+_ALIAS_OPEN = re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?type\s+[A-Za-z_]\w*\b[^;]*=\s*$")  # `type W =` / `  X;`
 _VALUE_DECL = re.compile(  # a value another derives from (its name, as _DECLARES reads it)
     r"\b(?:const|static)\s+(?:mut\s+)?(?:[\w<>\[\],.?*&]+\s+)*?[*&]*([A-Za-z_]\w*)\s*(?=[=:;\[])|\bdefine\s+([A-Za-z_]\w*)")
 # words no declaration is named: a language's keywords and placeholders
@@ -7045,7 +7055,7 @@ def _spans(text: str, most: int = 40):
     while i < len(lines):
         line = lines[i]
         i += 1
-        if not (_RENAMES.match(line) or _VALUE_DECL.search(line)):
+        if not (_RENAMES.match(line) or _VALUE_DECL.search(line) or _ALIAS_OPEN.match(line)):
             yield i, i, line
             continue
         first = i
@@ -7239,8 +7249,9 @@ def _rust_modules(text: str) -> dict[str, str | None]:
 
 _DECLARATIVE: dict[str, _DeclarativeLanguage] = {
     ".rs": _DeclarativeLanguage(
-        by_symbol=re.compile(r"#!\[|#\[\s*(?:unsafe\s*\(\s*)?(?:ctor|dtor|used|link_section|no_mangle|export_name|"
-                             r"linkme|distributed_slice|global_allocator|panic_handler|alloc_error_handler)\b"),
+        by_symbol=re.compile(r"#!\[|#\[\s*(?:cfg_attr\s*\([^\]]*?[(,]\s*)?(?:unsafe\s*\(\s*)?(?:ctor|dtor|used|link_section|"
+                             r"no_mangle|export_name|linkme|distributed_slice|global_allocator|panic_handler|"
+                             r"alloc_error_handler)\b"),
         item_macro=re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?(?!macro_rules\b)[A-Za-z_][\w:]*\s*!\s*(?:[A-Za-z_]\w*\s*)?[(\[{]"),
         parent=_rust_parents,
         module_decl=re.compile(r"^\s*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;"),
@@ -7547,6 +7558,9 @@ def _declaration_effect(text: str | None, lines: Iterable[int], path: str,
             continue  # (a brace or a blank: the lines holding the declaration say what changed; a
             # signature's `);` is of it)
         n_item = item_line(ctx.attributes[n] + 1) if n in ctx.attributes else n
+        if n in ctx.attributes and n_item <= len(code) and re.match(r"^\s*(?:pub(?:\([^)]*\))?\s+)?use\b", code[n_item - 1]):
+            eff.unresolved = f"line {n} is a condition on an import"  # (`#[cfg(unix)] use a::pick;`)
+            return eff
         inside = [b for b in blocks if b.head <= n_item <= b.close and not (n_item == b.close and b.close != b.head)]
         if lang.by_symbol.search(_item_text(code, inside, statement_start(n_item), n_item, ctx.attributes)):
             eff.unresolved = f"line {n} is in an item run by symbol, or as the binary loads"
@@ -7567,7 +7581,7 @@ def _declaration_effect(text: str | None, lines: Iterable[int], path: str,
                 (variant := next((b for b in inside if b.kind == "other" and b.head > named[-1].head), None)):
             eff.names.add(named[-1].name)  # a variant's or a field's own braces: a member of the type
             if members and named[-1].kind == "enum" and (w := _first_word(code[variant.head - 1])):
-                eff.names.add(w)
+                eff.names |= {w} | _variants(code, named[-1])  # (the layout, the numbering: every variant's)
             continue
         # an expression's or an import's braces (`LazyLock::new(|| {`, `use a::{b, c}`) belong to
         # the statement holding them: the outermost such block inside the nearest named one
@@ -7599,6 +7613,13 @@ def _declaration_effect(text: str | None, lines: Iterable[int], path: str,
                     eff.names |= _variants(code, b)
             elif b.kind in ("mod", "fn"):
                 eff.bodies.append((b.head, b.close))
+                if b.kind == "mod" and members:  # (`#[cfg(..)] mod types {`: what it declares comes and goes)
+                    nested = [x for x in blocks if b.head < x.head and x.close <= b.close]
+                    top = [x for x in nested if not any(y is not x and y.head < x.head and x.close <= y.close for y in nested)]
+                    eff.names |= {x.name for x in top if x.kind not in ("other", "impl") and x.name}
+                    for k in range(b.open + 1, min(b.close, len(code) + 1)):
+                        if not any(x.head <= k <= x.close for x in top):
+                            eff.names |= _declared_names(code[k - 1]) | set(re.findall(r"\b(?:trait|fn)\s+([A-Za-z_]\w*)", code[k - 1]))
             elif b.kind == "extern":
                 eff.names |= {w for k in range(b.open, b.close + 1) if k <= len(code)
                               for w in re.findall(r"\bfn\s+([A-Za-z_]\w*)", code[k - 1])}
@@ -7619,6 +7640,9 @@ def _declaration_effect(text: str | None, lines: Iterable[int], path: str,
                 eff.bodies.append((b.open, b.close))
                 if members:
                     eff.names |= _declared_names(line)
+                    bare = re.sub(r"#!?\[[^\]]*\]", " ", b.header).replace("->", " ")
+                    if m := _IMPL_TYPES.search(bare):  # (read through its type: `Workers::MAX`)
+                        eff.names.add(m.group("ty").rsplit("::", 1)[-1])
             elif b.kind == "extern":
                 found = set(re.findall(r"\bfn\s+([A-Za-z_]\w*)", line)) | _declared_names(line)
                 if not found:

@@ -26,7 +26,7 @@ from auryn.core.graph_client import GraphWriter
 
 RUST = {
     "Cargo.toml": '[package]\nname = "proj"\nversion = "0.1.0"\nedition = "2021"\n',
-    "src/lib.rs": "pub mod error;\npub mod hot;\npub mod other;\npub mod pool;\npub mod user;\npub mod aliases;\n",
+    "src/lib.rs": "pub mod error;\npub mod hot;\npub mod other;\npub mod pool;\npub mod user;\npub mod aliases;\npub mod typed;\n",
     "src/pool.rs": textwrap.dedent("""\
         use std::io::Read;
         use std::sync::Mutex;
@@ -37,6 +37,8 @@ RUST = {
         }
 
         impl Workers {
+            pub const MAX: usize = 4;
+
             pub fn none() -> Self {
                 let count = 0;
                 Self { count }
@@ -87,7 +89,13 @@ RUST = {
             let e = crate::error::WriteError::RoundHeld;
             format!("{e:?}")
         }
+
+        pub fn wrapped(w: &crate::typed::Wrapped) -> usize {
+            w.count
+        }
         """),
+    # a type alias over two lines: the code naming it names what it stands for
+    "src/typed.rs": "pub type Wrapped =\n    crate::pool::Workers;\n",
     # a `Workers` of its own: a change to pool.rs's is not one to it
     "src/other.rs": textwrap.dedent("""\
         use std::num::Wrapping;
@@ -165,18 +173,25 @@ RUST_RUNS = {
     "test_alias": {"src/aliases.rs": ["via_alias"]},
     "test_path": {"src/aliases.rs": ["via_path"]},
     "test_glob": {"src/aliases.rs": ["via_glob"]},
+    "test_wrapped": {"src/hot.rs": ["wrapped"]},
 }
 
 # (edits: path -> (old, new) or a new file's text; the tests selected; whether main ran every test)
 RUST_CASES = {
     "a struct's field: the code naming the struct": (
         {"src/pool.rs": ("pub count: usize,", "pub count: u64,")},
-        {"test_start", "test_user", "test_mod", "test_alias", "test_path"}),
+        {"test_start", "test_user", "test_mod", "test_alias", "test_path", "test_wrapped"}),
     # (a variant changed, added or removed: those after it number anew -- the code naming any, by a glob too)
     "an enum's new variant, in a file no report measured": (
         {"src/error.rs": ("    RoundHeld,\n", "    RoundHeld,\n    NotWanted,\n")}, {"test_err", "test_glob"}),
     "a literal in a variant's attribute, on a line of its own: the code naming it": (
         {"src/error.rs": ('"a held round ends"', '"a held round stops"')}, {"test_err", "test_glob"}),
+    "a variant with fields of its own, added: every variant's code": (
+        {"src/error.rs": ("    NoVector(u64), Spare,\n", "    Big { a: u8 },\n    NoVector(u64), Spare,\n")},
+        {"test_err", "test_glob"}),
+    "an associated constant: the code naming its type": (
+        {"src/pool.rs": ("pub const MAX: usize = 4;", "pub const MAX: usize = 8;")},
+        {"test_start", "test_user", "test_mod", "test_alias", "test_path", "test_wrapped"}),
     "an attribute of an enum: the code naming it": (
         {"src/error.rs": ("#[derive(Debug)]", "#[derive(Debug, Clone)]")}, {"test_err", "test_glob"}),
     "a parameter of a trait's function, on a line of its own: the code calling it": (
@@ -185,7 +200,7 @@ RUST_CASES = {
         {"src/pool.rs": ("    ) -> usize;", "    ) -> u64;")}, {"test_start", "test_user"}),
     "an impl block's header: its functions": (
         {"src/pool.rs": ("impl Workers {", "impl Workers where Self: Sized {")},
-        {"test_start", "test_user", "test_mod", "test_alias", "test_path"}),
+        {"test_start", "test_user", "test_mod", "test_alias", "test_path", "test_wrapped"}),
     "an import nothing reads differently": (
         {"src/pool.rs": ("use std::sync::Mutex;", "use std::sync::{Mutex, RwLock};")}, set()),
     "an import rebinding a name: the functions reading it": (
