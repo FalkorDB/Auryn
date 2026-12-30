@@ -277,6 +277,46 @@ def test_cargo_times_passing_tests_only_and_every_binary_an_id_runs_in(monkeypat
     assert out.coverage[t] == {"src/lib.rs": {1, 2}}  # both binaries' lines, not the last run's
 
 
+@pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
+@pytest.mark.parametrize("profile, untested", [(True, {"src/cold.rs"}), (False, set())])
+def test_cargo_a_failed_test_with_a_profile_keeps_the_untested_files(monkeypatch, tmp_path, profile, untested):
+    """u fails: it runs on every change (#1398), so its report counts. With no profile, what it
+    measured is unknown: no file is untested."""
+    import json as _json
+    import subprocess
+
+    from auryn.core import test_collect as tc
+
+    exe = tmp_path / "lib-0123abcd"
+    exe.write_text('#!/bin/sh\nif [ "$1" = --list ]; then printf "t: test\\nu: test\\n"; exit 0; fi\n'
+                   + ('touch "$(dirname "$LLVM_PROFILE_FILE")/x.profraw"\n' if profile else
+                      'if [ "$2" = t ]; then touch "$(dirname "$LLVM_PROFILE_FILE")/x.profraw"; fi\n')
+                   + 'if [ "$2" = u ]; then echo "test result: FAILED. 0 passed; 1 failed"; exit 101; fi\n'
+                   'echo "test result: ok. 1 passed; 0 failed; 0 ignored"\n')
+    exe.chmod(0o755)
+    msg = {"reason": "compiler-artifact", "executable": str(exe), "profile": {"test": True},
+           "target": {"src_path": str(tmp_path / "src" / "lib.rs")}, "manifest_path": str(tmp_path / "Cargo.toml")}
+    real = tc._sh
+
+    def fake(cmd, cwd, env, timeout=None):
+        if cmd[:2] == ["cargo", "test"]:
+            return subprocess.CompletedProcess(cmd, 0, _json.dumps(msg) + "\n", "")
+        return real(cmd, cwd, env, timeout)
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "lib.rs").write_text("a\nb\n")
+    (tmp_path / "src" / "cold.rs").write_text("a\n")
+    cov = tmp_path / "fake-llvm-cov"
+    cov.write_text(f'#!/bin/sh\nprintf "SF:{tmp_path}/src/lib.rs\\nDA:1,1\\nend_of_record\\n'
+                   f'SF:{tmp_path}/src/cold.rs\\nDA:1,0\\nend_of_record\\n"\n')
+    cov.chmod(0o755)
+    monkeypatch.setattr(tc, "_sh", fake)
+    monkeypatch.setattr(tc, "_llvm_tool", lambda name, *a: str(cov) if name == "llvm-cov" else "true")
+    out = tc.Collected()
+    tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root="", jobs=1), out, False, lambda *_: None)
+    assert [r.rsplit("::", 1)[1] for r in out.failed] == ["u"] and out.untested_files == {"cargo": untested}
+
+
 def test_go_pass_lines_are_read_without_rescanning_blank_output():
     assert test_collect._go_passed("TestOne", "=== RUN   TestOne\n    --- PASS: TestOne (0.00s)\nPASS\n")
     assert not test_collect._go_passed("TestOne", "--- SKIP: TestOne (0.00s)\n")
@@ -1776,6 +1816,50 @@ def test_vitest_a_run_level_error_fails_the_file(tmp_path):
     test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
     assert out.failed == ["a.test.ts"]
 
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("pending, untested", [(0, {"src/cold.js"}), (1, set())])
+def test_jest_a_failed_file_keeps_the_untested_files_unless_a_test_of_it_was_pending(tmp_path, pending, untested):
+    """b.test.js failed: it runs on every change (#1398). One of its tests pending: what that one
+    runs is unknown, and nothing runs it on every change."""
+    fake = _FAKE_JEST.replace(
+        '"failed": t.endswith("b.test.js"), "coverage": {src: {',
+        f'"failed": t.endswith("b.test.js"), "passing": 1, "pending": {pending} if t.endswith("b.test.js") else 0, '
+        '"coverage": {cold: {"path": cold, "statementMap": {"0": {"start": {"line": 1}}}, "s": {"0": 0}}, src: {').replace(
+        'src = os.path.join(root, "src", "lib.js")', 'src = os.path.join(root, "src", "lib.js")\ncold = os.path.join(root, "src", "cold.js")')
+    assert fake.count("cold") == 4
+    _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
+                      "src/cold.js": "a\n", "fakejest.py": fake})
+    runner = test_collect.Runner(name="jest", kind="jest", root="", command=f"{sys.executable} {tmp_path / 'fakejest.py'}")
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["src/b.test.js"] and out.untested_files == {"jest": untested}
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("statuses, untested", [
+    (["passed", "failed"], {"src/cold.ts"}),  # failed, every test ran: selected on every change (#1398)
+    (["failed", "skipped"], set()),           # a test skipped: what it runs is unknown
+    (["failed", "pending"], set()),
+])
+def test_vitest_a_failed_file_keeps_the_untested_files_unless_a_test_of_it_skipped(tmp_path, statuses, untested):
+    stmt = '{"0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 5}}}'
+    fake = _FAKE_VITEST.replace(
+        'json.dump({}, open(os.path.join(dest, "coverage-final.json"), "w"))',
+        'cold = os.path.join(root, "src", "cold.ts")\n'
+        f'json.dump({{cold: {{"path": cold, "statementMap": {stmt}, "s": {{"0": 0}}, "fnMap": {{}}, "f": {{}}}}}}, '
+        'open(os.path.join(dest, "coverage-final.json"), "w"))').replace(
+        '"status": "passed"}]}',
+        f'"status": "failed", "assertionResults": {[{"status": x} for x in statuses]!r}}}]}}')
+    assert fake.count("cold.ts") == 1 and '"status": "failed"' in fake
+    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}', "fakevitest.py": fake,
+                      "a.test.ts": "", "src/cold.ts": "let a = 1\n"})
+    runner = test_collect.Runner(name="vitest", kind="vitest", root="",
+                                 command=f"{sys.executable} {tmp_path / 'fakevitest.py'}")
+    out = test_collect.Collected()
+    test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["a.test.ts"] and out.untested_files == {"vitest": untested}
 
 
 @_POSIX_ONLY

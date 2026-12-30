@@ -2,9 +2,10 @@
 with no line of it run in any, is code no test runs, whatever the runner: a change inside its
 functions selects nothing and is flagged `uncovered`, not every test above its folder. So is a new
 file, or one of declarations only (a Rust `mod.rs`), in a folder of such code that no test runs a
-line under. A recording with a test that failed or wrote no report tells no file untested; a file
-no report has (not built with coverage) runs everything, as before. A test naming another file of
-the same name (`effects/mod.rs`) does not run for this one. Recorded by `coverage collect` with a
+line under. A recording with a test that wrote no report tells no file untested (one that failed
+with a report does: it runs on every change, #1398); a file no report has (not built with
+coverage) runs everything, as before. A test naming another file of the same name
+(`effects/mod.rs`) does not run for this one. Recorded by `coverage collect` with a
 `command` runner whose "run" copies each test's LCOV, as FalkorDB's flow tests are recorded."""
 
 from __future__ import annotations
@@ -79,7 +80,7 @@ def _commit(repo, msg):
     return repo.head.commit.hexsha
 
 
-def _setup(graph, tmp_path, monkeypatch, lcov=LCOV, runner_args=(), files=FILES):
+def _setup(graph, tmp_path, monkeypatch, lcov=LCOV, runner_args=(), files=FILES, fail=None):
     root, reports = tmp_path / "proj", tmp_path / "lcov"
     reports.mkdir()
     for name, lines in lcov.items():
@@ -91,7 +92,8 @@ def _setup(graph, tmp_path, monkeypatch, lcov=LCOV, runner_args=(), files=FILES)
     (root / ".auryn" / "tests.toml").write_text(
         '[[runner]]\nname = "flow"\nkind = "command"\n'
         "list = \"printf 'tests/flow/test_a.py\\\\ntests/flow/test_b.py\\\\nsrc/checks.rs::depth_is_two\\\\n'\"\n"
-        f'run = "cp {reports}/$(basename {{id}} .py).info {{coverage_out}}"\nformat = "lcov"\n')
+        f'run = "cp {reports}/$(basename {{id}} .py).info {{coverage_out}}'
+        + (f" && test $(basename {{id}} .py) != {fail}" if fail else "") + '"\nformat = "lcov"\n')
     repo = git.Repo.init(str(root), initial_branch="main")
     base = _commit(repo, "base")
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
@@ -332,6 +334,25 @@ def test_a_recording_missing_a_report_tells_no_file_untested(graph, tmp_path, mo
     assert _widened(_tests_for(root, base, head)), "a change there widens, as before"
 
 
+def test_a_failed_test_leaves_the_others_reports_telling_untested_files(graph, tmp_path, monkeypatch):
+    """test_b failed, its report written (#1398): it runs on every change ("failed last run"), so a
+    change it would have run can't slip past it -- the other reports still tell what no test ran."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, fail="test_b")
+    assert test_impact.untested_files(graph) == {"src/cold/insert.rs", "src/cold/search.rs"}
+    head = _change(root, repo, {"src/cold/insert.rs": ("let at = v.len();", "let at = 0;")})
+    sel = _tests_for(root, base, head)
+    assert not _widened(sel), sel
+    assert sel["tests"] == {"tests/flow/test_b.py": ["failed last run"]}, sel
+    assert any("insert" in f for f in sel["uncovered"]), sel
+
+
+def test_a_failed_tests_report_still_counts(graph, tmp_path, monkeypatch):
+    """What a failed test ran, or a file its report lacks, is not untested."""
+    lcov = {**LCOV, "test_b": {"src/effects/mod.rs": {2: 1}, "src/cold/insert.rs": {4: 0, 5: 1}}}
+    _setup(graph, tmp_path, monkeypatch, lcov=lcov, fail="test_b")
+    assert test_impact.untested_files(graph) == set()
+
+
 def test_a_file_one_report_lacks_is_not_untested(graph, tmp_path, monkeypatch):
     """test_b's binary didn't build search.rs in: it may run it there, unmeasured."""
     lcov = {**LCOV, "test_b": {"src/effects/mod.rs": {2: 1}, "src/cold/insert.rs": {4: 0}}}
@@ -350,6 +371,12 @@ def test_the_untested_accumulator():
     v.add({"a.rs": False})
     v.add(None)  # no report
     assert v.files() == set()
+    w = test_collect._Untested()  # a failed test, selected on every change (#1398): its report counts
+    w.add({"a.rs": False, "b.rs": False, "c.rs": False})
+    w.add({"a.rs": False, "b.rs": True}, ok=False, failed=True)
+    assert w.files() == {"a.rs"}
+    w.add(None, ok=False, failed=True)  # ...but failed with no report: what it measured is unknown
+    assert w.files() == set()
     assert test_collect._Untested().files() == set()
 
 
