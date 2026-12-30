@@ -760,11 +760,9 @@ def isolated_script(args, executable=None, cwd=None, shell=False):
             break
         if not w.startswith("-") or w == "-":
             break
-        if w[1:2] in ("W", "X"):  # a warning filter, an implementation option: their value, attached or next
-            i += 1 if len(w) > 2 else 2
-            continue
         if w.startswith("--") or any(c not in _FLAGS for c in w[1:]):
-            return None  # -c, -m, -i, a long option: not a script run alone
+            return None  # -c, -m, -i, a long option: not a script run alone; nor -X (`pycache_prefix`
+            # loads compiled stdlib from elsewhere) or -W (a warning category is imported)
         seen.update(w[1:])
         i += 1
     if not {"I", "S"} <= seen or i >= len(words):

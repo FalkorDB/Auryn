@@ -196,8 +196,9 @@ def test_a_change_selects_by_what_the_isolated_child_runs(monkeypatch, graph, tm
     (["-I", "-S", "-"], False),           # stdin, whatever file is named `-`
     (["-I", "-S", "--", "-"], False),
     (["-SI", "-u", "{s}"], True),
-    (["-X", "dev", "-W", "ignore", "-I", "-S", "{s}"], True),
-    (["-Xdev", "-I", "-S", "--", "{s}"], True),
+    (["-X", "dev", "-I", "-S", "{s}"], False),       # -X pycache_prefix=...: compiled stdlib from elsewhere
+    (["-W", "ignore", "-I", "-S", "{s}"], False),    # -W ...::category: imports the category's module
+    (["-I", "-S", "--", "{s}"], True),
     (["-I", "{s}"], False),            # site-packages: the project, installed, is importable
     (["-S", "{s}"], False),            # the script's folder and $PYTHONPATH are on the import path
     (["-E", "-s", "-S", "{s}"], False),  # the script's folder still is (no -P)
