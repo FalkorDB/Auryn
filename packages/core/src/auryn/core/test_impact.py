@@ -5980,6 +5980,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add(using, why)
             if not using and path in modules:
                 sel.run_all.append(path)
+        elif ranges and path in modules and (names := import_names(path)) and any(
+                reads_name(_read(source_root, f) or "", names) for f in importing_files({path})):
+            # a name it bound (or binds) read through the module by a file importing it (`lib.sep`,
+            # `from lib import sep`): the tests using the module
+            sel.add(users_of_module(path), f"{path}: a changed import binds a name its importers read")
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
             # its own tests: a test module importing it found it loaded, so coverage can't show it

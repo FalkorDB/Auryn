@@ -1517,8 +1517,9 @@ def test_tests_for_a_deleted_first_line_import(monkeypatch, graph, tmp_path, syn
     a's header, or a blank line. A star import bound what no one knows, so every function may read
     it, and so may a test reading the module's names (c, `lib.sep`): load-time code, and the tests
     using the module. A named one: the tests of the functions reading what it bound (b, which reads
-    sep), and a's too when the change lands on its header."""
-    expected = {"a", "b", "c"} if imported == "*" else {"b"} if gap else {"a", "b"}
+    sep), a's too when the change lands on its header, and the module's users, since a file
+    importing it reads sep through it (c)."""
+    expected = {"a", "b", "c"}  # (a: test_lib.py imports lib, so its tests use the module too)
     root = tmp_path / "r"
     (root / "tests").mkdir(parents=True)
     bodies = [("a", "    return x\n"), ("b", "    return sep + x\n")]
