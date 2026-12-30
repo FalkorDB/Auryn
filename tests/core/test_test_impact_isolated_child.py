@@ -354,6 +354,11 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import os\nf(os.path)\n", False),
     ("import os\np = getattr(os, 'path')\np.os.open('x', 1)\n", False),
     ("import sys\nsys.breakpointhook()\n", False),
+    ("import sys\ntype(open(sys.argv[0], 'rb').raw)\n", False),
+    ("import subprocess\ndef hasattr(x, n):\n    return x\nsp = hasattr(subprocess, 'noop')\n", False),
+    ("import os\ngetattr = lambda x, n: x\n", False),
+    ("import os\nfor open in [print]:\n    pass\n", False),
+    ("import os\ndef f(getattr):\n    pass\n", False),
     ("import sys\nopen(*[sys.argv[0], 'w'])\n", False),
     ("import os\nF = type(os.walk)\nmatch os.walk:\n    case F(__name__=g):\n        pass\n", False),
     ("import os\nmatch 1:\n    case int(real=r):\n        pass\n", False),
@@ -397,15 +402,17 @@ def test_starts_its_own(watched):
 """
 
 
+@pytest.mark.parametrize("functions", [True, False], ids=["read-by-its-functions", "module-code-only"])
 @pytest.mark.parametrize("isolated", [True, False])
-def test_a_constant_every_tests_fixture_child_reads_runs_every_test(monkeypatch, graph, tmp_path, isolated):
+def test_a_constant_every_tests_fixture_child_reads_runs_every_test(monkeypatch, graph, tmp_path, isolated, functions):
     pytest.importorskip("pytest_cov")
     root, repo = _project(tmp_path)
     conftest = SHARED_CONFTEST if isolated else SHARED_CONFTEST.replace('FLAGS = ["-I", "-S"]', "FLAGS = []")
     (root / "tests" / "conftest.py").write_text(conftest)
     (root / "tests" / "test_watched.py").write_text(SHARED_TESTS)
     (root / "pkg" / "watch.py").write_text(WATCH.replace("import sys\n", "import sys\n\nK = 1\n").replace(
-        "return os.getpid()", "return os.getpid() + K"))
+        "return os.getpid()", "return os.getpid() + K") if functions else
+        "import sys\n\nK = 1\nsys.stdout.write(str(K))\nsys.stdin.read()\n")  # nothing but module code
     base = _commit(repo, "base")
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
     out = _run(root)

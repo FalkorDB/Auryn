@@ -6456,14 +6456,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.add([t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
                         + _tests_in_files(graph, spans, shared, listed, project),
                         f"{path}:{outside[0][0]} is set up once for the tests of {', '.join(shared)}")
-            if outside and at_import and covering and path not in sel.run_all and _rows(
+            if outside and at_import and covering and path not in sel.run_all and (not file_spans or _rows(
                     graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._import_time = true RETURN n.id LIMIT 1",
-                    [s.id for s in file_spans or ()]):
+                    [s.id for s in file_spans])):
                 # its load-time code ran in every test and under some tests' own coverage too (a
                 # process loading it again: a child a fixture every test uses starts, and a test's
                 # own), and a function of it runs in every test (`_import_time`, which no COVERS edge
-                # names): what that function reads of its code outside any function, every test
-                # may -- a change there not only to a function's header (the header rules)
+                # names), or it has no function at all (all it does is that code): what of its code
+                # outside any function runs, every test may -- a change there not only to a function's
+                # header (the header rules)
                 removed_only = path in removed_outside and outside == [(removed_outside[path], removed_outside[path])]
                 heads = _python_header_lines(_read(old_root if removed_only else source_root, path))
                 if any(ln not in heads for lo, hi in outside for ln in range(lo, hi + 1)):

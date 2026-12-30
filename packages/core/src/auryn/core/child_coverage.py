@@ -475,11 +475,12 @@ _WRITES = frozenset({"rename", "renames", "replace", "link", "symlink", "fdopen"
                      "copyfile", "copyfileobj", "copytree", "move", "write_text", "write_bytes", "dump"})
 # names that run code from a string or a file, or reach what does (builtins under another name)
 _DYNAMIC = frozenset({"exec", "eval", "compile", "__import__", "globals", "vars", "locals", "__builtins__",
-                      "breakpoint", "breakpointhook", "__dict__", "__loader__", "__spec__", "builtins", "open_code", "modules",
+                      "breakpoint", "breakpointhook", "type", "__dict__", "__loader__", "__spec__", "builtins", "open_code", "modules",
                       # and the environment a program started by its name is looked up in (PATH)
                       "environ", "environb", "putenv", "unsetenv",
                       # sets of os functions, `execve` among them, reached by iterating
                       "supports_fd", "supports_dir_fd", "supports_effective_ids", "supports_follow_symlinks"})
+_CHECKED = frozenset({"getattr", "hasattr", "setattr", "delattr", "open", "isinstance"})  # trusted as builtins
 _FRAMES = ("f_", "tb_", "gi_", "cr_", "ag_")  # a frame's, traceback's, generator's... attributes
 _IMPORT_PATH = frozenset({"path", "meta_path", "path_hooks", "path_importer_cache"})
 _STARTS = ("exec", "spawn", "posix_spawn")  # os.execv, os.spawnl, os.posix_spawnp, ...
@@ -551,7 +552,12 @@ def _contained(tree) -> bool:
     for node in ast.walk(tree):
         if isinstance(node, ast.arg) and (node.arg == "__file__" or node.arg in alias):
             return False  # a parameter shadowing a module, or the file a start of "itself" names
-        if isinstance(node, (ast.Global, ast.Nonlocal)) and "__file__" in node.names:
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and ("__file__" in node.names or _CHECKED & set(node.names)):
+            return False
+        if _CHECKED & {getattr(node, "name", None), getattr(node, "asname", None), getattr(node, "arg", None),
+                       getattr(node, "rest", None)} - {None} and not (isinstance(node, ast.alias) and node.asname is None):
+            return False  # a builtin the checks trust (`def hasattr(x, n): return x`) rebound
+        if isinstance(node, ast.Name) and node.id in _CHECKED and not isinstance(node.ctx, ast.Load):
             return False
         if "__file__" in (getattr(node, "name", None), getattr(node, "asname", None), getattr(node, "rest", None)):
             return False  # `def`/`class`/`except ... as`/`import ... as`/a `match` capture binding it
