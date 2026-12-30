@@ -5965,9 +5965,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if path.endswith(".rs"):
             hits = _changed_inside(graph, hits, file_spans, _read(source_root, path), _read(old_root, path), dropped)
         file_changed = any(hits.values())
-        # a changed import rebinds what the file's functions read: those that read it changed (when a
-        # function changed too: else the import is load-time code, below, which selects them all)
-        for s in import_readers(path, file_spans) if file_changed else ():
+        # a changed import rebinds what the file's functions read: those that read it changed (and with
+        # no function changed, the import is load-time code below too -- unless the diff anchors a
+        # deleted import on a blank line, as at a file's top: then only its readers say who it reaches)
+        for s in import_readers(path, file_spans):
             changed_spans[s.id] = s
         if ranges and import_names(path) is None:
             # what a changed import binds isn't known (a star import): load-time code, wherever the

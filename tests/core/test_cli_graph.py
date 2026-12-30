@@ -1511,14 +1511,16 @@ def test_tests_for_takes_a_change_to_a_file_whose_name_is_not_utf8(monkeypatch, 
 
 @pytest.mark.parametrize("gap", ["", "\n\n"])
 @pytest.mark.parametrize("synced", [False, True])
-def test_tests_for_a_deleted_first_line_star_import(monkeypatch, graph, tmp_path, synced, gap):
-    """lib.py's first line, a star import, is deleted: the diff puts the change on the new first
-    line -- a's header, or a blank line -- but what the import bound is unknown, so every function
-    may read it: load-time code, the tests running any of the file's functions (b, which reads sep)."""
+@pytest.mark.parametrize("imported, expected", [("*", {"a", "b"}), ("sep", {"b"})])
+def test_tests_for_a_deleted_first_line_import(monkeypatch, graph, tmp_path, synced, gap, imported, expected):
+    """lib.py's first line, an import, is deleted: the diff puts the change on the new first line --
+    a's header, or a blank line. A star import bound what no one knows, so every function may read
+    it: load-time code, the tests running any of the file's functions. A named one: the tests of the
+    functions reading what it bound (b, which reads sep)."""
     root = tmp_path / "r"
     (root / "tests").mkdir(parents=True)
     bodies = [("a", "    return x\n"), ("b", "    return sep + x\n")]
-    (root / "lib.py").write_text("from os import *\n" + gap + _lib(*bodies))
+    (root / "lib.py").write_text(f"from os import {imported}\n" + gap + _lib(*bodies))
     (root / "tests" / "test_lib.py").write_text("from lib import *\n\n\n" + "\n\n".join(
         f"def test_{n}():\n    assert {n}('') is not None\n" for n in "ab"))
     repo = _repo(root)
@@ -1531,6 +1533,6 @@ def test_tests_for_a_deleted_first_line_star_import(monkeypatch, graph, tmp_path
     monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
     (root / "lib.py").write_text(gap + _lib(*bodies))
     if synced:
-        _commit_all(repo, "drop the star import")
+        _commit_all(repo, "drop the import")
         _sync(graph, root)
-    assert _tests_for(root)[0] == {"a", "b"}
+    assert expected <= _tests_for(root)[0]
