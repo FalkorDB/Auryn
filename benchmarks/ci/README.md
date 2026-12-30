@@ -91,8 +91,6 @@ alone would take minutes under valgrind.
   with a fixed hash seed and no parse pool. The database counts and answer sizes repeat exactly.
 - **Each metric has a noise floor**, an absolute change it must also exceed (`compare.py` `METRICS`),
   so 3 → 4 queries (+33%) isn't a failure.
-- **Python's own table of names is made large first.** It doubles when it is full, 2 MB at once, so a few
-  more names in a pull request would move that step to an earlier stage.
 - **The base is measured in the same run** (a parallel job on the same image), by the PR's harness and on the PR's corpus. A stored
   baseline would drift with runner images; this can't.
 - **The corpus is pinned** to exact commits of small public repos (`corpus.py`): about 60 files of

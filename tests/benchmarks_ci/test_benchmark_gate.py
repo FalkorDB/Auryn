@@ -186,29 +186,6 @@ def _result(**stages):
     return {"env": {"instructions": True}, "stages": stages}
 
 
-def test_no_stage_pays_for_pythons_table_of_names_doubling():
-    """The most memory one more name takes, over 150,000 of them: a doubling of the table, or a few KB once the
-    harness has made room."""
-    script = f"""
-import importlib.util, sys, tracemalloc
-spec = importlib.util.spec_from_file_location("harness", {str(HARNESS)!r})
-harness = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(harness)
-room = harness._room_for_names() if sys.argv[1] == "room" else []
-kept, most = [None] * 150_000, 0
-tracemalloc.start()
-before = tracemalloc.get_traced_memory()[0]
-for i in range(len(kept)):
-    kept[i] = sys.intern(f"a name of the run {{i}}")
-    now = tracemalloc.get_traced_memory()[0]
-    most, before = max(most, now - before), now
-print(most)
-"""
-    most = {arg: int(subprocess.run([sys.executable, "-c", script, arg], check=True, capture_output=True,
-                                    text=True).stdout) for arg in ("none", "room")}
-    assert most["none"] > 1_500_000 and most["room"] < 100_000, most
-
-
 def test_gate_thresholds_floors_and_acceptance(tmp_path):
     base = _result(ingest_cold={"instructions": 1_000_000_000, "db_read_queries": 3, "wall_s": 1.0})
     # +15% instructions (over threshold AND floor) regresses; 3 -> 4 queries is +33% but under the floor;
