@@ -5182,6 +5182,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if path in decl_resolved:
                 return
             outside = [p for lo, hi in changed.get(path, ()) for p in _outside_spans(lo, hi, with_bodies(path))]
+            if not outside and old_side_outside(path):
+                outside = list(changed.get(path, ()))
             if not outside or refer_declarations(path, outside) is not None:  # (inside functions only: their own names)
                 return
         """What a change to declarations of `path` (a constant, a macro: no line coverage measures
@@ -5320,6 +5322,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
     placed: dict[str, tuple[dict[str, tuple[int, int]], list[tuple[int, int]]]] = {}
 
+    def old_side_outside(f: str) -> bool:
+        """Whether the change replaced or deleted old lines of `f` outside every function of the old
+        side (a declaration deleted right above a function: the new side's line is the function's)."""
+        old_text = _read(old_root, f) if old_root is not None else None
+        if not old_text:
+            return False
+        old_fn = _block_function_lines(old_text, f)
+        return any(k not in old_fn for lo, hi in _old_changed(old_text, _read(source_root, f)) for k in range(lo, hi + 1))
+
     def with_bodies(f: str) -> list[Span]:
         """`f`'s function spans, less a trait's functions with no body (`fn f(..);`, by the text at
         the graph's lines): a declaration, read by name -- no test runs it."""
@@ -5419,6 +5430,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 want = meant(f, frontier)
                 if not want:
                     continue
+                # a name the file imports one under (`use crate::pool::Workers as Renamed;`): its own
+                more |= {(bound, f) for (_scope, bound), target in _scoped_bindings(text, f).items()
+                         if bound != "*" and target.rsplit("::", 1)[-1] in want and bound not in want}
                 where, loose = place_functions(f)
                 inside = {k for lo, hi in where.values() for k in range(lo, hi + 1)}
                 if any(lo <= k <= hi for lo, hi in loose for k, w in enumerate(words, 1) if not w.isdisjoint(want)):
@@ -5485,17 +5499,24 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         by_id = {sp.id: sp for sp in file_spans}
         new_lines: list[int] = []
         leftover: list[tuple[int, int]] = []
+        new_code = False
         for k in (k for lo, hi in parts for k in range(lo, hi + 1)):
             holder = [i for i, (lo, hi) in where.items() if lo <= k <= hi]
             if holder:  # a function's own code, at its line in this text
                 for i in holder:
                     changed_spans[i] = by_id[i]
             elif any(lo <= k <= hi for lo, hi in loose):
-                leftover.append((k, k))
+                if old_text is not None or old_root is None:
+                    leftover.append((k, k))
+                else:  # (a new file's function, which no test ran: flagged; its callers' changes select)
+                    new_code = True
             else:
                 new_lines.append(k)
+        if new_code:
+            flag_untested(path)
         old_fn = _block_function_lines(old_text, path)
-        old_lines = [k for k in _old_counterparts(old_text, new_text, new_lines) if k not in old_fn]
+        old_lines = [k for k in _old_counterparts(old_text, new_text, [k for lo, hi in parts for k in range(lo, hi + 1)])
+                     if k not in old_fn]  # (a deletion beside a function lands on its line: the old side says)
         eff_new = _declaration_effect(new_text, new_lines, path, lang)
         eff_old = _declaration_effect(old_text, old_lines, path, lang) if old_text else _DeclEffect()
         if eff_new.unresolved or eff_old.unresolved:
@@ -5525,8 +5546,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         first = new_lines[0] if new_lines else parts[0][0]
         shown = names | {name for _scope, name in local}
         what = ", ".join(sorted(shown)[:3]) + (", ..." if len(shown) > 3 else "")
-        why = f"{path}:{first} changes {what}, which code it runs names" if what else \
-            f"{path}:{first} changes the functions of an impl block"
+        why = f"runs code using {path}: line {first} changes {what}, which that code names" if what else \
+            f"runs code using {path}: line {first} changes the functions of an impl block"
         readers, macro_files = declaration_readers(path, names, local, added) if names or local else ([], set())
         if any(lo <= a and z <= hi for lo, hi in eff_new.bodies for a, z in loose):
             macro_files.add(path)  # (an impl's function the graph holds no node for: its file's coverage)
@@ -5537,6 +5558,23 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             for (tids,) in graph.ro_query("UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test = true "
                                           "RETURN t.test_ids", {"ids": rows}).result_set:
                 sel.add([r for r in tids or () if live(r)], why)
+        # ...and the tests whose own files name one: a test of the language naming it in its code
+        # (`assert_eq!(search::DEPTH, 2)` in a `#[test]` no graph function holds), and any test
+        # naming a macro's use (`"spare!()"`, a string a test feeds in)
+        macros = _macro_names(new_text) | _macro_names(old_text or "")
+        named = {n for n in shown if n != "*"}
+        if named:
+            kin = _language_of(path)
+            word = _words(named)
+            used = named & macros
+            invoked = re.compile(_words(used).pattern + r"\s*!") if used else None
+            for f in test_files_of():
+                if f == path:
+                    continue
+                code = _without_comments(text_of(f), f)
+                if (_language_of(f) == kin and word.search(code)) or (invoked is not None and invoked.search(code)):
+                    sel.add([r for r in _tests_in_files(graph, spans, {f}, listed, project) if live(r)
+                             and _runnable(r, listed)], f"{why} (its own file names it)")
         for f in sorted(macro_files):  # what a macro writes there (or a function with no node) is the file's own code
             if f in modules:
                 for (tids,) in graph.ro_query(f"MATCH (t)-[:{COVERS}]->(:Entity {{id: $id}}) RETURN DISTINCT t.test_ids",
@@ -5572,6 +5610,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
     test_texts: list[str] | None = None  # the files of tests, for select_naming
 
+    def test_files_of() -> list[str]:
+        """The files of tests: those the recording marked, the graph's test sources, the runner's."""
+        nonlocal test_texts
+        if test_texts is None:
+            files = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
+            files |= _test_sources(graph, project)  # (a Go test's id names its package, not its file)
+            files |= set(listed.by_file) if listed is not None else set()
+            files |= {p for p in set(spans) | set(modules) if posixpath.basename(p) == "conftest.py"}
+            test_texts = sorted(files)
+        return test_texts
+
     def flag_untested(path: str, fid: str | None = None) -> None:
         """Code of an `untested` file changed: flagged, and the tests whose files name it run -- a test
         may read it as data (`open("tools/schema.py")`), which runs none of its lines; a conftest
@@ -5586,13 +5635,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         """The tests whose files name `path` (by its file name), with those below a conftest naming
         it, and the tests running code of a file that names it: what may read it as data. Python's
         files only, or with `any_language` every test file and every file of code."""
-        nonlocal test_texts
-        if test_texts is None:
-            files = {r.split("::", 1)[0] for tids in _marked(graph, project) for r in tids}
-            files |= _test_sources(graph, project)  # (a Go test's id names its package, not its file)
-            files |= set(listed.by_file) if listed is not None else set()
-            files |= {p for p in set(spans) | set(modules) if posixpath.basename(p) == "conftest.py"}
-            test_texts = sorted(files)
+        test_files_of()
         wanted = (lambda f: True) if any_language else (lambda f: f.endswith(".py"))  # noqa: E731
         named_in = [f for f in test_texts if wanted(f)]
         base = posixpath.basename(path)
@@ -6171,8 +6214,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if ranges and _declarative(path) is not None:  # declarations, read by name (refer_declarations)
             bodied = with_bodies(path)
             outside = [p for lo, hi in ranges for p in _outside_spans(lo, hi, bodied)]
+            if not outside and old_side_outside(path):
+                outside = list(ranges)  # (a declaration deleted beside a function: its line is the function's)
             if outside and (leftover := refer_declarations(path, outside)) is not None:
                 ranges = sorted([p for lo, hi in ranges for p in _inside_spans(lo, hi, bodied)] + leftover)
+                if not measured(path):  # (a test may read the file as data: `open("src/error.rs")`)
+                    select_naming(path, f"names {path}", f"run code naming {path}", any_language=True)
                 if not ranges:
                     continue
         if path in modules:  # code outside any function, run as the file loads: the tests that loaded it
@@ -6566,9 +6613,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # a test reached only through a function handed on as a value selects, but doesn't show
         # `fid` runs: like an import, it leaves the flag on -- and the folder fallback below
         reached = [tids for tids, real in walked if real]
-        if not measured(s.path) and not (_declarative(s.path) is not None and in_artifact(s.path)):
-            # (a file of a declarative language the measured build holds -- its module declared by
-            # one it measured: new, or never run -- is measured code: flagged, as below)
+        if not measured(s.path) and not (_declarative(s.path) is not None and old_root is not None
+                                         and _read(old_root, s.path) is None and in_artifact(s.path)):
+            # (a new file of a declarative language the measured build holds -- its module declared
+            # by one it measured -- is measured code no test ran yet: flagged, as below)
             # calls through a value the fast pass can't type are missing from CALLS; an import
             # isn't: every test whose file imports this one, directly or through others
             importing = live_importers(s.path)
@@ -7091,6 +7139,15 @@ def _rust_sees(f: str, text: str, name: str, home: str, home_text: str = "") -> 
     of that name itself (another `Run`)."""
     if f == home or f.startswith(_rust_module_dir(home) + "/"):
         return True
+    stems = {posixpath.basename(_rust_module_dir(home)), *re.findall(r"\bmod\s+([A-Za-z_]\w*)\s*\{", home_text)}
+    # the modules from `home`'s up: a glob of one may bring the name (re-exported on the way)
+    chain = set(_rust_module_dir(home).split("/"))
+    bindings = _scoped_bindings(text, f)
+    # ...and a name the file gives one of those modules (`use crate::pool as p;`: `p::Workers`)
+    stems |= {bound for (_scope, bound), target in bindings.items()
+              if bound != "*" and target.rsplit("::", 1)[-1] in stems | chain}
+    if re.search(r"\b(?:" + "|".join(map(re.escape, sorted(stems))) + r")\s*::\s*" + re.escape(name) + r"\b", text):
+        return True  # (a path through its module: no item of the file's own hides it)
     ctx = _decl_context(text, f)
     own = re.compile(r"\b(?:struct|enum|union|trait|type|const|static|fn|mod|macro_rules!)\s*" + re.escape(name) + r"\b")
     if any(own.search(line) and not any(b.head < k <= b.close or (b.head == k and b.kind != "other" and b.name != name)
@@ -7098,29 +7155,40 @@ def _rust_sees(f: str, text: str, name: str, home: str, home_text: str = "") -> 
            for k, line in enumerate(ctx.code, 1)):
         return False  # (its own item of that name at the top of the file -- in its code, not a comment or
         # a string -- which hides any a glob brings; one in a block hides it only there)
-    stems = {posixpath.basename(_rust_module_dir(home)), *re.findall(r"\bmod\s+([A-Za-z_]\w*)\s*\{", home_text)}
-    # the modules from `home`'s up: a glob of one may bring the name (re-exported on the way)
-    chain = set(_rust_module_dir(home).split("/"))
-    for (scope, bound), target in _scoped_bindings(text, f).items():
+    for (scope, bound), target in bindings.items():
         if bound == name:
             return True
         if bound == "*":
             for glob in target.split(","):
                 last = glob.removesuffix("::*").rsplit("::", 1)[-1]
-                # (`use super::*` in an inline `mod tests`: the file's own names, checked above)
-                if last in chain or (last in ("super", "self", "crate") and not scope):
+                # (`use super::*` in an inline `mod tests`: the file's own names, checked above; a
+                # type's -- `use kinds::Kind::*`, its variants -- may be one `home` declares)
+                if last in chain or (last in ("super", "self", "crate") and not scope) or last[:1].isupper():
                     return True
-    return re.search(r"\b(?:" + "|".join(map(re.escape, sorted(stems))) + r")\s*::\s*" + re.escape(name) + r"\b",
-                     text) is not None
+    return False
 
 
 def _rust_modules(text: str) -> dict[str, str | None]:
     """The modules a Rust file declares (`mod x;`): name -> its attributes, or None for one built only
-    under a condition (`#[cfg]`) or from another path (`#[path]`)."""
+    under a condition (`#[cfg]`, a `#[cfg(\\n ..\\n)]` over lines too) or from another path (`#[path]`)."""
+    flat = _blank_literals(text, "lib.rs")
+    ends: dict[int, int] = {}  # an attribute's end -> its start
+    for m in re.finditer(r"#!?\[", flat):
+        depth, i = 0, m.end() - 1
+        while i < len(flat):
+            depth += (flat[i] == "[") - (flat[i] == "]")
+            if depth == 0:
+                break
+            i += 1
+        ends[i + 1] = m.start()
     out: dict[str, str | None] = {}
-    for m in re.finditer(r"^(?P<attrs>(?:[ \t]*#\[[^\n]*\n)*)[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;",
-                         text, re.M):
-        out[m.group(2)] = None if re.search(r"#\[\s*(?:cfg|path)\b", m.group("attrs")) else m.group("attrs")
+    for m in re.finditer(r"(?:^|(?<=\]))[ \t]*(?:pub(?:\([^)]*\))?\s+)?mod\s+([A-Za-z_]\w*)\s*;", flat, re.M):
+        start, attrs = m.start(), []
+        while (begin := ends.get(len(flat[:start].rstrip()))) is not None:
+            attrs.append(text[begin:len(flat[:start].rstrip())])
+            start = begin
+        joined = "\n".join(reversed(attrs))
+        out[m.group(1)] = None if re.search(r"#\[\s*(?:cfg|cfg_attr|path)\b", joined) else joined
     return out
 
 
@@ -7269,7 +7337,10 @@ def _decl_context(text: str, path: str) -> _DeclContext:
         first, last = bisect.bisect_right(starts, m.start()), bisect.bisect_right(starts, i)
         for k in range(first, last + 1):
             attributes[k] = last
-    return _DeclContext(flat, flat.splitlines(), _without_comments(text, path).splitlines(), _blocks(text, path),
+    family = _TOKEN_FAMILY.get(posixpath.splitext(path)[1].lower(), "other")
+    raw = _TOKENS[family].sub(lambda m: re.sub(r"[^\n]", " ", m.group(0)) if m.group(0).startswith(("//", "/*", "#"))
+                              else m.group(0), text)  # (comments blanked, their lines kept: line k is line k)
+    return _DeclContext(flat, flat.splitlines(), raw.splitlines(), _blocks(text, path),
                         stmts, [lo for lo, _hi, _j in stmts], attributes)
 
 
@@ -7513,14 +7584,24 @@ def _declaration_effect(text: str | None, lines: Iterable[int], path: str,
 
 
 def _variants(code: list[str], enum: _Block) -> set[str]:
-    """The variants an enum block declares, by its text (a word at the start of a line of its own level)."""
+    """The variants an enum block declares, by its text: the first word of each of its top-level,
+    comma-separated parts (`A, B,` on one line, `enum E { A, B }` on one), less their attributes."""
+    body = "\n".join(code[k - 1] for k in range(enum.head, min(enum.close, len(code)) + 1))
+    body = body[body.find("{", body.find("enum")) + 1:body.rfind("}")] if "{" in body else ""
     out: set[str] = set()
-    depth = 0
-    for k in range(enum.open, enum.close - 1):
-        line = code[k] if k < len(code) else ""
-        if depth == 0 and not _ATTRIBUTE.match(line) and (w := _first_word(line)):
-            out.add(w)
-        depth += line.count("{") + line.count("(") - line.count("}") - line.count(")")
+    depth, part = 0, []
+    for ch in body + ",":
+        if ch in "([{<":
+            depth += 1
+        elif ch in ")]}>":
+            depth -= 1
+        if ch == "," and depth <= 0:
+            piece = re.sub(r"#!?\[[^\]]*\]", " ", "".join(part))
+            if m := re.match(r"\s*([A-Za-z_]\w*)", piece):
+                out.add(m.group(1))
+            part = []
+        else:
+            part.append(ch)
     return out
 
 

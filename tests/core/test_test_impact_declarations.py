@@ -26,7 +26,7 @@ from auryn.core.graph_client import GraphWriter
 
 RUST = {
     "Cargo.toml": '[package]\nname = "proj"\nversion = "0.1.0"\nedition = "2021"\n',
-    "src/lib.rs": "pub mod error;\npub mod hot;\npub mod other;\npub mod pool;\npub mod user;\n",
+    "src/lib.rs": "pub mod error;\npub mod hot;\npub mod other;\npub mod pool;\npub mod user;\npub mod aliases;\n",
     "src/pool.rs": textwrap.dedent("""\
         use std::io::Read;
         use std::sync::Mutex;
@@ -70,7 +70,7 @@ RUST = {
         /// Why a write stops.
         #[derive(Debug)]
         pub enum WriteError {
-            NoVector(u64),
+            NoVector(u64), Spare,
             #[deprecated(
                 note = "a held round ends"
             )]
@@ -123,6 +123,37 @@ RUST = {
         """),
 }
 
+# pool.rs's `Workers` and error.rs's variants under other names: a module's alias, an import's,
+# a path past a `Workers` of the file's own, a glob of the enum's variants
+FILES_ALIASES = textwrap.dedent("""\
+    use crate::error::WriteError::*;
+    use crate::pool as p;
+    use crate::pool::Workers as Renamed;
+
+    pub struct Workers {
+        pub own: u8,
+    }
+
+    pub fn via_module() -> usize {
+        let w: p::Workers = p::Workers::none();
+        w.count
+    }
+
+    pub fn via_alias(w: &Renamed) -> usize {
+        w.count + 1
+    }
+
+    pub fn via_path() -> usize {
+        std::mem::size_of::<crate::pool::Workers>()
+    }
+
+    pub fn via_glob() -> bool {
+        let e = Spare;
+        matches!(e, Spare)
+    }
+    """)
+RUST["src/aliases.rs"] = FILES_ALIASES
+
 # each test's report: the lines it ran, of the functions named (their bodies)
 RUST_RUNS = {
     "test_start": {"src/pool.rs": ["none", "start"]},
@@ -130,24 +161,30 @@ RUST_RUNS = {
     "test_err": {"src/hot.rs": ["fails"]},
     "test_other": {"src/other.rs": ["other"]},
     "test_user": {"src/user.rs": ["count"]},
+    "test_mod": {"src/aliases.rs": ["via_module"]},
+    "test_alias": {"src/aliases.rs": ["via_alias"]},
+    "test_path": {"src/aliases.rs": ["via_path"]},
+    "test_glob": {"src/aliases.rs": ["via_glob"]},
 }
 
 # (edits: path -> (old, new) or a new file's text; the tests selected; whether main ran every test)
 RUST_CASES = {
     "a struct's field: the code naming the struct": (
-        {"src/pool.rs": ("pub count: usize,", "pub count: u64,")}, {"test_start", "test_user"}),
+        {"src/pool.rs": ("pub count: usize,", "pub count: u64,")},
+        {"test_start", "test_user", "test_mod", "test_alias", "test_path"}),
     "an enum's new variant, in a file no report measured": (
         {"src/error.rs": ("    RoundHeld,\n", "    RoundHeld,\n    NotWanted,\n")}, {"test_err"}),
     "a literal in a variant's attribute, on a line of its own: the code naming it": (
         {"src/error.rs": ('"a held round ends"', '"a held round stops"')}, {"test_err"}),
     "an attribute of an enum: the code naming it": (
-        {"src/error.rs": ("#[derive(Debug)]", "#[derive(Debug, Clone)]")}, {"test_err"}),
+        {"src/error.rs": ("#[derive(Debug)]", "#[derive(Debug, Clone)]")}, {"test_err", "test_glob"}),
     "a parameter of a trait's function, on a line of its own: the code calling it": (
         {"src/pool.rs": ("        extra: usize,\n", "        extra: u64,\n")}, {"test_start"}),
     "the end of a trait function's signature: the code calling it": (
         {"src/pool.rs": ("    ) -> usize;", "    ) -> u64;")}, {"test_start"}),
     "an impl block's header: its functions": (
-        {"src/pool.rs": ("impl Workers {", "impl Workers where Self: Sized {")}, {"test_start", "test_user"}),
+        {"src/pool.rs": ("impl Workers {", "impl Workers where Self: Sized {")},
+        {"test_start", "test_user", "test_mod", "test_alias", "test_path"}),
     "an import nothing reads differently": (
         {"src/pool.rs": ("use std::sync::Mutex;", "use std::sync::{Mutex, RwLock};")}, set()),
     "an import rebinding a name: the functions reading it": (
