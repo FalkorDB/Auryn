@@ -3259,12 +3259,10 @@ class _ClassTests:
     members: set[str]               # the ids of those classes' methods
     inherited: dict[str, str]       # the methods of the classes its class extends: id -> file
     above: set[str]                 # the files of the classes those classes extend
+    unresolved: set[tuple[str, str]]  # (file, base) of each base of theirs no pass resolved
 
 
 _CLASS_DEPTH = 8  # EXTENDS hops followed from a test class, up and down; deeper: the fallbacks stay
-# the bases a class may extend unresolved whose code calls none of its methods but its tests' own
-# hooks, written qualified so no alias can pass for them; any other unresolved base keeps the fallbacks
-_INERT_BASES = frozenset({"object", "unittest.TestCase", "unittest.IsolatedAsyncioTestCase", "abc.ABC"})
 
 
 def _subtypes_of(graph, ids: list[str], depth: int) -> tuple[dict[str, set[str]], bool]:
@@ -3314,7 +3312,7 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
         return out
     owner: dict[str, str] = {}
     info: dict[str, tuple[str | None, str | None, bool, list[str]]] = {}  # id -> name, path, is_test, test_ids
-    opaque: set[str] = set()  # classes with a base no pass resolved, beyond the standard library
+    unresolved_of: dict[str, set[str]] = {}  # class id -> its bases no pass resolved
     for mid, kid in _rows(graph, "UNWIND $ids AS id MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) "
                                  "WHERE coalesce(k.is_test, false) <> true RETURN id, k.id", ids):
         owner[mid] = kid
@@ -3331,8 +3329,7 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
             graph, "UNWIND $ids AS id MATCH (c:Entity {id: id}) "
                    "RETURN id, c.name, coalesce(c.file_path, c.path), c.is_test, c.test_ids, c.unresolved_bases", holders):
         info[cid] = (name, path, bool(is_test), list(tids or ()))
-        if any(str(b).replace(" ", "") not in _INERT_BASES for b in unresolved or ()):
-            opaque.add(cid)
+        unresolved_of[cid] = {str(b) for b in unresolved or ()}
     methods: dict[str, set[str]] = defaultdict(set)  # class id -> its methods' ids
     method_name: dict[str, str] = {}
     test_ids_of: dict[str, list[str]] = defaultdict(list)  # class id -> its test methods' runner ids
@@ -3377,11 +3374,12 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
         bases = {a for c in cs for a in ups.get(c, ())} - set(cs)  # (of every class of them: a mixin too)
         inherited = {m: info.get(a, (None, None))[1] or "" for a in bases for m in methods.get(a, ()) if m not in members}
         above = {info.get(a, (None, None))[1] or "" for a in bases}
-        # a base no pass resolved (a mixin from elsewhere) may call it on itself, unseen
-        outside = outside or not all(inherited.values()) or not all(above) or bool(opaque & (set(cs) | bases))
+        outside = outside or not all(inherited.values()) or not all(above)
         out[mid] = _ClassTests(info.get(kid, (None,))[0] or "", rids, {(f, n) for f, n in told if f and n}, outside,
                                {method_name[m].rsplit(".", 1)[-1] for m in seen if method_name.get(m)}, members,
-                               inherited, above)
+                               inherited, above,
+                               {(info.get(c, (None, None))[1] or "", b) for c in set(cs) | bases
+                                for b in unresolved_of.get(c, ())})
     return out
 
 
@@ -6429,7 +6427,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # files, the files importing them (a conftest's fixture, a helper module), and the
             # conftest.py files above them (comments and docstrings aside). A dynamic lookup there
             # (getattr) may name anything; a file that can't be read, anything too.
-            homes = {f for f, _ in ct.keys} | {s.path} | ct.above
+            homes = {f for f, _ in ct.keys} | {s.path} | ct.above | {f for f, _ in ct.unresolved}
             scan = homes | importing_files(homes)
             for f in homes:
                 d = posixpath.dirname(f)
@@ -6450,6 +6448,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             mine = [x for f in scan_lines for x in spans.get(f, ()) if x.id in ct.members]
             above = [x for f in scan_lines for x in spans.get(f, ()) if x.id in ct.inherited]
 
+            def plain_bases(f: str) -> set[str]:
+                import ast
+                try:
+                    return _plain_bases(ast.parse("\n".join(scan_lines[f])))
+                except (SyntaxError, ValueError):
+                    return set()
+
             def calls(body: str, names: set[str]) -> bool:
                 """A use of one of `names` (a call, an attribute, an alias, quoted) -- not its own `def`."""
                 return any(re.search(rf"(?<!def )(?<!\w){re.escape(n)}(?!\w)", body) for n in names)
@@ -6466,6 +6471,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # of a class they extend passes it on when it calls it on itself (a template method);
             # naming it otherwise (`TestX().helper()`), it runs it for its other subclasses too.
             names, grew, outside = set(ct.names), True, ct.outside or unread
+            # a base no pass resolved (a mixin from elsewhere) may call it on itself, unseen -- but
+            # `object` and unittest's test cases, when the module binds the name to nothing else
+            for f, b in ct.unresolved:
+                outside = outside or f not in scan_lines or b.replace(" ", "") not in plain_bases(f)
             while grew and not outside:
                 grew = False
                 for x in mine + above:
@@ -6489,6 +6498,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 rest = "\n".join(ln for n, ln in enumerate(scan_lines[f], 1)
                                  if n not in skips[f] and not any(lo <= n <= hi for lo, hi in inside))
                 outside = calls(rest, names) or bool(dynamic.search(rest))
+                # a fixture handing out an instance: its consumers needn't import anything
+                outside = outside or (posixpath.basename(f) == "conftest.py" and f not in homes
+                                      and calls(rest, {n for _, n in ct.keys}))
             # what reaches it otherwise still selects (its callers, its file's importers: a call the
             # fast pass didn't resolve); called from outside, the folder fallback too
             if outside:

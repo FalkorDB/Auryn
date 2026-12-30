@@ -285,10 +285,17 @@ Z_HELPER = FILES["tests/flow/test_z.py"].replace(
     # a base from elsewhere under a standard name
     {"tests/flow/test_z.py": "from vendor.mixins import Hooks as Generic\n\n\n"
      + Z_HELPER.replace("class TestZ:", "class TestZ(Generic):")},
+    # a standard name bound to a base from elsewhere
+    {"tests/flow/test_z.py": "from io import RawIOBase as object  # noqa: A004\n\n\n"
+     + Z_HELPER.replace("class TestZ:", "class TestZ(object):")},
+    # a fixture handing out an instance to tests that import neither file
+    {"tests/flow/conftest.py": "import pytest\n\nfrom tests.flow.test_z import TestZ\n\n\n"
+     "@pytest.fixture\ndef z():\n    return TestZ()\n",
+     "tests/flow/test_other.py": "def test_other(z):\n    assert z.zhelp()\n"},
     # a special method: `TestZ()()` names nothing
     {"tests/flow/test_z.py": Z_HELPER.replace("    def zhelp(self):", "    def __call__(self):")},
 ], ids=["none", "conftest-fixture", "getattr", "inherited-template-method", "alias", "mixin", "module-function-above",
-        "lambda-mixin", "importer-of-base", "same-named-base-method", "vars", "unresolved-base", "callback-base", "aliased-base", "special-method"])
+        "lambda-mixin", "importer-of-base", "same-named-base-method", "vars", "unresolved-base", "callback-base", "aliased-base", "shadowed-builtin", "fixture-instance", "special-method"])
 def test_a_method_reached_from_outside_where_no_pass_resolves_keeps_the_folder_fallback(graph, tmp_path, monkeypatch,
                                                                                          extra):
     project = _project(graph, tmp_path, monkeypatch, {**FILES, "tests/flow/test_z.py": Z_HELPER, **extra})
@@ -337,6 +344,13 @@ def test_a_standard_library_base_keeps_the_class_only_selection(graph, tmp_path,
     """`unittest.TestCase` calls only its own hooks: TestZ's tests stand for its helper."""
     files = {**FILES, "tests/flow/test_z.py": "import unittest\n\n\n" + Z_HELPER.replace(
         "class TestZ:", "class TestZ(unittest.TestCase):")}
+    project = _project(graph, tmp_path, monkeypatch, files)
+    sel = _select(project, "tests/flow/test_z.py", "return 5", line="x = 0")
+    assert set(sel["tests"]) == {"tests/flow/test_z.py::TestZ::test_z"}, sel
+
+
+def test_an_object_base_keeps_the_class_only_selection(graph, tmp_path, monkeypatch):
+    files = {**FILES, "tests/flow/test_z.py": Z_HELPER.replace("class TestZ:", "class TestZ(object):")}
     project = _project(graph, tmp_path, monkeypatch, files)
     sel = _select(project, "tests/flow/test_z.py", "return 5", line="x = 0")
     assert set(sel["tests"]) == {"tests/flow/test_z.py::TestZ::test_z"}, sel
