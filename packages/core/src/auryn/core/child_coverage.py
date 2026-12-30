@@ -563,6 +563,9 @@ def _contained(tree) -> bool:
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value != "__main__" \
                 and "__" in node.value and id(node) not in docs:
             return False  # a dunder name in a string: what attrgetter, a format field... reach it by
+        if isinstance(node, ast.Call) and (any(isinstance(x, ast.Starred) for x in node.args)
+                                           or any(k.arg is None for k in node.keywords)):
+            return False  # `f(*args)`, `f(**kw)`: what a call is handed, unchecked
         if isinstance(node, ast.Name):
             if node.id in _DYNAMIC:
                 return False
@@ -737,7 +740,9 @@ def isolated_script(args, executable=None, cwd=None, shell=False):
         return None
     try:
         words = [os.fsdecode(a) for a in args]
-        prog = os.fsdecode(executable) if executable is not None else words[0]
+        if executable is not None:  # argv[0] then names anything, and `sys.executable` may follow it
+            return None
+        prog = words[0]
         if cwd is not None and os.sep in prog and not os.path.isabs(prog):
             prog = os.path.join(os.fsdecode(cwd), prog)
         # this very interpreter, by its path: not a launcher whose #! names one, nor a name on PATH

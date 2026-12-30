@@ -229,7 +229,10 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     launcher.write_text(f"#!{sys.executable}\nimport runpy\n")
     launcher.chmod(0o755)
     assert child_coverage.isolated_script([str(launcher), "-I", "-S", "w.py"], cwd=str(tmp_path)) is None
-    assert child_coverage.isolated_script(["ps", "-I", "-S", "w.py"], executable=sys.executable, cwd=str(tmp_path)) is not None
+    # an executable given: argv[0] then names what `sys.executable` reports in the child, anything
+    assert child_coverage.isolated_script(["ps", "-I", "-S", "w.py"], executable=sys.executable, cwd=str(tmp_path)) is None
+    assert child_coverage.isolated_script([str(launcher), "-I", "-S", "w.py"], executable=sys.executable,
+                                          cwd=str(tmp_path)) is None
     assert child_coverage.isolated_script([sys.executable, "-I", "-S", "w.py"], cwd=str(tmp_path), shell=True) is None
 
 
@@ -350,6 +353,8 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import os\nf(os.path)\n", False),
     ("import os\np = getattr(os, 'path')\np.os.open('x', 1)\n", False),
     ("import sys\nsys.breakpointhook()\n", False),
+    ("import sys\nopen(*[sys.argv[0], 'w'])\n", False),
+    ("import sys\nopen(sys.argv[0], **{'mode': 'w'})\n", False),
     ("import os\n[f for f in os.supports_fd]\n", False),
     ("import os\nos.path.join('a', 'b')\n", True),
     ("import sys\nf = open\nf(sys.argv[0], 'w')\n", False),
