@@ -1,0 +1,229 @@
+"""A change outside every function, in a language whose code there runs nothing as a file loads
+(`test_impact._DECLARATIVE`: Rust), is read by name: a type, a field, an enum's variant, an import,
+an impl block's header change the code that names what they declare (and an impl's own functions).
+Its tests are those running that code -- not every test running any function of the file, nor
+(when no test ran the file: new since the coverage, or with no function) every test. Only what no
+name stands for keeps the file's rules: an item a macro writes, code a linker runs by symbol, a
+changed declaration of an existing module.
+
+Recorded as FalkorDB's flow tests are: a `command` runner copying each test's LCOV. One table per
+language (`CASES`): a project, the LCOV each test wrote, and per case an edit and the tests it
+selects -- add a language's cases beside Rust's."""
+
+from __future__ import annotations
+
+import json
+import re
+import textwrap
+
+import git
+import pytest
+from click.testing import CliRunner
+
+from auryn import cli
+from auryn.core import ingest
+from auryn.core.graph_client import GraphWriter
+
+RUST = {
+    "Cargo.toml": '[package]\nname = "proj"\nversion = "0.1.0"\nedition = "2021"\n',
+    "src/lib.rs": "pub mod error;\npub mod hot;\npub mod other;\npub mod pool;\n",
+    "src/pool.rs": textwrap.dedent("""\
+        use std::io::Read;
+        use std::sync::Mutex;
+
+        /// What workers share.
+        pub struct Workers {
+            pub count: usize,
+        }
+
+        impl Workers {
+            pub fn none() -> Self {
+                let count = 0;
+                Self { count }
+            }
+        }
+
+        /// What a worker holds, by its own count.
+        pub trait Holds {
+            fn held(
+                &self,
+                extra: usize,
+            ) -> usize;
+        }
+
+        impl Holds for Workers {
+            fn held(&self, extra: usize) -> usize { self.count + extra }
+        }
+
+        pub fn start(n: usize) -> usize {
+            let w = Workers::none();
+            w.held(n)
+        }
+
+        pub fn spare(n: usize) -> usize {
+            let m = Mutex::new(n);
+            *m.lock().unwrap() * 2
+        }
+        """),
+    # declarations only: no function, so no report measures it
+    "src/error.rs": textwrap.dedent("""\
+        /// Why a write stops.
+        #[derive(Debug)]
+        pub enum WriteError {
+            NoVector(u64),
+            #[deprecated(
+                note = "a held round ends"
+            )]
+            RoundHeld,
+        }
+        """),
+    "src/hot.rs": textwrap.dedent("""\
+        pub fn hot(x: usize) -> usize {
+            let y = crate::pool::spare(x);
+            y + 1
+        }
+
+        pub fn fails() -> String {
+            let e = crate::error::WriteError::RoundHeld;
+            format!("{e:?}")
+        }
+        """),
+    # a `Workers` of its own: a change to pool.rs's is not one to it
+    "src/other.rs": textwrap.dedent("""\
+        use std::num::Wrapping;
+
+        pub struct Workers {
+            pub n: Wrapping<u8>,
+        }
+
+        fn make() -> Workers {
+            Workers { n: Wrapping(1) }
+        }
+
+        pub fn other() -> u8 {
+            let w: Workers = make();
+            w.n.0
+        }
+        """),
+}
+
+# each test's report: the lines it ran, of the functions named (their bodies)
+RUST_RUNS = {
+    "test_start": {"src/pool.rs": ["none", "start"]},
+    "test_spare": {"src/pool.rs": ["spare"], "src/hot.rs": ["hot"]},
+    "test_err": {"src/hot.rs": ["fails"]},
+    "test_other": {"src/other.rs": ["other"]},
+}
+
+# (edits: path -> (old, new) or a new file's text; the tests selected; whether main ran every test)
+RUST_CASES = {
+    "a struct's field: the code naming the struct": (
+        {"src/pool.rs": ("pub count: usize,", "pub count: u64,")}, {"test_start"}),
+    "an enum's new variant, in a file no report measured": (
+        {"src/error.rs": ("    RoundHeld,\n", "    RoundHeld,\n    NotWanted,\n")}, {"test_err"}),
+    "a literal in a variant's attribute, on a line of its own: the code naming it": (
+        {"src/error.rs": ('"a held round ends"', '"a held round stops"')}, {"test_err"}),
+    "an attribute of an enum: the code naming it": (
+        {"src/error.rs": ("#[derive(Debug)]", "#[derive(Debug, Clone)]")}, {"test_err"}),
+    "a parameter of a trait's function, on a line of its own: the code calling it": (
+        {"src/pool.rs": ("        extra: usize,\n", "        extra: u64,\n")}, {"test_start"}),
+    "the end of a trait function's signature: the code calling it": (
+        {"src/pool.rs": ("    ) -> usize;", "    ) -> u64;")}, {"test_start"}),
+    "an impl block's header: its functions": (
+        {"src/pool.rs": ("impl Workers {", "impl Workers where Self: Sized {")}, {"test_start"}),
+    "an import nothing reads differently": (
+        {"src/pool.rs": ("use std::sync::Mutex;", "use std::sync::{Mutex, RwLock};")}, set()),
+    "an import rebinding a name: the functions reading it": (
+        {"src/pool.rs": ("use std::sync::Mutex;", "use parking_lot::Mutex;")}, {"test_spare"}),
+    "an import of a trait no code names (its methods'): every function of its scope": (
+        {"src/pool.rs": ("use std::io::Read;", "use std::io::BufRead;")}, {"test_start", "test_spare"}),
+    "an import a declaration reads: the code naming what it declares": (
+        {"src/other.rs": ("use std::num::Wrapping;", "use core::num::Wrapping;")}, {"test_other"}),
+    "a new file and its module declaration": (
+        {"src/fresh.rs": "pub struct Fresh;\n", "src/lib.rs": ("pub mod error;\n", "pub mod error;\npub mod fresh;\n")},
+        set()),
+    # what no name stands for: the file's own rules (every test running a function of it)
+    "an item a macro writes": (
+        {"src/pool.rs": ("/// What workers share.", "thread_local! {\n    static SEEN: u8 = 1;\n}\n\n/// What workers share.")},
+        {"test_start", "test_spare"}),
+    "code run by symbol": (
+        {"src/pool.rs": ("/// What workers share.", "#[no_mangle]\npub static SEEN: u8 = 1;\n\n/// What workers share.")},
+        {"test_start", "test_spare"}),
+}
+
+CASES = {"rust": (RUST, RUST_RUNS, RUST_CASES)}
+
+
+def _body_lines(text: str, name: str) -> list[int]:
+    """The lines of function `name`'s body (by its braces), 1-based."""
+    lines = text.split("\n")
+    start = next(i for i, ln in enumerate(lines) if re.search(rf"\bfn {name}\b", ln))
+    depth, out = 0, []
+    for i in range(start, len(lines)):
+        if depth > 0 and lines[i].strip() not in ("}", ""):
+            out.append(i + 1)
+        depth += lines[i].count("{") - lines[i].count("}")
+        if depth == 0 and i > start:
+            break
+    return out
+
+
+def _lcov(files: dict[str, str], runs: dict[str, list[str]]) -> str:
+    return "".join(f"SF:{path}\n" + "".join(f"DA:{n},1\n" for fn in fns for n in _body_lines(files[path], fn))
+                   + "end_of_record\n" for path, fns in runs.items())
+
+
+def _commit(repo, msg):
+    repo.git.add(A=True)
+    repo.index.commit(msg, author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    return repo.head.commit.hexsha
+
+
+def _setup(graph, tmp_path, monkeypatch, files, runs):
+    root, reports = tmp_path / "proj", tmp_path / "lcov"
+    reports.mkdir()
+    for test, ran in runs.items():
+        (reports / f"{test}.info").write_text(_lcov(files, ran))
+        files = {**files, f"tests/flow/{test}.py": f"def {test}():\n    pass\n"}
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    listing = "\\\\n".join(f"tests/flow/{t}.py" for t in runs)
+    (root / ".auryn").mkdir()
+    (root / ".auryn" / "tests.toml").write_text(
+        f'[[runner]]\nname = "flow"\nkind = "command"\nlist = "printf \'{listing}\\\\n\'"\n'
+        f'run = "cp {reports}/$(basename {{id}} .py).info {{coverage_out}}"\nformat = "lcov"\n')
+    repo = git.Repo.init(str(root), initial_branch="main")
+    base = _commit(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    res = CliRunner().invoke(cli.cli, ["coverage", "collect", "--path", str(root), "--jobs", "1", "--runner", "flow"])
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    return root, repo, base
+
+
+def _change(root, repo, edits):
+    for rel, edit in edits.items():
+        path = root / rel
+        if isinstance(edit, str):
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(edit)
+            continue
+        old, new = edit
+        text = path.read_text()
+        assert text.count(old) == 1, old
+        path.write_text(text.replace(old, new))
+    return _commit(repo, "change")
+
+
+@pytest.mark.parametrize("language, case", [(lang, case) for lang, (_f, _r, cases) in CASES.items() for case in cases])
+def test_a_declaration_change_selects_the_tests_running_code_naming_it(graph, tmp_path, monkeypatch, language, case):
+    files, runs, cases = CASES[language]
+    edits, expected = cases[case]
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, files, runs)
+    head = _change(root, repo, edits)
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    sel = json.loads(res.stdout)
+    assert not sel["run_all"], sel["run_all"]
+    assert {t.split("::")[0].rsplit("/", 1)[-1].removesuffix(".py") for t in sel["tests"]} == expected, sel["tests"]
