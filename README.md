@@ -307,7 +307,7 @@ Infrastructure files are read too: Dockerfiles, Docker Compose, Kubernetes, Helm
 | Kubernetes · Helm · Kustomize | `k8s` `helm` `kustomize` | PyYAML (charts and overlays are read, not rendered) |
 | Terraform / OpenTofu | `terraform` | python-hcl2 |
 | GitHub Actions workflows | `ci` | PyYAML |
-| Cross-language links | `http` `orm` `grpc` `graphql` `events` | HTTP call → endpoint, ORM model → table, gRPC call → handler, GraphQL operation → resolver, publisher → subscriber |
+| Cross-language links | `http` `orm` `grpc` `graphql` `events` | HTTP call → endpoint, ORM model → table, gRPC call → handler, GraphQL operation → resolver, publisher → subscriber, Celery task sender → task |
 | Docs: Markdown | `docs` (built in) | pulldown-cmark (pyromark); doc section → the code it names |
 
 The built-in `docs` ingestor reads Markdown. It puts a repo's docs in the graph: a section per heading, linked to the code it names (a code span, an import in an example, a link to a source file). `related(id, edge_types=["LINKS_TO"])` lists the doc sections that name a symbol (`in`) and the code and docs a section points at (`out`). Translated docs (a folder or file name with a non-English locale code, like `docs/de/` or `README.zh-CN.md`) are left out (`AURYN_DOC_COPIES=keep` reads them), and so are the two kinds of link that are wrong too often: a bare name and a name several symbols share (`AURYN_DOC_LINKS=all` links them). Set either variable where every sync sees it, the git hooks' too: a sync without it goes back to the default. See [ADR 0009](docs/adr/0009-documentation-layer.md).

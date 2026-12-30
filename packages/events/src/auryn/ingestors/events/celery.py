@@ -52,6 +52,7 @@ import textwrap
 from collections import defaultdict
 from dataclasses import dataclass, field
 
+from auryn.core.graph_client import SHARED_NODE_LABEL as E
 from auryn.core.graph_client import GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import TOPLEVEL_SOURCE
 
@@ -155,24 +156,25 @@ class _Context:
     """Who uses Celery: the module ids that import it (with the names they import), create the app, or
     import from a module that does."""
 
-    def __init__(self, writer: GraphWriter, celery_ids: list[str]):
+    def __init__(self, writer: GraphWriter, celery_ids: list[str], modules: dict[str, str]):
         self.imported: dict[str, set[str]] = defaultdict(set)  # module id -> names imported from celery
         for mid, names in ro_rows_chunked(
-                writer, "MATCH (m)-[r:IMPORTS]->(x) WHERE x.id IN $ids RETURN m.id, r.names",
+                writer, f"MATCH (x:{E}) WHERE x.id IN $ids MATCH (m)-[r:IMPORTS]->(x) RETURN m.id, r.names",
                 {"ids": celery_ids}, "ids"):
             self.imported[str(mid)].update(str(n) for n in names or ())
-        apps = {str(mid) for label in ("Function", "Class") for (mid,) in _rows(  # `app = Celery(...)`
+        # `app = Celery(...)`, at module scope or in a factory function of the module
+        apps = {_module_of(str(cid), modules) for label in ("Function", "Class") for (cid,) in _rows(
             writer, f"MATCH (f:{label} {{name: 'Celery'}}) WHERE f.id STARTS WITH $p "
-            "MATCH (m)-[:CALLS]->(f) RETURN DISTINCT m.id", {"p": _CELERY_MODULE})}
+            "MATCH (c)-[:CALLS]->(f) RETURN DISTINCT c.id", {"p": _CELERY_MODULE})} - {None}
         exporters = set(apps)
         if apps:  # a package re-exporting the app (`from .celery import app as celery_app`) shares it
             exporters.update(str(mid) for (mid,) in ro_rows_chunked(
-                writer, "MATCH (p)-[:IMPORTS]->(a) WHERE a.id IN $ids RETURN DISTINCT p.id", {"ids": sorted(apps)},
+                writer, f"MATCH (a:{E}) WHERE a.id IN $ids MATCH (p)-[:IMPORTS]->(a) RETURN DISTINCT p.id", {"ids": sorted(apps)},
                 "ids"))
         self.aware = set(self.imported) | exporters
         if exporters:
             self.aware.update(str(mid) for (mid,) in ro_rows_chunked(
-                writer, "MATCH (m)-[:IMPORTS]->(e) WHERE e.id IN $ids RETURN DISTINCT m.id",
+                writer, f"MATCH (e:{E}) WHERE e.id IN $ids MATCH (m)-[:IMPORTS]->(e) RETURN DISTINCT m.id",
                 {"ids": sorted(exporters)}, "ids"))
 
 
@@ -209,10 +211,10 @@ def extract(writer: GraphWriter) -> CeleryLayer | None:
     celery_ids = _celery_modules(writer)
     if not celery_ids:
         return None
-    ctx = _Context(writer, celery_ids)
     modules = {str(mid): str(dotted or "") for mid, dotted in _rows(
         writer, "MATCH (m) WHERE (m:Module OR m:Package) AND m.id STARTS WITH $p RETURN m.id, m.dotted_path",
         {"p": _PY})}
+    ctx = _Context(writer, celery_ids, modules)
     layer = CeleryLayer()
     tasks: dict[str, _Task] = {}   # task object's qualified name -> task
     bound: dict[str, str] = {}     # subscriber id of a bound task / a task class's method owner -> object qname
@@ -223,7 +225,8 @@ def extract(writer: GraphWriter) -> CeleryLayer | None:
     for mid, src in toplevel.items():
         if mid in ctx.aware:
             _toplevel_tasks(mid, modules.get(mid, ""), src, ctx, writer, tasks)
-    routes = _routes(toplevel.values())
+    settings = _settings_classes(writer)  # django-configurations style: settings as class attributes
+    routes = _routes([*toplevel.values(), *(src for src, _ in settings.values())])
     for task in tasks.values():
         queue = task.queue or _route_queue(routes, task.name)
         layer.add("subscribes", task.node, task.name, task.how, task.resolution, queue)
@@ -241,6 +244,8 @@ def extract(writer: GraphWriter) -> CeleryLayer | None:
         mid = _module_of(cid, modules)
         _scan(tree, (cid, label), mid, modules.get(mid, "") if mid else "", ctx, tasks, bound,
               imports.get(mid, []), placeholders.get((cid, label), {}), layer)
+    for node, (_, body) in settings.items():
+        _beat(body, node, layer)
     for (cid, label), by_method in placeholders.items():  # resolved calls no parsed source accounted for
         for method, qnames in by_method.items():
             for q in qnames:
@@ -288,7 +293,7 @@ def _class_tasks(writer: GraphWriter, ctx: _Context, modules: dict[str, str], ta
     frontier = set(roots)
     for _ in range(8):  # project subclasses of a task class, a few levels down
         rows = ro_rows_chunked(
-            writer, "MATCH (m)-[:HAS_TYPE]->(s:Class)-[:EXTENDS]->(c:Class) WHERE c.id IN $ids "
+            writer, f"MATCH (c:{E}) WHERE c.id IN $ids MATCH (m)-[:HAS_TYPE]->(s:Class)-[:EXTENDS]->(c:Class) "
             "RETURN s.id, c.id, m.id, s.qualified_name, s.source", {"ids": sorted(frontier)}, "ids")
         frontier = set()
         for sid, cid, mid, qname, src in rows:
@@ -300,11 +305,11 @@ def _class_tasks(writer: GraphWriter, ctx: _Context, modules: dict[str, str], ta
         if not frontier:
             break
     runs = {str(cid): (str(rid), str(lbl)) for cid, rid, lbl in ro_rows_chunked(
-        writer, "MATCH (c:Class)-[:HAS_METHOD]->(r:Method {name: 'run'}) WHERE c.id IN $ids "
+        writer, f"MATCH (c:{E}) WHERE c.id IN $ids MATCH (c:Class)-[:HAS_METHOD]->(r:Method {{name: 'run'}}) "
         f"RETURN c.id, r.id, {semantic_label('r')}", {"ids": sorted(classes)}, "ids")}
     methods = defaultdict(list)
     for cid, rid in ro_rows_chunked(
-            writer, "MATCH (c:Class)-[:HAS_METHOD]->(r:Method) WHERE c.id IN $ids RETURN c.id, r.id",
+            writer, f"MATCH (c:{E}) WHERE c.id IN $ids MATCH (c:Class)-[:HAS_METHOD]->(r:Method) RETURN c.id, r.id",
             {"ids": sorted(classes)}, "ids"):
         methods[str(cid)].append(str(rid))
     for cid, (mid, qname, src) in classes.items():
@@ -336,11 +341,28 @@ def _toplevel_sources(writer: GraphWriter) -> dict[str, str]:
         f"RETURN m.id, m.{TOPLEVEL_SOURCE}", {"p": _PY}) if src}
 
 
+def _settings_classes(writer: GraphWriter) -> dict[tuple[str, str], tuple[str, ast.Module]]:
+    """(class id, label) -> (source, its body less its methods) for the classes whose body names a beat
+    schedule or task routes (`class Settings: CELERY_BEAT_SCHEDULE = {...}`)."""
+    conds = " OR ".join(f"c.source CONTAINS '{k}'" for k in _BEAT_KEYS + _ROUTE_KEYS)
+    out = {}
+    for cid, lbl, src in _rows(writer, f"MATCH (c:Class) WHERE c.id STARTS WITH $p AND ({conds}) "
+                               f"RETURN c.id, {semantic_label('c')}, c.source", {"p": _PY}):
+        tree = _parse(str(src or ""))
+        cls = tree.body[0] if tree and tree.body and isinstance(tree.body[0], ast.ClassDef) else None
+        if cls is None:
+            continue
+        body = ast.Module(body=[s for s in cls.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                                                             ast.ClassDef))], type_ignores=[])
+        out[(str(cid), str(lbl))] = (ast.unparse(body), body)
+    return out
+
+
 def _module_labels(writer: GraphWriter, toplevel: dict[str, str]) -> list[tuple[str, str]]:
     if not toplevel:
         return []
     return [(str(mid), str(lbl)) for mid, lbl in ro_rows_chunked(
-        writer, f"MATCH (m) WHERE m.id IN $ids RETURN m.id, {semantic_label('m')}", {"ids": sorted(toplevel)}, "ids")
+        writer, f"MATCH (m:{E}) WHERE m.id IN $ids RETURN m.id, {semantic_label('m')}", {"ids": sorted(toplevel)}, "ids")
         if lbl in ("Module", "Package")]
 
 
@@ -375,7 +397,7 @@ def _toplevel_tasks(mid: str, dotted: str, src: str, ctx: _Context, writer: Grap
         return
     qnames = [f"{dotted}.{target}" if dotted else target for _, target, _, _, _ in found]
     nodes = {str(q): (str(i), str(lbl)) for q, i, lbl in ro_rows_chunked(
-        writer, "MATCH (m {id: $mid})-[:HAS_FUNCTION]->(f:Function) WHERE f.qualified_name IN $q "
+        writer, f"MATCH (m:{E} {{id: $mid}})-[:HAS_FUNCTION]->(f:Function) WHERE f.qualified_name IN $q "
         f"RETURN f.qualified_name, f.id, {semantic_label('f')}", {"mid": mid, "q": qnames}, "q")}
     for (alias, target, name, queue, how), q in zip(found, qnames):
         if how == "register_task":
@@ -475,31 +497,66 @@ def _imports(writer: GraphWriter, mids: set[str]) -> dict[str, list[tuple[str, s
     if not mids:
         return out
     for mid, dotted, names in ro_rows_chunked(
-            writer, "MATCH (m)-[r:IMPORTS]->(t) WHERE m.id IN $ids AND t.dotted_path IS NOT NULL "
+            writer, f"MATCH (m:{E}) WHERE m.id IN $ids MATCH (m)-[r:IMPORTS]->(t) WHERE t.dotted_path IS NOT NULL "
             "RETURN m.id, t.dotted_path, r.names", {"ids": sorted(mids)}, "ids"):
         out[str(mid)].extend((str(n), str(dotted)) for n in names or ())
     return out
 
 
-def _resolve(recv: str, dotted: str, imports: list[tuple[str, str]], tasks: dict[str, _Task]) -> set[str]:
-    """The task objects a receiver expression names: the module's own (`send` -> `<module>.send`), or
-    through an import -- `from a.b import x` (`x` -> `a.b.x`), `import a.b` (`a.b.x`), `import a.b as m`
-    (`m.x` -> `a.b.x`), `from a import b` (`b.x` -> `a.b.x`)."""
+def _resolve(recv: str, dotted: str, imports: list[tuple[str, str]], local: dict[str, str],
+             tasks: dict[str, _Task]) -> set[str]:
+    """The task objects a receiver expression names: through an import in the function itself (`local`:
+    name -> what it binds, exact), the module's own (`send` -> `<module>.send`), or through a module-level
+    import (`imports`, whose names are the LOCAL ones -- the Module's IMPORTS edges): `from a.b import x`
+    (`x` -> `a.b.x`), `import a.b` (`a.b.x`), `import a.b as m` (`m.x` -> `a.b.x`), `from a import b`
+    (`b.x` -> `a.b.x`). `from a import b as m` keeps only `m`: `m.x` links when exactly one module right
+    under `a` has a task `x`."""
+    head, _, rest = recv.partition(".")
+    if head in local:  # a function-level import shadows the module's names
+        q = f"{local[head]}.{rest}" if rest else local[head]
+        return {q} if q in tasks else set()
     found = set()
     own = f"{dotted}.{recv}" if dotted else recv
     if own in tasks:
         found.add(own)
-    head, _, rest = recv.partition(".")
-    for local, target in imports:
-        if local != head:
+    for name, target in imports:
+        if name != head:
             continue
         cands = {f"{target}.{recv}"}
-        if target == local or target.startswith(local + "."):
+        if target == name or target.startswith(name + "."):
             cands.add(recv)                      # `import a.b`: the receiver is the full path
         if rest:
             cands.add(f"{target}.{rest}")        # `import a.b as m`: m.x
-        found.update(c for c in cands if c in tasks)
+        hits = {c for c in cands if c in tasks}
+        if not hits and rest and "." not in rest:  # `from a import b as m`: m.x is a.<one module>.x
+            under = [q for q in tasks if q.startswith(f"{target}.") and q.endswith(f".{rest}")
+                     and "." not in q[len(target) + 1:-len(rest) - 1]]
+            hits = set(under) if len(under) == 1 else set()
+        found.update(hits)
     return found
+
+
+def _local_imports(tree: ast.Module, dotted: str, is_package: bool) -> dict[str, str]:
+    """name -> the dotted path it binds, for the imports written inside a function (`from a.b import x
+    as y` -> y: a.b.x; `import a.b as m` -> m: a.b; `import a.b` -> a: a; relative ones against the
+    caller's module)."""
+    out: dict[str, str] = {}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                out[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+        elif isinstance(n, ast.ImportFrom):
+            base = n.module or ""
+            if n.level:
+                parts = dotted.split(".") if dotted else []
+                keep = len(parts) - n.level + (1 if is_package else 0)
+                if keep < 0:
+                    continue
+                base = ".".join(parts[:keep] + ([base] if base else []))
+            for a in n.names:
+                if a.name != "*" and base:
+                    out[a.asname or a.name] = f"{base}.{a.name}"
+    return out
 
 
 def _scan(tree: ast.Module, node: tuple[str, str], mid: str | None, dotted: str, ctx: _Context,
@@ -507,6 +564,7 @@ def _scan(tree: ast.Module, node: tuple[str, str], mid: str | None, dotted: str,
           resolved: dict[str, set[str]], layer: CeleryLayer) -> None:
     names = ctx.imported.get(mid, set()) if mid else set()
     aware = mid in ctx.aware if mid else False
+    local = _local_imports(tree, dotted, "/package/" in (mid or ""))
     parents: dict[int, ast.AST] = {}
     for parent in ast.walk(tree):
         for child in ast.iter_child_nodes(parent):
@@ -539,7 +597,7 @@ def _scan(tree: ast.Module, node: tuple[str, str], mid: str | None, dotted: str,
             if recv == "self" and node[0] in bound:
                 targets.add(bound[node[0]])
             elif recv:
-                targets = _resolve(recv, dotted, imports, tasks)
+                targets = _resolve(recv, dotted, imports, local, tasks)
                 if not targets:  # the ingestor's own resolution (an import alias), matched by method name
                     cands = resolved.get(func.attr, set())
                     targets = {q for q in cands if q.rsplit(".", 1)[-1] == recv.rsplit(".", 1)[-1]} or \

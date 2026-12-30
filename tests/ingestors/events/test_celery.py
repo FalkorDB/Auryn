@@ -296,6 +296,7 @@ def test_cross_module_imports_and_aliases(graph, tmp_path):
         import proj.tasks
         import proj.tasks as tt
         from proj import tasks
+        from proj import tasks as pt
         from proj.tasks import add as plus
 
         def go():
@@ -303,10 +304,22 @@ def test_cross_module_imports_and_aliases(graph, tmp_path):
             tt.mul.delay(1, 2)
             tasks.on_error.delay()
             plus.delay(3, 4)
+
+        def aliased_package():
+            pt.mul.delay(1, 2)  # `from a import b as m`: m.x is the one task x right under a
+
+        def local_imports():
+            from proj.tasks import add as total
+            from .tasks import on_error
+            total.s(1, 2)
+            on_error.delay()
         """})
-    assert {(a, t) for a, t in _pubs(graph) if a == "proj.views.go"} == {
+    pubs = _pubs(graph)
+    assert {(a, t) for a, t in pubs if a == "proj.views.go"} == {
         ("proj.views.go", "proj.tasks.add"), ("proj.views.go", "proj.tasks.mul"),
         ("proj.views.go", "proj.tasks.on_error")}
+    assert {t for a, t in pubs if a == "proj.views.aliased_package"} == {"proj.tasks.mul"}
+    assert {t for a, t in pubs if a == "proj.views.local_imports"} == {"proj.tasks.add", "proj.tasks.on_error"}
 
 
 def test_periodic_tasks(graph, tmp_path):
@@ -331,6 +344,12 @@ def test_periodic_tasks(graph, tmp_path):
                 "nightly": {"task": "proj.tasks.on_error", "schedule": 3600},
             }
             CELERYBEAT_SCHEDULE = dict(old=dict(task="proj.tasks.mul", schedule=60))
+
+            class Production:
+                CELERY_BEAT_SCHEDULE = {"hourly": {"task": "proj.tasks.add", "schedule": 3600}}
+
+                def unrelated(self):
+                    return {"task": "proj.tasks.on_error"}
             """,
     })
     links = {(a, t): how for a, rel, t, how in _links(graph) if rel == "PUBLISHES_TO"}
@@ -338,6 +357,8 @@ def test_periodic_tasks(graph, tmp_path):
     assert links[("settings", "proj.tasks.on_error")] == ("beat",)
     assert links[("settings", "proj.tasks.mul")] == ("beat",)
     assert links[("proj.celery.setup_periodic_tasks", "proj.tasks.mul")] == ("periodic", "s")
+    assert links[("settings.Production", "proj.tasks.add")] == ("beat",)   # a settings class's attribute
+    assert ("settings.Production", "proj.tasks.on_error") not in links    # a dict in a method is no schedule
     assert ("proj.celery", "proj.tasks.add") in _hops(graph)
     assert graph.query("MATCH (m:Module {dotted_path: 'proj.celery'})-[r:PUBLISHES_TO]->() RETURN r.queues"
                        ).result_set == [[["beat"]]]

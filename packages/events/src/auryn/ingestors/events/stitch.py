@@ -11,6 +11,9 @@ under the client's own package name, so another package's `Topic` field is no pu
 That set never runs on other languages, where a capitalised `Publish("x", ...)` is not reliably a broker
 call.
 
+Python Celery tasks get a pass of their own (celery.py): a task's sender is linked to the task through a
+Topic keyed by the task name (`topic://celery/<name>`), with `provenance: "celery"` and a `celery` INVOKES.
+
 Golden path:
 
     publisher -PUBLISHES_TO-> Topic <-SUBSCRIBES_TO- subscriber
@@ -20,8 +23,8 @@ Reads each callable's stored `source` (no file I/O, like auryn-orm). Comments ar
 commented-out publish must not mint an edge), only a COMPLETE string literal is accepted as a topic (a
 concatenated `"orders." + tenant` is ignored, not captured as `orders.`), and a multi-topic
 `subscribe(['a','b'])` / `@KafkaListener(topics={'a','b'})` links to EVERY topic. Idempotent +
-order-independent (owns its whole Topic + PUBLISHES_TO/SUBSCRIBES_TO layer and its `message-bus`
-INVOKES edges). Heuristic by nature: only a string-literal topic is resolved (a topic held in a
+order-independent (owns its whole Topic + PUBLISHES_TO/SUBSCRIBES_TO layer and its `message-bus` and
+`celery` INVOKES edges). Heuristic by nature: only a string-literal topic is resolved (a topic held in a
 variable/constant is not)."""
 
 from __future__ import annotations

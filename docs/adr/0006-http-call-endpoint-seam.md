@@ -93,10 +93,11 @@ the caller-side unresolved endpoint is a placeholder `APIEndpoint`, not a bespok
   `EXPOSES_ENDPOINT` both point into it), which a one-direction walk can't turn, so the hook also writes
   `caller -INVOKES {via: "http"}-> handler`. The GraphQL seam writes the same edge with `via: "graphql"`,
   and the message-bus stitch (`auryn-events`) writes `publisher -INVOKES {via: "message-bus", topics}->
-  subscriber` across a `Topic`, which is the same "V". Each stitch clears only its own (by `provenance`).
+  subscriber` across a `Topic`, which is the same "V" (and `via: "celery"` from a Celery task's sender to
+  the task, across a `Topic` keyed by the task name). Each stitch clears only its own (by `provenance`).
   The reachability walks follow every `INVOKES`. A message-bus hop is fire-and-forget, so the publisher
   does not depend on its subscribers: `impact_of_diff`, a dependency walk, leaves out the `via` values in
-  `graph_queries.ASYNC_VIA`.
+  `graph_queries.ASYNC_VIA` (`message-bus`, `celery`).
 - **Shared-node lifecycle.** Because the endpoint id is route-keyed, it sits *outside* any single
   project's id-prefix, so a project's own resync can't reclaim it (the same property caller placeholders
   already had). The hook GCs an endpoint once it has no caller, no declared handler and no Ingress
