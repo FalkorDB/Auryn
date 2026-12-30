@@ -250,7 +250,19 @@ Z_HELPER = FILES["tests/flow/test_z.py"].replace(
     {"tests/flow/base.py": FILES["tests/flow/base.py"] + "\n    def bridge(self):\n        return self.zhelp()\n",
      "tests/flow/test_z.py": "from tests.flow.base import FlowBase\n\n\n" + Z_HELPER.replace(
          "class TestZ:", "class TestZ(FlowBase):") + "\n\ndef via():\n    return TestZ().bridge()\n"},
-], ids=["none", "conftest-fixture", "getattr", "inherited-template-method"])
+    # an alias in the class's body, called from outside
+    {"tests/flow/test_z.py": Z_HELPER.replace("    def test_z(self):", "    alias = zhelp\n\n    def test_z(self):")
+     + "\n\ndef other():\n    return TestZ().alias()\n"},
+    # a mixin's method calling it on itself, through a class extending both
+    {"tests/flow/base.py": FILES["tests/flow/base.py"] + "\n    def bridge(self):\n        return self.zhelp()\n",
+     "tests/flow/test_z.py": "from tests.flow.base import FlowBase\n\n\n" + Z_HELPER
+     + "\n\nclass TestChild(TestZ, FlowBase):\n    pass\n\n\ndef via():\n    return TestChild().bridge()\n"},
+    # a module function in the extended class's file calling the method that calls it
+    {"tests/flow/base.py": FILES["tests/flow/base.py"] + "\n    def bridge(self):\n        return self.zhelp()\n"
+     "\n\ndef via(obj):\n    return obj.bridge()\n",
+     "tests/flow/test_z.py": "from tests.flow.base import FlowBase\n\n\n" + Z_HELPER.replace(
+         "class TestZ:", "class TestZ(FlowBase):")},
+], ids=["none", "conftest-fixture", "getattr", "inherited-template-method", "alias", "mixin", "module-function-above"])
 def test_a_method_reached_from_outside_where_no_pass_resolves_keeps_the_folder_fallback(graph, tmp_path, monkeypatch,
                                                                                          extra):
     project = _project(graph, tmp_path, monkeypatch, {**FILES, "tests/flow/test_z.py": Z_HELPER, **extra})
@@ -269,3 +281,16 @@ def test_a_class_whose_file_the_graph_lacks_counts_as_called_from_outside(projec
     assert test_impact._class_of_tests(graph, [helper])[helper].outside is False
     graph.query("MATCH (c) WHERE c.name = 'TestY' SET c.file_path = NULL, c.path = NULL")
     assert test_impact._class_of_tests(graph, [helper])[helper].outside is True
+
+
+def test_two_methods_of_a_class_changed_with_a_star_importing_conftest(graph, tmp_path, monkeypatch):
+    """Each changed method scans its files: the second must find the file cache as the first left it."""
+    project = _project(graph, tmp_path, monkeypatch, {**FILES, "tests/flow/test_z.py": Z_HELPER,
+                                                      "tests/flow/conftest.py": "from tests.flow.test_z import *\n"})
+    root, repo, base = project
+    text = (root / "tests/flow/test_z.py").read_text()
+    (root / "tests/flow/test_z.py").write_text(text.replace("self.z = 1", "self.z = 2").replace("return 5", "return 6"))
+    head = _commit(repo, "change")
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    assert "tests/flow/test_z.py::TestZ::test_z" in json.loads(res.stdout)["tests"]

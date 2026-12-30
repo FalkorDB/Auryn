@@ -3274,8 +3274,8 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
         return out
     kids = sorted(set(owner.values()))
     subs, deeper = _subtypes_of(graph, kids, _CLASS_DEPTH)
-    high = {k for k, ups in _supertypes(graph, kids, _CLASS_DEPTH + 1).items()
-            if len(ups) > len(_supertypes(graph, [k], _CLASS_DEPTH)[k])}
+    near = _supertypes(graph, kids, _CLASS_DEPTH)
+    high = {k for k, ups in _supertypes(graph, kids, _CLASS_DEPTH + 1).items() if len(ups) > len(near[k])}
     classes = sorted(set(kids) | {c for k in kids for c in subs.get(k, ())})
     ups = _supertypes(graph, classes, _CLASS_DEPTH)  # whose test methods each class inherits
     holders = sorted(set(classes) | {a for c in classes for a in ups.get(c, ())})
@@ -3324,8 +3324,8 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
                     nxt.add(cid)
             frontier = nxt
         outside = outside or bool(frontier)  # a chain longer than the walk: unknown
-        inherited = {m: info.get(a, (None, None))[1] or "" for a in ups.get(kid, ()) for m in methods.get(a, ())
-                     if m not in members}
+        inherited = {m: info.get(a, (None, None))[1] or "" for c in cs for a in ups.get(c, ())
+                     for m in methods.get(a, ()) if m not in members}  # (of every class of them: a mixin too)
         outside = outside or not all(inherited.values())
         out[mid] = _ClassTests(info.get(kid, (None,))[0] or "", rids, {(f, n) for f, n in told if f and n}, outside,
                                {method_name[m].rsplit(".", 1)[-1] for m in seen if method_name.get(m)}, members,
@@ -6356,28 +6356,28 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     if not d:
                         break
                     d = posixpath.dirname(d)
-            texts: dict[str, list[str]] = {}
+            scan_lines: dict[str, list[str]] = {}
             skips: dict[str, set[int]] = {}
             unread = False
-            for f in sorted(scan | set(ct.inherited.values())):
+            scan |= set(ct.inherited.values())  # (a module function there may call one of them)
+            for f in sorted(scan):
                 t = _read(source_root, f)
                 if t is None:
-                    unread = unread or f not in scan or f in homes or f in modules  # (no such conftest.py)
+                    unread = unread or f in homes or f in ct.inherited.values() or f in modules  # (no such conftest.py)
                     continue
-                texts[f], skips[f] = t.splitlines(), set(inert_lines(f, t) or ())
-            mine = [x for f in texts for x in spans.get(f, ()) if x.id in ct.members]
-            above = [x for f in texts for x in spans.get(f, ()) if x.id in ct.inherited]
+                scan_lines[f], skips[f] = t.splitlines(), set(inert_lines(f, t) or ())
+            mine = [x for f in scan_lines for x in spans.get(f, ()) if x.id in ct.members]
+            above = [x for f in scan_lines for x in spans.get(f, ()) if x.id in ct.inherited]
 
             def calls(body: str, names: set[str]) -> bool:
-                """A use of one of `names`: called, an attribute, or quoted -- not its own `def`."""
-                return any(re.search(rf"(?<!def )(?<![\w.]){re.escape(n)}\s*\(|\.{re.escape(n)}(?!\w)|"
-                                     rf"[\"']{re.escape(n)}[\"']", body) for n in names)
+                """A use of one of `names` (a call, an attribute, an alias, quoted) -- not its own `def`."""
+                return any(re.search(rf"(?<!def )(?<!\w){re.escape(n)}(?!\w)", body) for n in names)
 
             def on_self(body: str, names: set[str]) -> bool:
                 return any(re.search(rf"\b(?:self|cls)\.{re.escape(n)}(?!\w)", body) for n in names)
 
             def body(x) -> str:
-                return "\n".join(ln for n, ln in enumerate(texts[x.path][x.lo - 1:x.hi], x.lo) if n not in skips[x.path])
+                return "\n".join(ln for n, ln in enumerate(scan_lines[x.path][x.lo - 1:x.hi], x.lo) if n not in skips[x.path])
 
             dynamic = re.compile(r"\b(?:getattr|methodcaller|attrgetter)\s*\(|__dict__\s*\[")
             # by name too, through the classes' own methods (in any of those files): one using it (a
@@ -6399,11 +6399,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     if (on_self(b, names) if x.id in ct.inherited else calls(b, names)) or dynamic.search(b):
                         names.add(short)
                         grew = True
-            for f in sorted(scan & set(texts)):
+            for f in sorted(scan_lines):
                 if outside:
                     break
                 inside = [(x.lo, x.hi) for x in mine + above if x.path == f]
-                rest = "\n".join(ln for n, ln in enumerate(texts[f], 1)
+                rest = "\n".join(ln for n, ln in enumerate(scan_lines[f], 1)
                                  if n not in skips[f] and not any(lo <= n <= hi for lo, hi in inside))
                 outside = calls(rest, names) or bool(dynamic.search(rest))
             # what reaches it otherwise still selects (its callers, its file's importers: a call the
