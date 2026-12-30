@@ -193,6 +193,8 @@ def test_a_change_selects_by_what_the_isolated_child_runs(monkeypatch, graph, tm
     (["-I", "-S", "{s}"], True),
     (["-IS", "{s}", "arg"], True),
     (["-ISx", "{s}"], False),            # -x skips the line the scan parsed first
+    (["-I", "-S", "-"], False),           # stdin, whatever file is named `-`
+    (["-I", "-S", "--", "-"], False),
     (["-SI", "-u", "{s}"], True),
     (["-X", "dev", "-W", "ignore", "-I", "-S", "{s}"], True),
     (["-Xdev", "-I", "-S", "--", "{s}"], True),
@@ -208,7 +210,9 @@ def test_a_change_selects_by_what_the_isolated_child_runs(monkeypatch, graph, tm
 def test_what_counts_as_an_isolated_script_run(tmp_path, argv, script):
     s = tmp_path / "w.py"
     s.write_text(WATCH)
-    got = child_coverage.isolated_script([sys.executable, *(a.replace("{s}", str(s)) for a in argv)])
+    (tmp_path / "-").write_text(WATCH)  # a self-contained file named `-`: still not what `-` runs
+    got = child_coverage.isolated_script([sys.executable, *(a.replace("{s}", str(s)) for a in argv)],
+                                         cwd=str(tmp_path))
     assert (got is not None) == script, got
     if script:
         assert got == (str(s.resolve()), WATCH.count("\n"))
@@ -302,6 +306,9 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import subprocess, sys\nsys.modules['subprocess'].run(['python3', 'x.py'])\n", False),
     ("import subprocess\ndef subprocess():\n    pass\n", False),
     ("import os\ntry:\n    pass\nexcept OSError as os:\n    pass\n", False),
+    # round three
+    ("from os.path import exists\nexists.__globals__['__builtins__']\n", False),
+    ("import os\nos.__class__\n", False),
     ("import os\nif hasattr(os, 'register_at_fork'):\n    os.register_at_fork(after_in_child=print)\n", True),
 ])
 def test_what_counts_as_a_self_contained_script(tmp_path, source, contained):
@@ -376,3 +383,20 @@ def test_an_option_popen_takes_by_position_is_read_as_such(tmp_path, monkeypatch
     child_coverage._popen_started([sys.executable, "-I", "-S", str(script)], (), {"preexec_fn": os.getpid})
     assert seen[0][0] == os.path.realpath(script) and seen[1:] == ["lost", "lost"], seen
 
+
+
+def test_an_isolated_script_outside_the_project_keeps_its_test_unrecorded(tmp_path):
+    # the coverage keeps no file outside the project: crediting the script there would leave the
+    # child neither recorded nor counted lost, so a change to the project file it was copied from
+    # (or that copies it) could select nothing
+    pytest.importorskip("pytest_cov")
+    root, _ = _project(tmp_path)
+    outside = tmp_path / "elsewhere" / "watch.py"
+    outside.parent.mkdir()
+    outside.write_text(WATCH)
+    (root / "tests" / "test_outside.py").write_text(
+        "import subprocess\nimport sys\n\n\ndef test_outside():\n"
+        f"    p = subprocess.Popen([sys.executable, '-I', '-S', {str(outside)!r}], stdin=subprocess.PIPE)\n"
+        "    p.stdin.close()\n    p.wait()\n")
+    out = _run(root)
+    assert sorted(out.unrecorded) == ["tests/test_outside.py::test_outside", T + "test_loader"], out.unrecorded

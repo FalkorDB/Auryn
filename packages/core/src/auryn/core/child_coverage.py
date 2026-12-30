@@ -550,6 +550,8 @@ def _contained(tree) -> bool:
         elif isinstance(node, ast.Attribute) and id(node) not in allowed:
             if node.attr in _DYNAMIC or node.attr in _SHELLS or node.attr.startswith(_STARTS):
                 return False
+            if node.attr.startswith("__") and node.attr.endswith("__"):
+                return False  # `__globals__`, `__class__`, `__subclasses__`...: a way back to the builtins
             if node.attr in _SPAWN and isinstance(node.value, ast.Name) and alias.get(node.value.id) == "subprocess":
                 return False  # handed on, not called here: what it starts is unknown
             if node.attr in _IMPORT_PATH and not (isinstance(node.value, ast.Name)
@@ -663,6 +665,8 @@ def isolated_script(args, executable=None, cwd=None, shell=False):
     if not {"I", "S"} <= seen or i >= len(words):
         return None
     path = words[i]
+    if path == "-":  # stdin, even after `--` and with a file of that name
+        return None
     if cwd is not None and not os.path.isabs(path):
         path = os.path.join(os.fsdecode(cwd), path)
     if not os.path.isfile(path):
