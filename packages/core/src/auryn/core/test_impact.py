@@ -3215,6 +3215,7 @@ class _ClassTests:
     names: set[str]                 # its name, and those of the methods of those classes calling it
     members: set[str]               # the ids of those classes' methods
     inherited: dict[str, str]       # the methods of the classes its class extends: id -> file
+    above: set[str]                 # the files of the classes those classes extend
 
 
 _CLASS_DEPTH = 8  # EXTENDS hops followed from a test class, up and down; deeper: the fallbacks stay
@@ -3324,12 +3325,13 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
                     nxt.add(cid)
             frontier = nxt
         outside = outside or bool(frontier)  # a chain longer than the walk: unknown
-        inherited = {m: info.get(a, (None, None))[1] or "" for c in cs for a in ups.get(c, ())
-                     for m in methods.get(a, ()) if m not in members}  # (of every class of them: a mixin too)
-        outside = outside or not all(inherited.values())
+        bases = {a for c in cs for a in ups.get(c, ())} - set(cs)  # (of every class of them: a mixin too)
+        inherited = {m: info.get(a, (None, None))[1] or "" for a in bases for m in methods.get(a, ()) if m not in members}
+        above = {info.get(a, (None, None))[1] or "" for a in bases}
+        outside = outside or not all(inherited.values()) or not all(above)
         out[mid] = _ClassTests(info.get(kid, (None,))[0] or "", rids, {(f, n) for f, n in told if f and n}, outside,
                                {method_name[m].rsplit(".", 1)[-1] for m in seen if method_name.get(m)}, members,
-                               inherited)
+                               inherited, above)
     return out
 
 
@@ -6347,7 +6349,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # files, the files importing them (a conftest's fixture, a helper module), and the
             # conftest.py files above them (comments and docstrings aside). A dynamic lookup there
             # (getattr) may name anything; a file that can't be read, anything too.
-            homes = {f for f, _ in ct.keys} | {s.path}
+            homes = {f for f, _ in ct.keys} | {s.path} | ct.above
             scan = homes | importing_files(homes)
             for f in homes:
                 d = posixpath.dirname(f)
@@ -6359,11 +6361,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             scan_lines: dict[str, list[str]] = {}
             skips: dict[str, set[int]] = {}
             unread = False
-            scan |= set(ct.inherited.values())  # (a module function there may call one of them)
             for f in sorted(scan):
                 t = _read(source_root, f)
                 if t is None:
-                    unread = unread or f in homes or f in ct.inherited.values() or f in modules  # (no such conftest.py)
+                    unread = unread or f in homes or f in modules  # (no such conftest.py)
                     continue
                 scan_lines[f], skips[f] = t.splitlines(), set(inert_lines(f, t) or ())
             mine = [x for f in scan_lines for x in spans.get(f, ()) if x.id in ct.members]
@@ -6389,13 +6390,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 grew = False
                 for x in mine + above:
                     short = x.name.rsplit(".", 1)[-1]
-                    if short in names:
-                        continue
                     b = body(x)
                     if x.id in ct.inherited and calls(re.sub(  # a use of it other than on itself
                             r"\b(?:self|cls)\.(?:" + "|".join(map(re.escape, sorted(names))) + r")(?!\w)", "_", b), names):
                         outside = True
                         break
+                    if short in names:
+                        continue
                     if (on_self(b, names) if x.id in ct.inherited else calls(b, names)) or dynamic.search(b):
                         names.add(short)
                         grew = True

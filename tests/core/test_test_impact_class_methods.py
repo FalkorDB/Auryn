@@ -262,7 +262,22 @@ Z_HELPER = FILES["tests/flow/test_z.py"].replace(
      "\n\ndef via(obj):\n    return obj.bridge()\n",
      "tests/flow/test_z.py": "from tests.flow.base import FlowBase\n\n\n" + Z_HELPER.replace(
          "class TestZ:", "class TestZ(FlowBase):")},
-], ids=["none", "conftest-fixture", "getattr", "inherited-template-method", "alias", "mixin", "module-function-above"])
+    # a lambda in a mixin's body (no method node), through a class extending both
+    {"tests/flow/mixin.py": "class Mixin:\n    bridge = lambda self: self.zhelp()  # noqa: E731\n",
+     "tests/flow/test_z.py": "from tests.flow.mixin import Mixin\n\n\n" + Z_HELPER
+     + "\n\nclass TestChild(TestZ, Mixin):\n    pass\n\n\ndef via():\n    return TestChild().bridge()\n"},
+    # a module importing only the extended class, calling the method that calls it
+    {"tests/flow/base.py": FILES["tests/flow/base.py"] + "\n    def bridge(self):\n        return self.zhelp()\n",
+     "tests/flow/wrap.py": "from tests.flow.base import FlowBase  # noqa: F401\n\n\ndef wrap(obj):\n    return obj.bridge()\n",
+     "tests/flow/test_z.py": "from tests.flow.base import FlowBase\n\n\n" + Z_HELPER.replace(
+         "class TestZ:", "class TestZ(FlowBase):")},
+    # the extended class's same-named method calling it on another object
+    {"tests/flow/base.py": FILES["tests/flow/base.py"] + "\n    def zhelp(self):\n"
+     "        from tests.flow.test_z import TestZ\n        return TestZ().zhelp()\n",
+     "tests/flow/test_z.py": "from tests.flow.base import FlowBase\n\n\n" + Z_HELPER.replace(
+         "class TestZ:", "class TestZ(FlowBase):")},
+], ids=["none", "conftest-fixture", "getattr", "inherited-template-method", "alias", "mixin", "module-function-above",
+        "lambda-mixin", "importer-of-base", "same-named-base-method"])
 def test_a_method_reached_from_outside_where_no_pass_resolves_keeps_the_folder_fallback(graph, tmp_path, monkeypatch,
                                                                                          extra):
     project = _project(graph, tmp_path, monkeypatch, {**FILES, "tests/flow/test_z.py": Z_HELPER, **extra})
