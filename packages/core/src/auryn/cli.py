@@ -2306,7 +2306,11 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         reason = ((e.stderr or "").strip().splitlines() or [str(e)])[0]
         raise click.ClickException(f"couldn't compute git diff: {reason}") from e
     def _close_batch(proc):
-        proc.stdin.close()
+        try:
+            proc.stdin.close()
+        except OSError:  # (it exited already)
+            pass
+        proc.stdout.close()
         proc.wait()
 
     def read(rev):
@@ -2334,10 +2338,11 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         def at(path):
             if path in texts:
                 return texts[path]
-            if rev is None:  # the working tree
-                p = root / path
-                text = p.read_text(errors="replace") if p.is_file() else None
+            if rev is None:  # the working tree: never a file outside it, by a link either
+                text = test_impact._read(str(root), path) if (root / path).is_file() else None
             elif path.rstrip("/") in submodules():  # a commit of another repository: no text
+                text = None
+            elif not test_impact._in_repo(path):  # a path outside the repository: git would refuse it
                 text = None
             elif "\n" in path or "\r" in path:  # the batch takes one name per line: ask for this one alone
                 blob = subprocess.run(["git", "-C", str(root), "cat-file", "blob", f"{rev}:{path}"], capture_output=True)
@@ -2348,15 +2353,20 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                                                   stdin=subprocess.PIPE, stdout=subprocess.PIPE))
                     weakref.finalize(at, _close_batch, batch[0])  # ends with the reader
                 proc = batch[0]
-                proc.stdin.write(f"{rev}:{path}\n".encode("utf-8", "surrogateescape"))  # a name git gave raw
-                proc.stdin.flush()
-                header = proc.stdout.readline().split()
+                try:
+                    proc.stdin.write(f"{rev}:{path}\n".encode("utf-8", "surrogateescape"))  # a name git gave raw
+                    proc.stdin.flush()
+                    header = proc.stdout.readline().split()
+                except OSError:  # it exited (a name it refused): no answer
+                    header = []
                 if len(header) == 3:  # "<sha> <type> <size>", else "<object> missing"
                     data = proc.stdout.read(int(header[2]))
                     proc.stdout.read(1)  # the newline after the object
                     text = data.decode("utf-8", errors="replace") if header[1] == b"blob" else None
                 else:
                     text = None
+                    if not header:  # it exited on that name: the next read starts another
+                        _close_batch(batch.pop())
             texts[path] = text
             return text
 
