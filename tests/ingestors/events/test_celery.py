@@ -713,3 +713,75 @@ def test_a_failing_celery_pass_keeps_the_broker_layer_and_reports_the_error(grap
     assert report["error"] == "Celery pass: RuntimeError: down" and report["publishes_edges"] == 1
     w.query("MATCH (n) DETACH DELETE n")
     assert stitch.stitch(w) == {"error": "Celery pass: RuntimeError: down"}
+
+
+def test_review_round_two_edges(graph, tmp_path):
+    """Spaced calls, an aliased Celery constructor, module-scope aliases, same-line sends, rebinding
+    next to a function-level import, string sends through a parameter, a local `signature` import."""
+    _ingest(graph, tmp_path, {**TASKS, "proj/views.py": """\
+        from celery import signature
+        from proj.celery import app
+        from proj.tasks import add, mul
+
+        def spaced():
+            add.delay (1, 2)
+
+        def same_line():
+            return add.apply_async((1,), queue="math"), mul.apply_async((2,), queue="mail")
+
+        def rebound():
+            from proj.tasks import add
+            add = object()
+            add.delay(1, 2)
+
+        def by_param(app, signature):
+            app.send_task("proj.tasks.add")
+            signature("proj.tasks.mul")
+
+        def local_signature():
+            from celery import signature as sig
+            sig("proj.tasks.on_error")
+
+        def local_def():
+            def add():
+                pass
+            add.delay()
+        """, "other/__init__.py": "", "other/worker.py": """\
+        from celery import Celery as C
+
+        app = C("other")
+
+        @app.task
+        def job():
+            pass
+
+        send = app.task(name="other.send")(job)
+        send.delay()
+        """})
+    pubs = _pubs(graph)
+    assert ("proj.views.spaced", "proj.tasks.add") in pubs
+    queues = {(a, t): qs for a, t, qs in graph.query(
+        "MATCH (a)-[r:PUBLISHES_TO {provenance: 'celery'}]->(t:Topic) WHERE a.name = 'same_line' "
+        "RETURN a.name, t.name, r.queues").result_set}
+    assert queues == {("same_line", "proj.tasks.add"): ["math"], ("same_line", "proj.tasks.mul"): ["mail"]}
+    assert not {p for p in pubs if p[0] in ("proj.views.rebound", "proj.views.by_param", "proj.views.local_def")}
+    assert ("proj.views.local_signature", "proj.tasks.on_error") in pubs
+    assert ("other.worker.job", "other.worker.job") in _subs(graph)
+    assert ("other.worker", "other.send") in pubs
+
+
+def test_task_routes_stay_in_their_project(graph, tmp_path):
+    for name, queue in (("billing", "billing-q"), ("shipping", None)):
+        routes = f'\napp.conf.task_routes = {{"*": {{"queue": "{queue}"}}}}\n' if queue else "\n"
+        _ingest(graph, tmp_path / name, {"tasks.py": f"""\
+            from celery import Celery
+
+            app = Celery("{name}")
+            {routes.strip()}
+
+            @app.task(name="charge")
+            def charge():
+                pass
+            """}, name=name)
+    rows = graph.query("MATCH (f)-[r:SUBSCRIBES_TO {provenance: 'celery'}]->() RETURN f.id, r.queues").result_set
+    assert {(fid.split("/")[2], tuple(q or ())) for fid, q in rows} == {("billing", ("billing-q",)), ("shipping", ())}

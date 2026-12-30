@@ -85,9 +85,10 @@ _CANVAS = frozenset({"chain", "group", "chord"})
 _BEAT_KEYS = ("beat_schedule", "CELERYBEAT_SCHEDULE", "CELERY_BEAT_SCHEDULE")
 _ROUTE_KEYS = ("task_routes", "CELERY_ROUTES", "CELERY_TASK_ROUTES")
 # Substrings a source must hold to be parsed at all (the cheap pre-filter, as the broker pass's).
-_SEND_KEYWORDS = tuple(f".{m}(" for m in sorted(_OBJECT_METHODS)) + (
-    "send_task(", "signature(", "subtask(", "Signature(", "add_periodic_task(") + _BEAT_KEYS
-_TOPLEVEL_KEYWORDS = _SEND_KEYWORDS + (".task(", "shared_task(", "register_task(") + _ROUTE_KEYS
+# A call may have blanks before its `(` (`add.delay (1)`): both spellings pass.
+_SEND_KEYWORDS = tuple(f".{m}{p}" for m in sorted(_OBJECT_METHODS) for p in ("(", " (")) + (
+    "send_task", "signature", "subtask", "Signature", "add_periodic_task") + _BEAT_KEYS
+_TOPLEVEL_KEYWORDS = _SEND_KEYWORDS + (".task", "shared_task", "register_task") + _ROUTE_KEYS
 _SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 _MAX_NAME = 200
 _DYNAMIC = object()  # a name that is given but isn't a literal
@@ -216,16 +217,23 @@ def _scope(tree: ast.Module) -> tuple[ast.AST, list[ast.AST]]:
 
 
 def _bound_names(root: ast.AST, nodes: list[ast.AST]) -> set[str]:
-    """The names the scope binds itself, not by an import: its parameters and assignment targets."""
+    """The names the scope binds itself, not by an import: its parameters, assignment targets, the
+    defs and classes it holds, and its lambdas' parameters (conservatively, for the whole scope)."""
     out: set[str] = set()
-    if isinstance(root, _SCOPES[:2]):
-        a = root.args
+
+    def params(a: ast.arguments) -> None:
         out.update(x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg) if x)
-    for n in nodes:
+
+    if isinstance(root, _SCOPES[:2]):
+        params(root.args)
+    for n in [root, *nodes]:
         if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
             out.add(n.id)
         elif isinstance(n, ast.ExceptHandler) and n.name:
             out.add(n.name)
+        elif isinstance(n, ast.Lambda):
+            params(n.args)
+        out.update(c.name for c in ast.iter_child_nodes(n) if isinstance(c, _SCOPES))
     return out
 
 
@@ -245,7 +253,7 @@ class _Context:
         self.receivers: dict[str, set[str]] = defaultdict(set)
         for mid, names in self.imported.items():
             self.receivers[mid].update(names)
-        apps = self._apps(writer, modules)
+        apps = self._apps(writer, modules, self.imported)
         for mid, names in apps.items():
             self.receivers[mid].update(names)
         exporters = set(apps) | set(self.imported)
@@ -259,8 +267,9 @@ class _Context:
                 self.receivers[str(mid)].update(str(n) for n in names or ())
 
     @staticmethod
-    def _apps(writer: GraphWriter, modules: dict[str, str]) -> dict[str, set[str]]:
-        """module id -> the names its top-level code binds to a Celery app: `app = Celery(...)`, or
+    def _apps(writer: GraphWriter, modules: dict[str, str], imported: dict[str, set[str]]) -> dict[str, set[str]]:
+        """module id -> the names its top-level code binds to a Celery app: `app = Celery(...)` (or
+        `C(...)` after `from celery import Celery as C`: the import edge keeps only `C`), or
         `app = make_app()` where `make_app` is one of its functions that calls `Celery()`."""
         factories: dict[str, set[str]] = defaultdict(set)
         for label in ("Function", "Class"):
@@ -270,6 +279,8 @@ class _Context:
                 mid = _module_of(str(cid), modules)
                 if mid is not None:
                     factories[mid].add("Celery")
+                    if "Celery" not in imported.get(mid, ()):  # imported under another name
+                        factories[mid].update(imported.get(mid, ()))
                     if str(cid) != mid and cname:
                         factories[mid].add(str(cname))
         if not factories:
@@ -341,10 +352,11 @@ def extract(writer: GraphWriter) -> CeleryLayer | None:
         if ctx.receivers.get(mid):
             _toplevel_tasks(mid, modules.get(mid, ""), src, ctx, writer, tasks)
     settings = _settings_classes(writer)  # django-configurations style: settings as class attributes
-    routes = _routes([*toplevel.values(), *(src for src, _ in settings.values())])
+    routes = _routes([*((_project(mid), src) for mid, src in toplevel.items()),
+                      *((_project(cid), src) for (cid, _), (src, _) in settings.items())])
     for task in tasks.registered:
         layer.add("subscribes", task.node, task.name, task.how, task.resolution,
-                  task.queue or _route_queue(routes, task.name))
+                  task.queue or _route_queue(routes, task.name, task.project))
 
     senders = _senders(writer)
     for mid, label in _module_labels(writer, toplevel):  # module-scope code sends too (a beat schedule)
@@ -546,11 +558,11 @@ def _toplevel_tasks(mid: str, dotted: str, src: str, ctx: _Context, writer: Grap
         tasks.add(qname_of(alias) if alias else None, task)
 
 
-def _routes(sources) -> list[tuple[str, str]]:
-    """(task name or glob, queue) from literal `task_routes` dicts: `{"proj.tasks.add": {"queue": "q"}}`
-    or `{"proj.tasks.*": "q"}`."""
+def _routes(sources) -> list[tuple[str, str, str]]:
+    """(project, task name or glob, queue) from literal `task_routes` dicts:
+    `{"proj.tasks.add": {"queue": "q"}}` or `{"proj.tasks.*": "q"}`."""
     out = []
-    for src in sources:
+    for project, src in sources:
         if not any(k in src for k in _ROUTE_KEYS):
             continue
         tree = _parse(src)
@@ -567,7 +579,7 @@ def _routes(sources) -> list[tuple[str, str]]:
                 pattern = _literal(k)
                 queue = _literal(v) or (_literal(_dict_get(v, "queue")) if isinstance(v, ast.Dict) else None)
                 if pattern and queue:
-                    out.append((pattern, queue))
+                    out.append((project, pattern, queue))
     return out
 
 
@@ -575,9 +587,11 @@ def _dict_get(d: ast.Dict, key: str) -> ast.expr | None:
     return next((v for k, v in zip(d.keys, d.values) if _literal(k) == key), None)
 
 
-def _route_queue(routes: list[tuple[str, str]], name: str) -> str | None:
-    for pattern, queue in routes:
-        if pattern == name or (any(c in pattern for c in "*?[") and fnmatch.fnmatchcase(name, pattern)):
+def _route_queue(routes: list[tuple[str, str, str]], name: str, project: str) -> str | None:
+    """The queue the task's own project routes it to (each Celery app reads its own `task_routes`)."""
+    for owner, pattern, queue in routes:
+        if owner == project and (pattern == name or (any(c in pattern for c in "*?[")
+                                                     and fnmatch.fnmatchcase(name, pattern))):
             return queue
     return None
 
@@ -638,10 +652,11 @@ def _local_imports(nodes: list[ast.AST], dotted: str, is_package: bool) -> dict[
     as y` -> y: a.b.x; `import a.b as m` -> m: a.b; `import a.b` -> a: a; relative ones against the
     caller's module)."""
     out: dict[str, str] = {}
+    seen: dict[str, set[str]] = defaultdict(set)
     for n in nodes:
         if isinstance(n, ast.Import):
             for a in n.names:
-                out[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+                seen[a.asname or a.name.split(".")[0]].add(a.name if a.asname else a.name.split(".")[0])
         elif isinstance(n, ast.ImportFrom):
             base = n.module or ""
             if n.level:
@@ -652,7 +667,9 @@ def _local_imports(nodes: list[ast.AST], dotted: str, is_package: bool) -> dict[
                 base = ".".join(parts[:keep] + ([base] if base else []))
             for a in n.names:
                 if a.name != "*" and base:
-                    out[a.asname or a.name] = f"{base}.{a.name}"
+                    seen[a.asname or a.name].add(f"{base}.{a.name}")
+    out.update((name, next(iter(targets))) for name, targets in seen.items()
+               if len(targets) == 1)  # a name imported twice, as two things, is not clear
     return out
 
 
@@ -666,7 +683,9 @@ class _Scan:
         # the source's first line is the def's (its decorators are not in it): `line_start`
         self.offset = line_start - self.root.lineno if line_start is not None and self.root is not tree else None
         self.local = _local_imports(self.nodes, dotted, "/package/" in (mid or ""))
-        self.shadowed = _bound_names(self.root, self.nodes) - set(self.local)
+        # a name the function also binds itself (`add = Throttle()`) is not clearly the import or the
+        # module's task; module-scope code's own names ARE the module's (`send = app.task(fn)`)
+        self.shadowed = _bound_names(self.root, self.nodes) if self.root is not tree else set()
         self.parents = {id(c): p for p in [self.root, *self.nodes] for c in ast.iter_child_nodes(p)}
 
     def run(self) -> None:
@@ -678,15 +697,33 @@ class _Scan:
                     self._object_send(call, func.attr, targets)
                     continue
             if isinstance(func, ast.Attribute) and func.attr == "send_task":
-                if self.ctx.is_receiver(self.mid, func.value) or (_head(func.value) == "self" and self.node[0] in self.bound):
+                if self._celery_name(func.value) or (_head(func.value) == "self" and self.node[0] in self.bound):
                     self._string_send(call, "send_task", _literal(call.args[0]) if call.args else
                                       _literal(_kwarg(call, "name")))
-            elif (isinstance(func, ast.Name) and func.id in _SIGNATURE_FUNCS
-                  and func.id in self.ctx.imported.get(self.mid or "", ())) or \
-                    (isinstance(func, ast.Attribute) and func.attr in _SIGNATURE_FUNCS
-                     and self.ctx.is_receiver(self.mid, func.value)):
+            elif (isinstance(func, ast.Name) and self._celery_signature(func.id)) or \
+                    (isinstance(func, ast.Attribute) and func.attr in _SIGNATURE_FUNCS and self._celery_name(func.value)):
                 self._string_send(call, "signature", _literal(call.args[0]) if call.args else None)
         _beat(self.nodes, self.node, self.layer)
+
+    def _celery_import(self, name: str) -> bool:
+        """`name` is imported from celery, in the function itself or at module level (and not rebound)."""
+        if name in self.local:
+            return self.local[name].split(".", 1)[0] == "celery" and name not in self.shadowed
+        return name not in self.shadowed and name in self.ctx.imported.get(self.mid or "", ())
+
+    def _celery_signature(self, name: str) -> bool:
+        """`name` is Celery's `signature` (a function-level import may rename it)."""
+        spelled = self.local[name].rsplit(".", 1)[-1] if name in self.local else name
+        return spelled in _SIGNATURE_FUNCS and self._celery_import(name)
+
+    def _celery_name(self, expr: ast.expr) -> bool:
+        """`expr` starts with a name bound to Celery (`app`, `celery_app.control`) the function doesn't rebind."""
+        head = _head(expr)
+        if head is None or head in self.shadowed:
+            return False
+        if head in self.local:
+            return self._celery_import(head)
+        return self.ctx.is_receiver(self.mid, expr)
 
     def _targets(self, call: ast.Call, func: ast.Attribute) -> list[_Task]:
         recv = _dotted(func.value)
@@ -696,14 +733,17 @@ class _Scan:
         if recv == "self" and self.node[0] in self.bound:
             return self.tasks.get(self.bound[self.node[0]], project)
         head, _, rest = recv.partition(".")
+        if head in self.shadowed:  # a parameter or a local (even next to an import): not clearly the task
+            return []
         if head in self.local:  # an import in the function itself
             q = f"{self.local[head]}.{rest}" if rest else self.local[head]
             return self.tasks.get(q, project)
-        if head in self.shadowed:  # a parameter or a local: not the module's task
-            return []
         if self.offset is not None:  # the ingestor's own resolution of this very call (import aliases)
             line = getattr(func, "end_lineno", None) or call.lineno
-            hit = self.placeholders.get((line + self.offset, func.attr))
+            hit = self.placeholders.get((line + self.offset, func.attr), set())
+            if len(hit) > 1:  # two such calls on one line: the one whose task this receiver names
+                last = recv.rsplit(".", 1)[-1]
+                hit = {q for q in hit if q.rsplit(".", 1)[-1] == last}
             if hit:
                 return [t for q in sorted(hit) for t in self.tasks.get(q, project)]
         found = [t for q in sorted(self._module_names(recv, head, rest)) for t in self.tasks.get(q, project)]

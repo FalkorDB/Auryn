@@ -391,13 +391,19 @@ def _celery_edges(layer: celery.CeleryLayer, nodes: list[GraphNode], edges: list
         return None
     nodes.extend(GraphNode("Topic", {"id": celery.TOPIC_PREFIX + n}, {"name": n, "provenance": celery.PROVENANCE})
                  for n in sorted(names))
-    taken = {(e.from_label, e.from_key["id"], e.to_label, e.to_key["id"]) for e in invokes}
-    own = [e for e in _invokes_edges(ends["PUBLISHES_TO"], ends["SUBSCRIBES_TO"], via=celery.PROVENANCE)
-           if (e.from_label, e.from_key["id"], e.to_label, e.to_key["id"]) not in taken]
-    for e in own:  # a sender that runs the task in its own process (`.apply()`) depends on it
+    taken = {(e.from_label, e.from_key["id"], e.to_label, e.to_key["id"]): e for e in invokes}
+    own = []
+    for e in _invokes_edges(ends["PUBLISHES_TO"], ends["SUBSCRIBES_TO"], via=celery.PROVENANCE):
         sent = layer.publishes[(e.from_key["id"], e.from_label)]
-        if any(sent[t]["how"] & celery.EAGER_METHODS for t in e.properties["topics"]):
+        eager = any(sent[t]["how"] & celery.EAGER_METHODS for t in e.properties["topics"])
+        broker = taken.get((e.from_label, e.from_key["id"], e.to_label, e.to_key["id"]))
+        if broker is not None:  # one INVOKES per pair: the broker's, a dependency if the task runs eagerly
+            if eager:
+                broker.properties["via"] = celery.EAGER_VIA
+            continue
+        if eager:  # a sender that runs the task in its own process (`.apply()`) depends on it
             e.properties["via"] = celery.EAGER_VIA
+        own.append(e)
     invokes.extend(own)
     return {"tasks": len({n for n in ends["SUBSCRIBES_TO"]}), "topics": len(names),
             "publishes_edges": counts["PUBLISHES_TO"], "subscribes_edges": counts["SUBSCRIBES_TO"]}
