@@ -734,14 +734,16 @@ def _collect(repo_root, only, dry_run, jobs, log, tests) -> Collected:
 
 
 def _check_runs(r: Runner, listed: int, failed: int, out: Collected) -> None:
-    """A runner that listed nothing, or whose tests nearly all failed, ran in the wrong environment:
-    its coverage would be wrong, so it is an error, not a result."""
+    """A runner that listed nothing, or whose tests mostly failed (of a subset run: nearly all), ran
+    in the wrong environment: its coverage would be wrong, so it is an error, not a result."""
     if listed == 0 and r.subset:
         return  # none of the tests asked for is this runner's
     if listed == 0:
         if r.why == CONFIG:  # a detected folder with no tests is normal; a configured runner is not
             out.errors.append(f"{r.name}: the runner lists no tests")
-    elif failed > max(5, listed // 2):
+    elif failed > max(5, listed * 9 // 10 if r.subset else listed // 2):
+        # a subset is the tests a change reaches: a bug in it can fail most of them, so there only
+        # nearly all failing points to the environment
         out.errors.append(f"{r.name}: {failed} of {listed} tests failed -- is this the environment the tests run in?")
 
 
