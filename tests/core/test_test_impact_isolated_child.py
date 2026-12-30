@@ -595,5 +595,23 @@ def test_the_watchdog_finds_ps_where_bin_ps_cannot_run(monkeypatch, error):
         return Done()
 
     monkeypatch.setattr(embedded_watchdog.subprocess, "run", run)
+    monkeypatch.setattr(embedded_watchdog.os.path, "isdir", lambda p: False)  # a host without /proc
     assert embedded_watchdog._command(123) == "server --port 1"
     assert tried == ["/bin/ps", "/usr/bin/ps"]
+
+
+def test_the_watchdog_reads_one_source_on_a_host_with_proc(monkeypatch, tmp_path):
+    # /proc where there is one, never `ps` there: arming and shutdown compare the same rendering
+    import builtins
+
+    from auryn.core import embedded_watchdog
+    cmdline = tmp_path / "cmdline"
+    cmdline.write_bytes(b"redis-server\0--port\x001\0")
+    real_open = builtins.open
+    monkeypatch.setattr(embedded_watchdog.os.path, "isdir", lambda p: p == "/proc/self")
+    monkeypatch.setattr(builtins, "open", lambda p, *a, **k: real_open(
+        (cmdline if str(p) == "/proc/123/cmdline" else tmp_path / "gone") if str(p).startswith("/proc/") else p,
+        *a, **k))
+    monkeypatch.setattr(embedded_watchdog.subprocess, "run", lambda *a, **k: pytest.fail("ran ps"))
+    assert embedded_watchdog._command(123) == "redis-server --port 1"
+    assert embedded_watchdog._command(456) == ""  # gone
