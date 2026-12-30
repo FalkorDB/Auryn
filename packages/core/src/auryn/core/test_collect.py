@@ -154,7 +154,8 @@ class Collected:
     # reports a file of its `source` (`--cov=.`) no test executed, with no line (#1240); a per-test
     # report (LCOV, Cobertura, Go, istanbul, Microsoft XML) has it with every count 0 in every test's
     # report (`_Untested`). A runner whose coverage tells no such file (JUnit Platform), or one a test
-    # of which failed or wrote no report, has an empty set.
+    # of which skipped part of itself or wrote no report, has an empty set (a failed test with a
+    # report counts: it runs on every change until it passes, #1398).
     untested_files: dict[str, set[str]] = field(default_factory=dict)
     # the repository files a line of which ran (raw: a child's function header too), any runner's
     ran_files: set[str] = field(default_factory=set)
