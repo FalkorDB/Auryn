@@ -463,10 +463,11 @@ def is_python(args, executable=None, cwd=None, env=None, shell=False) -> bool:
 # none of them runs code from a file (no importlib, runpy, pickle, doctest, unittest, code, site...)
 # or starts another Python of its own. An allowlist: whatever isn't on it, the script is counted.
 _SAFE_MODULES = frozenset({
-    "__future__", "base64", "binascii", "collections", "contextlib", "dataclasses", "datetime", "enum", "errno",
+    "__future__", "base64", "binascii", "collections", "contextlib", "datetime", "enum", "errno",
     "fcntl", "hashlib", "itertools", "json", "math", "os", "random", "re", "select",
     "shutil", "signal", "socket", "stat", "struct", "subprocess", "sys", "textwrap", "threading", "time",
-    "uuid"})  # (not typing: get_type_hints evaluates strings; not operator, functools or string: attrgetter,
+    "uuid"})  # (not typing: get_type_hints evaluates strings; not dataclasses: code from field names; not
+# operator, functools or string: attrgetter,
 # partial, Formatter.get_field; not io: a file written)
 # what writes a file by its path (the script's own, which a start of "itself" would then run): none of
 # it. A file object's `write` stays: one written to comes only from `open` (read modes only, below)
@@ -579,6 +580,8 @@ def _contained(tree) -> bool:
                 return False
             if node.id in ("getattr", "setattr", "delattr", "open") and id(node) not in callees:
                 return False  # handed on (`g = getattr`, `f = open`): what it's called with goes unchecked
+            if node.id.startswith("__") and node.id.endswith("__") and node.id not in ("__file__", "__name__"):
+                return False  # `__annotations__ = {...}`, `__builtins__`...: what Python reads behind the code
             if node.id == "__file__" and not isinstance(node.ctx, ast.Load):
                 return False  # what a start of "itself" names would be another file
             if node.id in alias and (not isinstance(node.ctx, ast.Load) or id(node) not in owners | allowed):
@@ -632,10 +635,41 @@ def _attribute_ok(node, alias) -> bool:
     return True
 
 
+def _stdlib_module(name):
+    """The standard library's module `name`, imported only if it is the standard library's own
+    (built in, frozen, or a file under the interpreter's stdlib folders: never a same-named project
+    file on this process's path); None when that can't be told."""
+    import importlib
+    import importlib.util
+    import sysconfig
+    if name in sys.modules:
+        mod = sys.modules[name]
+    else:
+        try:
+            spec = importlib.util.find_spec(name)
+        except BaseException:
+            return None
+        origin = getattr(spec, "origin", None) if spec is not None else None
+        roots = {os.path.realpath(p) + os.sep for p in (sysconfig.get_paths().get("stdlib"),
+                                                        sysconfig.get_paths().get("platstdlib")) if p}
+        if origin not in ("built-in", "frozen") and not (
+                origin and any(os.path.realpath(origin).startswith(r) for r in roots)):
+            return None
+        try:
+            mod = importlib.import_module(name)
+        except BaseException:
+            return None
+    origin = getattr(getattr(mod, "__spec__", None), "origin", None)
+    roots = {os.path.realpath(p) + os.sep for p in (sysconfig.get_paths().get("stdlib"),
+                                                    sysconfig.get_paths().get("platstdlib")) if p}
+    if origin in ("built-in", "frozen") or (origin and any(os.path.realpath(origin).startswith(r) for r in roots)):
+        return mod
+    return None
+
+
 def _module_valued(node, alias) -> bool:
     """Whether an attribute chain rooted in an imported module is itself a module (`os.path`)."""
     import ast
-    import importlib
     import types
     chain = []
     while isinstance(node, ast.Attribute):
@@ -643,9 +677,8 @@ def _module_valued(node, alias) -> bool:
         node = node.value
     if not isinstance(node, ast.Name) or node.id not in alias:
         return False
-    try:
-        obj = importlib.import_module(alias[node.id])
-    except Exception:
+    obj = _stdlib_module(alias[node.id])
+    if obj is None:
         return True
     for attr in reversed(chain):
         obj = getattr(obj, attr, None)
@@ -657,7 +690,6 @@ def _plain_member(node, alias) -> bool:
     `os.path` (`os.sys.path`, `subprocess.os`, `dataclasses.inspect`): what that one exposes is
     not checked. Resolved on the standard library's own modules (the allowlist's)."""
     import ast
-    import importlib
     import types
     chain = []
     while isinstance(node, ast.Attribute):
@@ -665,9 +697,8 @@ def _plain_member(node, alias) -> bool:
         node = node.value
     if not isinstance(node, ast.Name) or node.id not in alias:
         return True
-    try:
-        obj = importlib.import_module(alias[node.id])
-    except Exception:
+    obj = _stdlib_module(alias[node.id])
+    if obj is None:
         return False
     for attr in reversed(chain):
         obj = getattr(obj, attr, None)

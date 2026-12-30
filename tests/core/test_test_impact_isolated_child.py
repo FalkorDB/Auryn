@@ -357,6 +357,9 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import sys\ntype(open(sys.argv[0], 'rb').raw)\n", False),
     ("import collections, sys\ncollections.__path__ = [sys.argv[1]]\n", False),
     ("import collections.extra\n", False),
+    ("import dataclasses\n", False),
+    ("import sys\n__annotations__ = {open(sys.argv[1]).read(): int}\n", False),
+    ("import sys\nif __name__ == '__main__':\n    print(__file__)\n", True),
     ("import os\nos.getpid = print\n", False),
     ("import os\nclass C:\n    pass\nC.__init__ = print\n", False),
     ("import subprocess\ndef hasattr(x, n):\n    return x\nsp = hasattr(subprocess, 'noop')\n", False),
@@ -494,4 +497,14 @@ def test_a_child_that_may_write_its_own_script_stays_counted(tmp_path, monkeypat
     child_coverage._popen_started(argv, (), {"close_fds": False})
     child_coverage._popen_started(argv, (), {"stdout": -3, "stderr": -3})
     assert seen == ["lost", "lost", "lost", "lost", "lost", "credited"], seen
+
+
+def test_module_members_are_resolved_on_the_standard_library_only(tmp_path, monkeypatch):
+    # a project file named like a stdlib module, first on this process's path: never imported to
+    # check a script's `module.attribute` (its import-time code would run in the recording)
+    (tmp_path / "colorsys.py").write_text("raise SystemExit('imported')\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    monkeypatch.delitem(sys.modules, "colorsys", raising=False)
+    assert child_coverage._stdlib_module("colorsys") is None
+    assert child_coverage._stdlib_module("json") is sys.modules["json"]
 
