@@ -81,8 +81,8 @@ so the first agent session there starts with a graph.
   holds earlier runs. `--no-wait` returns at once (for scripts). Open the agent once the index is
   done. One that is already open has to be closed and opened again: an agent connects to Auryn
   when it starts. In Claude Code, `claude --continue` keeps the conversation. A repo
-  with no files in a language Auryn can read has nothing to index: `install` says so, and leaves the
-  repo unregistered and its git hooks as they were. When its files need a plugin that is not
+  with no code, infrastructure files or Markdown that Auryn can read has nothing to index: `install`
+  says so, and leaves the repo unregistered and its git hooks as they were. When its files need a plugin that is not
   installed, `install` names the plugin and the commands to run.
 - `-y/--yes` — non-interactive (local backend unless `--backend` is given; an omitted `--trigger`
   or `--git-info` keeps the saved setting). Indexes the repository it runs in unless `--no-index`
@@ -506,7 +506,9 @@ checked against their ingestors. Tests run in parallel
 `--runner NAME` runs only that one (the other runners' tests keep their marks). Nothing is ingested
 when a runner's list command fails, a configured runner lists no tests, a test passes without
 writing its coverage, or more than half of a runner's tests fail -- and more than five (six tests with
-four failures are still ingested) -- or pytest stops before every listed test ran (its own `-x` or
+four failures are still ingested; of a `--tests` run (with or without `--since`), which a bug in the
+change can mostly fail, more than nine in ten, even when it names every test; a run that falls back
+to the whole suite keeps the half) -- or pytest stops before every listed test ran (its own `-x` or
 `--maxfail` in `addopts` is overridden): that is the wrong environment, and wrong
 coverage is worse than none.
 

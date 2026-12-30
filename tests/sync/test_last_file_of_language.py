@@ -25,6 +25,7 @@ _FILES = {
     "csharp": {"Z.cs": "class Z { void F() { System.Console.Write(1); } }"},
     "cuda": {"z.cu": "__global__ void f(int *a) {}\n"},
     "docker": {"Dockerfile": "FROM python:3.12\nRUN echo hi\n"},
+    "docs": {"z.md": "# Z\nCall `m.g`, later `m.missing`.\n"},  # a link into the code left, and a placeholder
     "go": {"go.mod": "module x.y/p\n", "z.go": "package a\nimport \"fmt\"\nfunc F() { fmt.Println() }\n"},
     "helm": {"chart/Chart.yaml": "apiVersion: v2\nname: a\nversion: 1.0.0\n"},
     "java": {"Z.java": "class Z { void f() { java.util.List.of(); } }"},

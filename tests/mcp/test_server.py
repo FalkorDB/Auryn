@@ -160,6 +160,30 @@ def test_json_locate_matches_a_name_without_its_underscores_or_dashes(falkordb_c
     assert [r["id"] for r in got["results"]] == ["ts://tools/SearchAndGeocodeTool"]
 
 
+def test_locate_finds_the_code_when_only_a_heading_holds_the_name(falkordb_connection, graph):
+    # API docs write `search_and_geocode` as a heading, and the code is `SearchAndGeocode`: the heading is
+    # no answer for the class, so the second try (without `_` and `-`) runs, and lists code first.
+    graph.query(
+        """
+        CREATE (:Section:Entity {id: 'docs://demo/doc/api.md#a', name: 'search_and_geocode', path: 'api.md'}),
+               (:Section:Entity {id: 'docs://demo/doc/api.md#b', name: 'rate_limits', path: 'api.md'}),
+               (:Class:Entity {id: 'ts://geo/SearchAndGeocode', name: 'SearchAndGeocode'})
+        """
+    )
+    server = create_server(falkordb_connection, graph.name)
+
+    def ids(**params):
+        got = _call_tool(server, "locate", {**params, "format": "json"}).structured_content
+        return [r["id"] for r in got["results"]]
+
+    assert ids(name="search_and_geocode") == ["ts://geo/SearchAndGeocode", "docs://demo/doc/api.md#a"]
+    text = _call_tool(server, "locate", {"name": "search_and_geocode"}).content[0].text
+    assert text.index("SearchAndGeocode  Class") < text.index("api.md#a")
+    # A name only a heading has still finds it, and so does asking for sections.
+    assert ids(name="rate_limits") == ["docs://demo/doc/api.md#b"]
+    assert ids(name="search_and_geocode", kind="Section") == ["docs://demo/doc/api.md#a"]
+
+
 def _seed_probe_flood(graph, tests: int, name: str = "probe") -> None:
     """`tests` test Functions named `name`, then one production `name` (a later id)."""
     graph.query(
@@ -1332,6 +1356,43 @@ def test_an_unexpected_tool_failure_keeps_its_type_and_message(falkordb_connecti
     monkeypatch.setattr(gq, "graph_schema", boom)
     text = _error_text(_call_tool(server, "get_schema", {}))
     assert "RuntimeError: the backend went away" in text
+
+
+def test_tools_answer_about_the_code_a_heading_is_named_after(falkordb_connection, graph):
+    """API docs name a heading after the symbol ("### Ledger.post"), and many pages may share one ("## config").
+    Every tool that takes a name still answers about the code; the section is there by its id."""
+    graph.query(
+        """
+        CREATE (m:Module:Entity {id:'m', name:'billing', qualified_name:'app.billing', file_path:'app/billing.py'}),
+               (c:Class:Entity {id:'c', name:'Ledger', qualified_name:'app.billing.Ledger', line_start:1}),
+               (p:Method:Entity {id:'p', name:'post', qualified_name:'app.billing.Ledger.post', line_start:2}),
+               (f:Function:Entity {id:'f', name:'config', qualified_name:'app.billing.config', line_start:9}),
+               (s:Section:Entity {id:'docs://demo/doc/api.md#ledgerpost', name:'Ledger.post', path:'docs/api.md'}),
+               (l:Section:Entity {id:'docs://demo/doc/api.md#ledger', name:'ledger', path:'docs/api.md'}),
+               (m)-[:HAS_CLASS]->(c), (c)-[:HAS_METHOD]->(p), (m)-[:HAS_FUNCTION]->(f), (f)-[:CALLS]->(p)
+        """
+    )
+    graph.query("UNWIND range(1, $n) AS i CREATE (:Section:Entity {id: 'docs://demo/doc/' + toString(i) + '.md#config', "
+                "name: 'config', path: 'docs/' + toString(i) + '.md'})", {"n": 120})
+    server = create_server(falkordb_connection, graph.name, tools="all")
+
+    def answer(tool, **arguments):
+        return _call_tool(server, tool, arguments)
+
+    for name, node_id in (("Ledger.post", "p"), ("ledger", "c"), ("config", "f")):
+        related = answer("related", node_id=name).structured_content
+        assert related == answer("related", node_id=node_id).structured_content, name
+    path = answer("path_between", from_id="config", to_id="Ledger.post").structured_content
+    assert path == answer("path_between", from_id="f", to_id="p").structured_content
+    assert "ambiguous" not in path
+    found = answer("locate", name="config", format="json", limit=5).structured_content
+    assert found["results"][0]["id"] == "f"
+    text = answer("locate", name="config", limit=1).content[0].text
+    assert "app/billing.py" in text and "id=" not in text  # `config` picks the function, whatever the headings
+    assert answer("ask", query="who calls Ledger.post").content[0].text.startswith("callers of app.billing.Ledger.post")
+    section = "docs://demo/doc/api.md#ledgerpost"
+    assert section in answer("get_entities", ids=[section]).content[0].text
+    assert "ambiguous" not in answer("related", node_id=section).structured_content
 
 
 @pytest.mark.parametrize(("second", "hint"), [

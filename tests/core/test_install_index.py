@@ -818,15 +818,15 @@ def test_an_index_in_which_every_language_failed_is_a_failed_index(tmp_path, mon
 @pytest.mark.parametrize("files, missing", [
     (["main.go"], ["auryn-go"]),
     (["main.go", "build.sh", "README.md"], ["auryn-bash", "auryn-go"]),
-    (["README.md"], []),
-], ids=["Go files only", "Go and shell files", "documents only"])
+    (["notes.txt"], []),
+], ids=["Go files only", "Go and shell files", "text files only"])
 def test_a_repo_whose_language_plugin_is_missing_is_told_which_one(tmp_path, monkeypatch, files, missing,
                                                                    registered_before):
     """An index with no plugin for any of the repo's files ends well over an empty graph, and its
     report doesn't say why: auto-install is off or failed, or the run is a `sync`, which installs
     none. The repo has files Auryn can read, so it is not called one with nothing to index: the
     install names the plugins and both commands, and says to index the repo first. A repo of
-    documents has nothing to index, whatever is installed."""
+    text files has nothing to index, whatever is installed."""
     from auryn.core import ingest
 
     repo = tmp_path / "shop"
@@ -2052,11 +2052,11 @@ def test_a_repo_with_no_commit_yet_is_indexed(tmp_path, monkeypatch, graph):
 
 
 @pytest.mark.parametrize("files", [
-    {"README.md": "# The shop\n"},
-    {"README.md": "# The shop\n", "mkdocs.yml": "site_name: The shop\n"},
-], ids=["documents only", "documents and a YAML file that is no manifest"])
+    {"notes.txt": "The shop\n"},
+    {"notes.txt": "The shop\n", "mkdocs.yml": "site_name: The shop\n"},
+], ids=["text files only", "text files and a YAML file that is no manifest"])
 def test_a_repo_with_nothing_to_index_is_not_called_indexed(tmp_path, monkeypatch, graph, files):
-    """An index of a repo of documents, or of a language Auryn doesn't know, ends well over an
+    """An index of a repo of text files, or of a language Auryn doesn't know, ends well over an
     empty graph: it prints its report, registers the repo and writes to its git hooks. `install`
     says that there was nothing to index, takes both back, and proposes no question about this repo.
     The session hook would tell every session that a registered repo has a graph."""
@@ -2087,3 +2087,20 @@ def test_a_repo_with_nothing_to_index_is_not_called_indexed(tmp_path, monkeypatc
             "If it is already open, close it and open it again.\n"
             "Another repo: run `auryn ingest dir .` in it") in result.output
     assert "Indexed shop" not in result.output and _HAS_A_GRAPH not in result.output
+
+
+def test_a_repo_of_documents_alone_is_indexed(tmp_path, monkeypatch, graph):
+    """Markdown is read as code is: the repo gets a graph, and stays registered."""
+    repo = _repo(tmp_path / "shop")
+    _git(repo, "rm", "-q", "billing.py")
+    (repo / "README.md").write_text("# The shop\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "documents only")
+    monkeypatch.chdir(repo)
+    _index_for_real(monkeypatch, graph)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert re.search(r"^Indexed shop in \d+ s: 1 docs file\.$", result.output, re.M), result.output
+    assert [r.local_dir for r in load_config().repos] == [str(repo)]

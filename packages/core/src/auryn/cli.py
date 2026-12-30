@@ -1452,7 +1452,7 @@ def _missing_plugins(folder: str) -> list[str]:
 
 def _left_graph_empty(repo, lines: list[str]) -> bool:
     """Whether the index of `repo` that ended with the output `lines` left nothing to ask about: a
-    repo of documents, or of a language Auryn doesn't know. Its report then has no language, or
+    repo of plain text files, or of a language Auryn doesn't know. Its report then has no language, or
     only ones without a file of theirs (a YAML file that is no Kubernetes manifest, say). An index
     that found its graph up to date reports no file either: there the graph itself says whether it
     is empty, and one that can't be read is not called so."""

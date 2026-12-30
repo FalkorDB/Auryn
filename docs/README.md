@@ -31,6 +31,7 @@ The `adr/` folder records the deeper design decisions and their rationale:
 | [0006](adr/0006-http-call-endpoint-seam.md) | HTTP call↔endpoint seam — the route-keyed, language-agnostic stitch. |
 | [0007](adr/0007-deployment-infrastructure-tier.md) | Deployment & infrastructure tier — the image-keyed contract across Docker/Compose/k8s/Helm/Terraform. |
 | [0008](adr/0008-git-github-information.md) | Git & GitHub information — the opt-in repository-provenance layer. |
+| [0009](adr/0009-documentation-layer.md) | The documentation layer — a repo's Markdown docs in the graph, linked to the code they name. |
 | [0010](adr/0010-tia-telemetry.md) | Opt-in test-impact telemetry — the payload schema, the post-merge miss check, OTLP + OIDC. |
 
 ## Website content

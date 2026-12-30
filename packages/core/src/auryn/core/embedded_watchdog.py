@@ -234,8 +234,25 @@ def _command(pid: int) -> str:
     the server from a later process given the same pid."""
     if not pid:
         return ""
+    # One source per host, so the reads at arming and at shutdown compare alike: /proc where there
+    # is one (Linux), else `ps` by its absolute path, never looked up on PATH -- test impact credits
+    # this script to its fixture's tests only while every program it starts is a known system one
+    # (child_coverage), each path written out (a literal is what that check reads).
+    if os.path.isdir("/proc/self"):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                return b" ".join(fh.read().split(b"\0")).decode(errors="replace").strip()
+        except OSError:
+            return ""
     try:
-        return subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+        return subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=5).stdout.strip()
+    except subprocess.SubprocessError:
+        return ""
+    except OSError:  # missing (no merged /usr) or not executable
+        pass
+    try:
+        return subprocess.run(["/usr/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
                               timeout=5).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""

@@ -734,14 +734,16 @@ def _collect(repo_root, only, dry_run, jobs, log, tests) -> Collected:
 
 
 def _check_runs(r: Runner, listed: int, failed: int, out: Collected) -> None:
-    """A runner that listed nothing, or whose tests nearly all failed, ran in the wrong environment:
-    its coverage would be wrong, so it is an error, not a result."""
+    """A runner that listed nothing, or whose tests mostly failed (of a subset run: nearly all), ran
+    in the wrong environment: its coverage would be wrong, so it is an error, not a result."""
     if listed == 0 and r.subset:
         return  # none of the tests asked for is this runner's
     if listed == 0:
         if r.why == CONFIG:  # a detected folder with no tests is normal; a configured runner is not
             out.errors.append(f"{r.name}: the runner lists no tests")
-    elif failed > max(5, listed // 2):
+    elif failed > max(5, listed * 9 // 10 if r.subset else listed // 2):
+        # a subset is the tests a change reaches: a bug in it can fail most of them, so there only
+        # nearly all failing points to the environment
         out.errors.append(f"{r.name}: {failed} of {listed} tests failed -- is this the environment the tests run in?")
 
 
@@ -1137,6 +1139,25 @@ def _compiled(prefix: str) -> dict[str, dict[str, set[int]]]:
     return out
 
 
+def _credited_outside(prefix: str, cwd: str) -> set[str]:
+    """The contexts that credited an isolated child (`child_coverage._credit`, `<prefix>.child<pid>`)
+    with a script outside `cwd`: the coverage keeps no file there, so the child's run would be
+    neither recorded nor counted lost -- its tests count as unrecorded instead."""
+    root = os.path.realpath(cwd) + os.sep
+    out: set[str] = set()
+    folder, base = os.path.split(prefix)
+    for f in os.listdir(folder):
+        if not f.startswith(base + ".child"):
+            continue
+        with open(os.path.join(folder, f)) as fh:
+            for line in fh:
+                with contextlib.suppress(ValueError, KeyError, TypeError):
+                    rec = json.loads(line) if line.strip() else None
+                    if rec and not os.path.realpath(str(rec["file"])).startswith(root):
+                        out.add(str(rec["ctx"]).rsplit("|", 1)[0])
+    return out
+
+
 def _first_imports(prefix: str, cwd: str) -> dict[str, set[str]]:
     """The plugin's files -> {test module: repo-relative files first imported while importing it}."""
     root = os.path.realpath(cwd) + os.sep
@@ -1298,7 +1319,10 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         out.untested_files.setdefault(r.name, set()).update(_prefix(r.root, p) for p in untested)
         for p, ls in next(iter(_rebase({"": promoted}, r.root).values())).items():
             out.fixture_everywhere.setdefault(p, set()).update(ls)
-        out.unrecorded += sorted(_prefix(r.root, t) for t in _unrecorded_children(_child_records(children_out)[0], saved, users, combined))
+        lost = _unrecorded_children(_child_records(children_out)[0], saved, users, combined)
+        for ctx in _credited_outside(compiled_out, cwd):  # a shared fixture's context is each of its users'
+            lost |= {ctx.rsplit("|", 1)[0]} | (users[ctx][1] if ctx in users else set())
+        out.unrecorded += sorted(_prefix(r.root, t) for t in lost)
         # its one entry, whatever key the root gave it (`""` becomes `<root>/`), its paths rebased
         for p, ls in next(iter(_rebase({"": every}, r.root).values())).items():
             out.everywhere.setdefault(p, set()).update(ls)

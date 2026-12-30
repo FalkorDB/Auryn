@@ -502,6 +502,7 @@ def _emit_callable(cal: _Callable, linkage: str | None) -> Iterator[GraphNode | 
     else:
         yield GraphNode("Function", {"id": cal.id}, props)
         yield GraphEdge("HAS_FUNCTION", cal.scope_label, {"id": cal.scope_id}, "Function", {"id": cal.id})
+        yield GraphEdge("DEFINED_IN", "Function", {"id": cal.id}, "File", {"id": cal.file_id})
     for i, p in enumerate(fn.parameters):
         yield from _emit_parameter(cal.id, cal.label, p, i)
 

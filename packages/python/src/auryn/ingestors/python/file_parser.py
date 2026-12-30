@@ -181,6 +181,7 @@ def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | 
             for call in module.calls:  # module-scope callers store no source: keep each call's line
                 if 0 < call.line <= len(src._lines):
                     call.code = src._lines[call.line - 1].strip()[:_MAX_SITE_CODE]
+            module.toplevel_source = _toplevel_source(tree.body, src._lines)
             if module.is_package:
                 module.reexports = _reexports(tree, dotted)
             if not text.isascii():
@@ -204,6 +205,34 @@ def parse_module(source: bytes | str, path: str, package_dirs: frozenset[str] | 
         broken = RawModule(path=path, dotted=dotted, is_package=module.is_package)
         broken.parse_ok = False
         return broken
+
+
+_MAX_TOPLEVEL_SOURCE = 64 * 1024  # chars of a module's top-level code kept (a generated data table stops here)
+_TOPLEVEL_SKIP = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
+
+
+def _toplevel_source(body: list[ast.stmt], lines: list[str]) -> str | None:
+    """The source lines of a module's top-level statements other than its imports, defs, classes and
+    docstring: what it runs at import and no Function/Method/Class `source` holds (a settings dict, an
+    `app = Celery()`, a `send = app.task(fn)`). Each statement's lines verbatim (a line that looks like a
+    comment may be inside a string), in source order, cut at a statement once over _MAX_TOPLEVEL_SOURCE.
+    None when there are none."""
+    out: list[str] = []
+    size = last = 0  # `last`: the last line taken (statements may share a line: `a = 1; b = {`)
+    for i, stmt in enumerate(body):
+        if isinstance(stmt, _TOPLEVEL_SKIP):
+            continue
+        if i == 0 and isinstance(stmt, ast.Expr) and isinstance(stmt.value, ast.Constant) \
+                and isinstance(stmt.value.value, str):
+            continue  # the module docstring
+        end = getattr(stmt, "end_lineno", None) or stmt.lineno
+        chunk = lines[max(stmt.lineno, last + 1) - 1:end]
+        last = max(last, end)
+        size += sum(len(ln) + 1 for ln in chunk)
+        if size > _MAX_TOPLEVEL_SOURCE:
+            break
+        out.extend(chunk)
+    return "\n".join(out) or None
 
 
 def parse_blob(args: tuple[str, bytes, frozenset[str] | None]) -> RawModule:

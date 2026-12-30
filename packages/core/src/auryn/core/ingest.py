@@ -155,7 +155,7 @@ class LanguageReport:
                 files_cached=self.result.files_cached,
                 elapsed_seconds=round(self.result.elapsed_seconds, 3),
             )
-            if self.result.broken_files:  # files that failed to parse; their last-good graph was kept
+            if self.result.broken_files:  # files that failed to parse or read (see LanguageIngestResult)
                 out["broken_files"] = self.result.broken_files
         if self.deep_status is not None:
             out["deep_status"] = self.deep_status
@@ -1310,7 +1310,8 @@ class _HookStamp:
         if catalog is _CATALOG_UNREADABLE:
             return None
         catalog = sorted(json.dumps(row, sort_keys=True, default=str) for row in catalog or ())
-        hooks = sorted((name, h.phase, _module_digest(h.run)) for name, h in hooks_now.items() if h.pure)
+        hooks = sorted((name, h.phase, _module_digest(h.run), [os.environ.get(v, "") for v in h.env])
+                       for name, h in hooks_now.items() if h.pure)
         return json.dumps([*self._inputs, ingest_deps_enabled(), detection_enabled(), hooks, enrichment_plugin_versions(),
                            totals, catalog])
 
