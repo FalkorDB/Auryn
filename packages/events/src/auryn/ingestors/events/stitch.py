@@ -32,10 +32,12 @@ from collections import defaultdict
 
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label
 from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
+from auryn.ingestors.events import celery
 
 logger = logging.getLogger("auryn.events")
 
 _SCHEMA = [NodeSchema(label="Topic", indexed_properties=("name",))]
+_OWN_PROVENANCES = ("message-bus", celery.PROVENANCE)  # the INVOKES edges this stitch writes (and clears)
 
 # A COMPLETE string-literal argument/element: a quoted run bounded on BOTH sides by an arg/list delimiter
 # (or string ends), so a concatenation is never captured -- neither a trailing `"orders." + x` (no right
@@ -315,8 +317,6 @@ def run(writer: GraphWriter, source, target_sha: str) -> dict | None:
 def stitch(writer: GraphWriter) -> dict | None:
     _clear_prior_layer(writer)
     callables = _read_callables(writer)
-    if not callables:
-        return None
 
     topics: set[str] = set()
     edges: list[GraphEdge] = []
@@ -333,22 +333,66 @@ def stitch(writer: GraphWriter) -> dict | None:
                 ends[rel][topic].add((cid, clabel))
                 n_pub += rel == "PUBLISHES_TO"
                 n_sub += rel == "SUBSCRIBES_TO"
+    invokes = _invokes_edges(ends["PUBLISHES_TO"], ends["SUBSCRIBES_TO"])
+    nodes = [GraphNode("Topic", {"id": f"topic://{t}"}, {"name": t, "provenance": "message-bus"})
+             for t in sorted(topics)]
+
+    try:
+        layer = celery.extract(writer)
+    except Exception:  # the broker layer above still gets written: one pass can't take down the other
+        logger.exception("message-bus stitch: the Celery pass failed")
+        layer = None
+    report_celery = _celery_edges(layer, nodes, edges, invokes) if layer else None
     if not edges:
         return None
 
-    invokes = _without_other_stitches_pairs(writer, _invokes_edges(ends["PUBLISHES_TO"], ends["SUBSCRIBES_TO"]))
+    invokes = _without_other_stitches_pairs(writer, invokes)
     writer.setup_schema(_SCHEMA)
-    writer.merge_nodes([GraphNode("Topic", {"id": f"topic://{t}"}, {"name": t, "provenance": "message-bus"})
-                        for t in sorted(topics)])
+    writer.merge_nodes(nodes)
     writer.merge_edges(edges + invokes)
     report = {"topics": len(topics), "publishes_edges": n_pub, "subscribes_edges": n_sub,
-              "invokes_edges": len(invokes)}
+              "invokes_edges": sum(e.properties["via"] == "message-bus" for e in invokes)}
+    if report_celery:
+        report["celery"] = {**report_celery,
+                            "invokes_edges": sum(e.properties["via"] == celery.PROVENANCE for e in invokes)}
     logger.info("message-bus stitch: %s", report)
     return report
 
 
+def _celery_edges(layer: celery.CeleryLayer, nodes: list[GraphNode], edges: list[GraphEdge],
+                  invokes: list[GraphEdge]) -> dict | None:
+    """Add the Celery pass's Topic nodes, PUBLISHES_TO/SUBSCRIBES_TO edges and its `celery` INVOKES to the
+    lists the stitch writes. A Celery topic is keyed by the task name under its own `topic://celery/`
+    prefix, so a task and a Kafka topic of the same name stay apart. A pair the broker pass already
+    links keeps that edge (one INVOKES per pair)."""
+    ends = {"PUBLISHES_TO": defaultdict(set), "SUBSCRIBES_TO": defaultdict(set)}
+    names: set[str] = set()
+    counts = {"PUBLISHES_TO": 0, "SUBSCRIBES_TO": 0}
+    for rel, side in (("PUBLISHES_TO", layer.publishes), ("SUBSCRIBES_TO", layer.subscribes)):
+        for (nid, label), by_name in sorted(side.items()):
+            for name, facts in sorted(by_name.items()):
+                props = {"provenance": celery.PROVENANCE, "topic": name, "how": sorted(facts["how"]),
+                         "resolution": facts["resolution"]}
+                if facts["queues"]:
+                    props["queues"] = sorted(facts["queues"])
+                edges.append(GraphEdge(rel, label, {"id": nid}, "Topic", {"id": celery.TOPIC_PREFIX + name}, props))
+                ends[rel][name].add((nid, label))
+                names.add(name)
+                counts[rel] += 1
+    if not names:
+        return None
+    nodes.extend(GraphNode("Topic", {"id": celery.TOPIC_PREFIX + n}, {"name": n, "provenance": celery.PROVENANCE})
+                 for n in sorted(names))
+    taken = {(e.from_label, e.from_key["id"], e.to_label, e.to_key["id"]) for e in invokes}
+    own = [e for e in _invokes_edges(ends["PUBLISHES_TO"], ends["SUBSCRIBES_TO"], via=celery.PROVENANCE)
+           if (e.from_label, e.from_key["id"], e.to_label, e.to_key["id"]) not in taken]
+    invokes.extend(own)
+    return {"tasks": len({n for n in ends["SUBSCRIBES_TO"]}), "topics": len(names),
+            "publishes_edges": counts["PUBLISHES_TO"], "subscribes_edges": counts["SUBSCRIBES_TO"]}
+
+
 def _invokes_edges(publishers: dict[str, set[tuple[str, str]]],
-                    subscribers: dict[str, set[tuple[str, str]]]) -> list[GraphEdge]:
+                    subscribers: dict[str, set[tuple[str, str]]], via: str = "message-bus") -> list[GraphEdge]:
     """A direct, traversable `publisher -[:INVOKES {via: "message-bus"}]-> subscriber` edge for every
     pair that shares a topic. The Topic node forms a "V" -- both sides point INTO it -- so a
     single-direction walk (`related`, `path_between`, traces, impact) stops at the topic. This collapses
@@ -368,7 +412,7 @@ def _invokes_edges(publishers: dict[str, set[tuple[str, str]]],
                     shared[(pub, sub)].add(topic)
     return [
         GraphEdge("INVOKES", pub_label, {"id": pub_id}, sub_label, {"id": sub_id},
-                  {"provenance": "message-bus", "via": "message-bus", "topics": sorted(found)})
+                  {"provenance": via, "via": via, "topics": sorted(found)})
         for ((pub_id, pub_label), (sub_id, sub_label)), found in sorted(shared.items())
     ]
 
@@ -383,7 +427,7 @@ def _without_other_stitches_pairs(writer: GraphWriter, invokes: list[GraphEdge])
     rows = ro_rows_chunked(
         writer,
         f"MATCH (a:{SHARED_NODE_LABEL})-[r:INVOKES]->(b) WHERE a.id IN $ids "
-        "AND coalesce(r.provenance, '') <> 'message-bus' "
+        f"AND NOT coalesce(r.provenance, '') IN {list(_OWN_PROVENANCES)} "
         f"RETURN DISTINCT a.id, {semantic_label('a')}, b.id, {semantic_label('b')}",
         {"ids": sorted({e.from_key["id"] for e in invokes})},
         "ids",
@@ -413,5 +457,5 @@ def _clear_prior_layer(writer: GraphWriter) -> None:
     derived INVOKES edges with it."""
     writer.query("MATCH ()-[r:PUBLISHES_TO]->() DELETE r")
     writer.query("MATCH ()-[r:SUBSCRIBES_TO]->() DELETE r")
-    writer.query("MATCH ()-[r:INVOKES]->() WHERE r.provenance = 'message-bus' DELETE r")
+    writer.query(f"MATCH ()-[r:INVOKES]->() WHERE r.provenance IN {list(_OWN_PROVENANCES)} DELETE r")
     writer.query("MATCH (n:Topic) DETACH DELETE n")

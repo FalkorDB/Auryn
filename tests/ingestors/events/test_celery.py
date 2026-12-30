@@ -1,0 +1,494 @@
+"""The Celery pass of the message-bus stitch (auryn-events): a task's sender is linked to the task's
+body through the task name -- sender -PUBLISHES_TO-> Topic(name) <-SUBSCRIBES_TO- task, plus a derived
+sender -INVOKES {via: "celery"}-> task. End to end over the real Python ingestor. Needs FalkorDB (the
+conftest fixture)."""
+
+from __future__ import annotations
+
+import textwrap
+
+import git
+import pytest
+
+from auryn.core import graph_queries, ingest
+from auryn.core.graph_client import GraphWriter
+from auryn.core.impact import impact_of_diff
+
+CELERY_APP = """\
+from celery import Celery
+
+app = Celery("proj")
+"""
+
+
+def _write(root, files):
+    for rel, text in files.items():
+        path = root / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(textwrap.dedent(text))
+
+
+def _ingest(graph, root, files=None, name="proj", deep="off"):
+    if files:
+        _write(root, files)
+    return ingest.ingest_directory(GraphWriter(graph), str(root), project_name=name, deep=deep,
+                                   auto_install=False)
+
+
+def _links(graph):
+    """(qualified name or module path, relation, task name, how) for every Celery edge."""
+    return sorted(
+        (str(r[0]), r[1], r[2], tuple(r[3] or ())) for r in graph.query(
+            "MATCH (a)-[r:PUBLISHES_TO|SUBSCRIBES_TO]->(t:Topic) WHERE r.provenance = 'celery' "
+            "RETURN coalesce(a.qualified_name, a.dotted_path), type(r), t.name, r.how").result_set
+    )
+
+
+def _subs(graph):
+    return {(r[0], r[1]) for r in graph.query(
+        "MATCH (a)-[r:SUBSCRIBES_TO {provenance: 'celery'}]->(t:Topic) RETURN a.qualified_name, t.name").result_set}
+
+
+def _pubs(graph):
+    return {(r[0], r[1]) for r in graph.query(
+        "MATCH (a)-[r:PUBLISHES_TO {provenance: 'celery'}]->(t:Topic) "
+        "RETURN coalesce(a.qualified_name, a.dotted_path), t.name").result_set}
+
+
+def _hops(graph):
+    return {(r[0], r[1]) for r in graph.query(
+        "MATCH (a)-[r:INVOKES {via: 'celery'}]->(b) RETURN coalesce(a.qualified_name, a.dotted_path), "
+        "b.qualified_name").result_set}
+
+
+@pytest.mark.parametrize("deep", ["off", "inline"])
+def test_task_definitions_are_subscribers(graph, tmp_path, deep):
+    _ingest(graph, tmp_path, {
+        "proj/__init__.py": "",
+        "proj/celery.py": CELERY_APP,
+        "proj/tasks.py": """\
+            from celery import shared_task
+            from proj.celery import app
+
+            @app.task
+            def plain(x):
+                return x
+
+            @app.task(bind=True, name="custom.email", queue="mail")
+            def email(self, to):
+                return to
+
+            @shared_task
+            def cleanup():
+                pass
+
+            @shared_task(ignore_result=True)
+            def report():
+                pass
+            """,
+        "proj/more.py": """\
+            import celery
+
+            @celery.shared_task
+            def other():
+                pass
+            """,
+    }, deep=deep)
+    assert _subs(graph) == {
+        ("proj.tasks.plain", "proj.tasks.plain"),
+        ("proj.tasks.email", "custom.email"),
+        ("proj.tasks.cleanup", "proj.tasks.cleanup"),
+        ("proj.tasks.report", "proj.tasks.report"),
+        ("proj.more.other", "proj.more.other"),
+    }
+    row = graph.query("MATCH (:Function {name: 'email'})-[r:SUBSCRIBES_TO]->() RETURN r.resolution, r.queues, "
+                      "r.how").result_set
+    assert row == [["explicit", ["mail"], ["decorator"]]]
+    assert graph.query("MATCH (t:Topic {name: 'proj.tasks.plain'}) RETURN t.id, t.provenance").result_set == \
+        [["topic://celery/proj.tasks.plain", "celery"]]
+
+
+def test_class_based_tasks(graph, tmp_path):
+    _ingest(graph, tmp_path, {
+        "proj/__init__.py": "",
+        "proj/celery.py": CELERY_APP,
+        "proj/tasks.py": """\
+            from celery import Task
+            from proj.celery import app
+
+            class Base(Task):
+                def on_failure(self, *a):
+                    pass
+
+            class Resize(Base):
+                name = "images.resize"
+                def run(self, img):
+                    return img
+
+            class Crop(Resize):
+                pass
+
+            class Thumb(app.Task):
+                def run(self, img):
+                    return img
+
+            resize = app.register_task(Resize())
+
+            def go(img):
+                resize.delay(img)
+                Thumb().delay(img)
+            """,
+    })
+    subs = _subs(graph)
+    assert ("proj.tasks.Resize.run", "images.resize") in subs
+    assert ("proj.tasks.Thumb.run", "proj.tasks.Thumb") in subs
+    assert ("proj.tasks.Resize.run", "proj.tasks.Crop") in subs  # Crop inherits run
+    assert not any(t == "proj.tasks.Base" for _, t in subs)       # no run: an abstract base
+    assert ("proj.tasks.go", "images.resize") in _pubs(graph)    # through the register_task alias
+
+
+def test_a_task_class_of_another_framework_is_not_a_celery_task(graph, tmp_path):
+    _ingest(graph, tmp_path, {
+        "flow.py": """\
+            import luigi
+            from huey import RedisHuey
+            from invoke import task
+
+            huey = RedisHuey()
+
+            class Load(luigi.Task):
+                def run(self):
+                    pass
+
+            @huey.task()
+            def ping():
+                pass
+
+            @task
+            def build(c):
+                pass
+
+            def go():
+                ping.delay()
+                ping.s()
+            """,
+        "other.py": "import celery\n",  # Celery is imported somewhere else in the graph
+    })
+    assert _links(graph) == []
+
+
+def test_function_call_form_and_module_scope_registration(graph, tmp_path):
+    _ingest(graph, tmp_path, {
+        "proj/__init__.py": "",
+        "proj/celery.py": CELERY_APP,
+        "proj/tasks.py": """\
+            from celery import shared_task
+            from proj.celery import app
+
+            def _send(to):
+                return to
+
+            def _purge():
+                pass
+
+            send = app.task(_send)
+            purge = app.task(name="ops.purge")(_purge)
+            again = shared_task(_purge)
+            """,
+        "proj/views.py": """\
+            from proj.tasks import send, purge
+
+            def signup(user):
+                send.delay(user)
+                purge.apply_async()
+            """,
+    })
+    subs = _subs(graph)
+    assert ("proj.tasks._send", "proj.tasks._send") in subs
+    assert ("proj.tasks._purge", "ops.purge") in subs
+    assert _hops(graph) >= {("proj.views.signup", "proj.tasks._send"), ("proj.views.signup", "proj.tasks._purge")}
+
+
+TASKS = {
+    "proj/__init__.py": "",
+    "proj/celery.py": CELERY_APP,
+    "proj/tasks.py": """\
+        from celery import shared_task
+
+        @shared_task
+        def add(x, y):
+            return x + y
+
+        @shared_task
+        def mul(x, y):
+            return x * y
+
+        @shared_task(bind=True)
+        def retry_me(self):
+            self.apply_async(countdown=5)
+
+        @shared_task
+        def on_error(*a):
+            pass
+        """,
+}
+
+
+def test_every_way_of_sending_a_task(graph, tmp_path):
+    _ingest(graph, tmp_path, {**TASKS, "proj/views.py": """\
+        from celery import chain, chord, current_app, group, signature
+        from proj.celery import app
+        from proj.tasks import add, mul, on_error
+
+        def delay():
+            add.delay(1, 2)
+
+        def apply_async():
+            add.apply_async((1, 2), queue="hipri", link_error=on_error.s())
+
+        def eager():
+            mul.apply((1, 2))
+
+        def sigs():
+            return add.s(1), mul.si(2), add.signature((1, 2)), add.subtask((1, 2))
+
+        def maps():
+            add.map([(1, 2)])
+            add.starmap([(1, 2)])
+            add.chunks(zip(range(10), range(10)), 2)
+
+        def by_name():
+            app.send_task("proj.tasks.add", args=(1, 2))
+            current_app.send_task("proj.tasks.mul")
+            signature("proj.tasks.add")
+            app.signature("proj.tasks.mul")
+
+        def canvas():
+            chain(add.s(1, 2), mul.s(3))()
+            group(add.s(i, i) for i in range(3))()
+            chord([add.s(1, 1)], mul.s(2))()
+            (add.s(1, 2) | mul.s(4)).delay()
+        """})
+    links = {(a, t): how for a, rel, t, how in _links(graph) if rel == "PUBLISHES_TO"}
+    assert links[("proj.views.delay", "proj.tasks.add")] == ("delay",)
+    assert links[("proj.views.apply_async", "proj.tasks.add")] == ("apply_async",)
+    assert links[("proj.views.apply_async", "proj.tasks.on_error")] == ("link_error", "s")
+    assert links[("proj.views.eager", "proj.tasks.mul")] == ("apply",)
+    assert links[("proj.views.sigs", "proj.tasks.add")] == ("s", "signature", "subtask")
+    assert links[("proj.views.sigs", "proj.tasks.mul")] == ("si",)
+    assert links[("proj.views.maps", "proj.tasks.add")] == ("chunks", "map", "starmap")
+    assert links[("proj.views.by_name", "proj.tasks.add")] == ("send_task", "signature")
+    assert links[("proj.views.by_name", "proj.tasks.mul")] == ("send_task", "signature")
+    assert set(links[("proj.views.canvas", "proj.tasks.add")]) == {"chain", "chord", "group", "s"}
+    assert set(links[("proj.views.canvas", "proj.tasks.mul")]) == {"chain", "chord", "s"}
+    # a bound task re-sending itself publishes to its own topic (no self-loop INVOKES)
+    assert ("proj.tasks.retry_me", "proj.tasks.retry_me") in links
+    assert ("proj.tasks.retry_me", "proj.tasks.retry_me") not in _hops(graph)
+    queues = graph.query("MATCH (:Function {name: 'apply_async'})-[r:PUBLISHES_TO]->(:Topic {name: 'proj.tasks.add'}) "
+                         "RETURN r.queues, r.resolution").result_set
+    assert queues == [[["hipri"], "object"]]
+    assert graph.query("MATCH (:Function {name: 'by_name'})-[r:PUBLISHES_TO]->() RETURN DISTINCT r.resolution"
+                       ).result_set == [["name"]]
+
+
+def test_cross_module_imports_and_aliases(graph, tmp_path):
+    _ingest(graph, tmp_path, {**TASKS, "proj/views.py": """\
+        import proj.tasks
+        import proj.tasks as tt
+        from proj import tasks
+        from proj.tasks import add as plus
+
+        def go():
+            proj.tasks.add.delay(1, 2)
+            tt.mul.delay(1, 2)
+            tasks.on_error.delay()
+            plus.delay(3, 4)
+        """})
+    assert {(a, t) for a, t in _pubs(graph) if a == "proj.views.go"} == {
+        ("proj.views.go", "proj.tasks.add"), ("proj.views.go", "proj.tasks.mul"),
+        ("proj.views.go", "proj.tasks.on_error")}
+
+
+def test_periodic_tasks(graph, tmp_path):
+    _ingest(graph, tmp_path, {
+        **TASKS,
+        "proj/celery.py": """\
+            from celery import Celery
+            from celery.schedules import crontab
+            from proj.tasks import mul
+
+            app = Celery("proj")
+            app.conf.beat_schedule = {
+                "add-every-30": {"task": "proj.tasks.add", "schedule": 30.0, "options": {"queue": "beat"}},
+            }
+
+            @app.on_after_configure.connect
+            def setup_periodic_tasks(sender, **kwargs):
+                sender.add_periodic_task(10.0, mul.s(2, 2), name="every 10")
+            """,
+        "settings.py": """\
+            CELERY_BEAT_SCHEDULE = {
+                "nightly": {"task": "proj.tasks.on_error", "schedule": 3600},
+            }
+            CELERYBEAT_SCHEDULE = dict(old=dict(task="proj.tasks.mul", schedule=60))
+            """,
+    })
+    links = {(a, t): how for a, rel, t, how in _links(graph) if rel == "PUBLISHES_TO"}
+    assert links[("proj.celery", "proj.tasks.add")] == ("beat",)
+    assert links[("settings", "proj.tasks.on_error")] == ("beat",)
+    assert links[("settings", "proj.tasks.mul")] == ("beat",)
+    assert links[("proj.celery.setup_periodic_tasks", "proj.tasks.mul")] == ("periodic", "s")
+    assert ("proj.celery", "proj.tasks.add") in _hops(graph)
+    assert graph.query("MATCH (m:Module {dotted_path: 'proj.celery'})-[r:PUBLISHES_TO]->() RETURN r.queues"
+                       ).result_set == [[["beat"]]]
+
+
+def test_task_routes_ride_on_the_task(graph, tmp_path):
+    _ingest(graph, tmp_path, {**TASKS, "proj/celery.py": CELERY_APP + textwrap.dedent("""\
+        app.conf.task_routes = {"proj.tasks.add": {"queue": "math"}, "proj.tasks.m*": "slow"}
+        """)})
+    rows = dict(graph.query("MATCH (a)-[r:SUBSCRIBES_TO {provenance: 'celery'}]->(t) RETURN t.name, r.queues"
+                            ).result_set)
+    assert rows["proj.tasks.add"] == ["math"] and rows["proj.tasks.mul"] == ["slow"]
+    assert rows["proj.tasks.on_error"] is None
+
+
+def test_what_is_not_statically_clear_is_not_linked(graph, tmp_path):
+    _ingest(graph, tmp_path, {**TASKS, "proj/views.py": """\
+        from proj.celery import app
+        from proj.tasks import add
+
+        class Throttle:
+            def delay(self, n):
+                return n
+
+            def s(self):
+                return self
+
+        def go(name, tenant):
+            Throttle().delay(5)          # a .delay() that isn't Celery's
+            Throttle().s()
+            app.send_task(name)           # a name held in a variable
+            app.send_task(f"proj.tasks.{name}")
+            app.send_task("proj.tasks." + tenant)
+            # add.delay(1, 2)
+            # app.send_task("proj.tasks.mul")
+        """})
+    assert not [p for p in _pubs(graph) if p[0] == "proj.views.go"]
+    assert graph.query("MATCH (t:Topic) WHERE t.name STARTS WITH 'proj.tasks.' AND NOT (t)<-[:SUBSCRIBES_TO]-() "
+                       "RETURN t.name").result_set == []
+
+
+def test_no_celery_in_the_graph_writes_nothing(graph, tmp_path):
+    _ingest(graph, tmp_path, {"app.py": "def delay(x):\n    return x.delay(1)\n"})
+    assert graph.query("MATCH (t:Topic) RETURN count(t)").result_set == [[0]]
+
+
+def test_a_celery_task_and_a_kafka_topic_of_one_name_stay_apart(graph, tmp_path):
+    _ingest(graph, tmp_path, {**TASKS, "bus.py": """\
+        def ship(producer):
+            producer.send("proj.tasks.add", b"x")
+        """})
+    assert sorted(graph.query("MATCH (t:Topic {name: 'proj.tasks.add'}) RETURN t.id, t.provenance").result_set) == [
+        ["topic://celery/proj.tasks.add", "celery"], ["topic://proj.tasks.add", "message-bus"]]
+
+
+def test_a_producer_repo_meets_the_consumer_repo_by_name_in_either_order(graph, tmp_path):
+    consumer = {"svc/__init__.py": "", "svc/tasks.py": """\
+        from celery import shared_task
+
+        @shared_task
+        def charge(order_id):
+            pass
+        """}
+    producer = {"web/checkout.py": """\
+        from celery import Celery
+
+        app = Celery("web")
+
+        def pay(order_id):
+            app.send_task("svc.tasks.charge", args=(order_id,))
+        """}
+    _ingest(graph, tmp_path / "producer", producer, name="web")
+    assert _hops(graph) == set()
+    _ingest(graph, tmp_path / "consumer", consumer, name="svc")
+    assert _hops(graph) == {("web.checkout.pay", "svc.tasks.charge")}
+    first = _links(graph)
+    _ingest(graph, tmp_path / "producer", name="web")  # re-run from the other side: same layer
+    assert _links(graph) == first
+
+
+def test_traversals_cross_the_task_and_impact_leaves_the_hop_out(graph, tmp_path):
+    _ingest(graph, tmp_path, {**TASKS, "proj/views.py": """\
+        from proj.tasks import add
+
+        def checkout():
+            charge()
+
+        def charge():
+            add.delay(1, 2)
+        """})
+    ids = dict(graph.query("MATCH (f:Function) WHERE f.name IN ['checkout', 'charge', 'add'] RETURN f.name, f.id"
+                           ).result_set)
+    rel = graph_queries.related(graph, ids["add"], "in", ["CALLS", "INVOKES"], max_depth=2)
+    assert {n["id"] for n in rel["related"]} == {ids["charge"], ids["checkout"]}
+    path = graph_queries.shortest_path(graph, ids["checkout"], ids["add"], directed=True)
+    assert path["found"] and [e["type"] for e in path["edges"]] == ["CALLS", "INVOKES"]
+    edge = next(e for e in path["edges"] if e["type"] == "INVOKES")
+    assert edge["properties"]["via"] == "celery" and edge["properties"]["topics"] == ["proj.tasks.add"]
+    # a sender does not depend on its task: changing the task does not report the sender as broken
+    line = graph.query("MATCH (f:Function {name: 'add'}) RETURN f.line_start").result_set[0][0]
+    report = impact_of_diff(graph, {"proj/tasks.py": [(line, line + 1)]})
+    assert "charge" not in {a["name"] for a in report["impact"]["affected"]}
+
+
+def _commit(repo_dir, message):
+    repo = git.Repo.init(str(repo_dir), initial_branch="main") if not (repo_dir / ".git").exists() \
+        else git.Repo(str(repo_dir))
+    with repo.config_writer() as cw:
+        cw.set_value("user", "email", "t@e.com")
+        cw.set_value("user", "name", "T")
+    repo.git.add(A=True)
+    repo.index.commit(message)
+
+
+def _layer(graph):
+    return (_links(graph), sorted(_hops(graph)),
+            sorted(map(tuple, graph.query("MATCH (t:Topic) RETURN t.id, t.name").result_set)))
+
+
+def test_incremental_resync_equals_a_full_ingest(graph, tmp_path):
+    """A resync that re-parses only the changed files leaves the same Celery layer a full ingest of the
+    final tree does: a renamed task, a removed send, a new beat entry, a changed route."""
+    repo = tmp_path / "repo"
+    _write(repo, {**TASKS, "proj/views.py": """\
+        from proj.tasks import add, mul
+
+        def go():
+            add.delay(1, 2)
+            mul.delay(1, 2)
+        """, "settings.py": 'CELERY_BEAT_SCHEDULE = {"a": {"task": "proj.tasks.add"}}\n'})
+    _commit(repo, "v1")
+    _ingest(graph, repo)
+    _write(repo, {
+        "proj/views.py": """\
+            from proj.tasks import add
+
+            def go():
+                add.delay(1, 2)
+            """,
+        "settings.py": 'CELERY_BEAT_SCHEDULE = {"a": {"task": "proj.tasks.mul"}}\n'
+                       'CELERY_TASK_ROUTES = {"proj.tasks.mul": "slow"}\n',
+        "proj/tasks.py": textwrap.dedent(TASKS["proj/tasks.py"]).replace(
+            "@shared_task\ndef add", '@shared_task(name="math.add")\ndef add'),
+    })
+    _commit(repo, "v2")
+    report = _ingest(graph, repo)
+    py = next(r for r in report.languages if r.language == "python")
+    assert py.result.files_cached >= 1  # the resync was incremental
+    incremental = _layer(graph)
+
+    graph.query("MATCH (n) DETACH DELETE n")
+    _ingest(graph, repo)
+    assert _layer(graph) == incremental
+    assert ("proj.tasks.add", "SUBSCRIBES_TO", "math.add", ("decorator",)) in incremental[0]

@@ -25,6 +25,13 @@ SCHEMA_CHANGES: dict[int, frozenset[str] | None] = {
 }
 
 
+# Hidden property on a Module/Package node: the code its file runs at import outside its imports, defs
+# and classes (a callable's code is its own `source`). A language ingestor writes it where the language
+# has module-scope code; a hook that reads stored source (auryn-events' Celery pass: a module-level
+# `beat_schedule` dict) reads it. Hidden (`_`), so answers never carry it.
+TOPLEVEL_SOURCE = "_toplevel_source"
+
+
 def languages_changed(since: int, current: int = GRAPH_SCHEMA_VERSION) -> frozenset[str] | None:
     """The languages whose graphs changed between schema versions `since` and `current`; None = every
     language (some bump in the range changed them all, or isn't listed)."""

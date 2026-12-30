@@ -26,7 +26,7 @@ from dataclasses import dataclass, field, replace
 from typing import Protocol
 
 from auryn.core import http_seam
-from auryn.core.graph_model import GraphEdge, GraphNode
+from auryn.core.graph_model import TOPLEVEL_SOURCE, GraphEdge, GraphNode
 from auryn.core.incremental_scoped import RESOLUTION_REFS, resolution_refs_value
 from auryn.core.linkage import _MAX_ALIAS_HOPS
 from auryn.ingestors.python import ids
@@ -121,6 +121,7 @@ class _Index:
         self.reexports: dict[str, dict[str, str]] = {}
         self.package_paths: dict[str, str] = {}  # package dotted -> its __init__.py path
         self.package_value_refs: dict[str, list[str] | None] = {}  # package dotted -> its __init__.py's _value_refs
+        self.package_toplevel: dict[str, str | None] = {}  # package dotted -> its __init__.py's top-level code
         for m in modules:
             self.add_module(m)
 
@@ -134,6 +135,7 @@ class _Index:
             self.packages.add(m.dotted)
             self.package_paths[m.dotted] = m.path
             self.package_value_refs[m.dotted] = _value_refs(m.calls, {imp.local: imp for imp in m.imports})
+            self.package_toplevel[m.dotted] = getattr(m, "toplevel_source", None)
             self.add_reexports(m.dotted, getattr(m, "reexports", ()) or ())
         # another module may name a function by what this one calls it: `from .lib import fn as run`, `run = fn`
         self.value_names.update(m.local_names, (imp.local for imp in m.imports))
@@ -387,6 +389,7 @@ def _emit_one_package(idx: _Index, dotted: str) -> Iterator[GraphNode | GraphEdg
     # old-graph file fallback can cite a file; None for a namespace package with no __init__.
     props["file_path"] = idx.package_paths.get(dotted)
     props[RESOLUTION_REFS] = idx.package_value_refs.get(dotted)  # None clears one its __init__ dropped
+    props[TOPLEVEL_SOURCE] = idx.package_toplevel.get(dotted)  # likewise
     yield GraphNode("Package", {"id": pkg_id}, props)
     parent = idx.container_package(dotted)
     if parent:
@@ -411,7 +414,8 @@ def _emit_module(m: RawModule, idx: _Index, oracle: SemanticOracle | None) -> It
             {"id": scope_id},
             {"name": m.dotted.rsplit(".", 1)[-1], "dotted_path": m.dotted, "file_path": m.path,
              "linkage_key": ids.extern_module_key(m.dotted),
-             RESOLUTION_REFS: _value_refs(m.calls, {imp.local: imp for imp in m.imports})},
+             RESOLUTION_REFS: _value_refs(m.calls, {imp.local: imp for imp in m.imports}),
+             TOPLEVEL_SOURCE: getattr(m, "toplevel_source", None)},
         )
         parent = idx.container_package(m.dotted)
         if parent:

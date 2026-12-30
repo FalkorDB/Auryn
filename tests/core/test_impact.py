@@ -13,6 +13,7 @@ from click.testing import CliRunner
 from auryn.cli import cli
 from auryn.core import graph_client
 from auryn.core import impact as impact_mod
+from auryn.core.graph_queries import ASYNC_VIA
 from auryn.core.impact import (
     DiffSides,
     git_diff,
@@ -426,15 +427,16 @@ def test_impact_of_diff_unmapped_file(graph):
     assert report["impact"]["total_affected"] == 0
 
 
-def test_impact_of_diff_does_not_walk_back_over_an_async_hop(graph):
+@pytest.mark.parametrize("via", ASYNC_VIA)
+def test_impact_of_diff_does_not_walk_back_over_an_async_hop(graph, via):
     """A publisher does not depend on its subscribers: changing a listener must not report the
     publisher (or the callers above it) as broken, though impact_of follows the same message-bus hop
-    (INVOKES via "message-bus")."""
+    (INVOKES via "message-bus", or "celery" from a task's sender to the task)."""
     graph.query(
         "MATCH (place:Function {name:'place_order'}) "
         "CREATE (on:Method:Entity {id:'inventory://inventory/Listener.on_order', name:'on_order', "
         "file_path:'inventory/listener.py', line_start:3, line_end:9}), "
-        "(place)-[:INVOKES {provenance:'message-bus', via:'message-bus', topics:['order.placed']}]->(on)"
+        "(place)-[:INVOKES {provenance:$via, via:$via, topics:['order.placed']}]->(on)", {"via": via}
     )
     report = impact_of_diff(graph, {"inventory/listener.py": [(4, 5)]})
     assert [s["name"] for s in report["changed_symbols"]] == ["on_order"]

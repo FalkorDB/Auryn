@@ -50,7 +50,7 @@ _FULL_SPAN = (0, 10**9)  # a deleted file: treat every symbol it held as changed
 _DEFAULT_MAX_DEPTH = 4
 _DEFAULT_LIMIT = 500
 # The reverse-dependency walk reads every edge as "dep uses the changed symbol". A message-bus hop
-# (INVOKES via "message-bus", publisher -> subscriber) is not one: a publisher does not depend on its
+# (INVOKES via "message-bus" or "celery", publisher -> subscriber) is not one: a publisher does not depend on its
 # subscribers, so a change to a listener must not report the publisher and its callers as broken.
 _ASYNC_HOP = "coalesce(r.via, '') IN [" + ", ".join(f"'{v}'" for v in ASYNC_VIA) + "]"  # our constants: safe
 
