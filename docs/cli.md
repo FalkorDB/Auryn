@@ -152,11 +152,11 @@ The deep pass of Go, Rust and TypeScript/JavaScript needs a tool Auryn doesn't s
   the repo's entry under `[declined_tools]` in `~/.auryn/config.toml`. `auryn forget` on the
   repo deletes it too, also when no graph was built.
 - Nothing is asked or installed without a terminal (CI, a script), with the output in a file or a pipe
-  (`> ingest.log`, `| tee`), or in the background (`&`). The command is only shown.
+  (`> ingest.log`, `2> errors.log`, `| tee`), or in the background (`&`). The command is only shown.
 - When an agent builds the graph, it asks you in the chat. Only a no given in a terminal is remembered, so
   another session can ask again.
 - It asks about a language that is at least a tenth of the repo's code files, or 50 files. Generated files
-  don't count. It doesn't ask when `go`, `rustup` or `npm` itself is missing.
+  are left out of both numbers. It doesn't ask when `go`, `rustup` or `npm` itself is missing.
 
 Once a tool is installed by hand, run `ingest` again: an unchanged repo then gets only its deep pass.
 `auryn install` asks the same before its first index. When an agent builds the graph

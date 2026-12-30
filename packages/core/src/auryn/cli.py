@@ -931,8 +931,9 @@ def _is_terminal(stream) -> bool:
 def _can_ask_in_view() -> bool:
     """_can_ask, for a question that the user doesn't expect: the output is a terminal too, since one
     that goes to a file or a pipe leaves the command waiting for an answer nobody knows of, and the
-    command runs in the foreground, since a background job that reads is stopped."""
-    if not _can_ask() or not _is_terminal(sys.stdout):
+    command runs in the foreground, since a background job that reads is stopped. The output is both
+    streams: `input()` can write the question to stderr."""
+    if not _can_ask() or not _is_terminal(sys.stdout) or not _is_terminal(sys.stderr):
         return False
     if not hasattr(os, "tcgetpgrp"):  # Windows: it has no background jobs of this kind
         return True

@@ -17,14 +17,17 @@ repo is never run as their installer, and none runs without a yes from the user.
 from __future__ import annotations
 
 import filecmp
+import functools
 import logging
+import math
 import os
 import subprocess
 import tempfile
 from collections import defaultdict
-from collections.abc import Callable, Iterator
-from contextlib import closing
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import islice
 from pathlib import Path, PurePosixPath
 
 import git
@@ -122,78 +125,96 @@ TOOLS = (
 _NOT_ITS_CODE = frozenset({"node_modules", "vendor", "dist", "build", "target", "testdata"})
 _BUILT_JAVASCRIPT = frozenset({"out", "coverage", ".next", ".nuxt", ".svelte-kit"})  # as auryn-typescript skips
 
-_MIN_SHARE = 0.1
+_ONE_IN = 10
 _MIN_FILES = 50
-"""A language is worth a question when it is this share of the repo's code files, or this many of them:
+"""A language is worth a question when it is one in ten of the repo's code files, or this many of them:
 a Python project with one script for its web page is not asked about a TypeScript indexer."""
 
 
 def missing(root: str | Path, file_filter: SourceFilter | None = None, commit: str | None = None) -> list[DeepTool]:
     """The tools a deep pass over the repo at `root` needs and won't find. It goes by the names of the files
     an ingest with `file_filter` would take, those of `commit` when the ingest is of one and not of the
-    folder. Only of a language whose tool is missing it reads the start of some files (see _has_code). An
+    folder. Only for a language whose tool is missing it reads the start of some files (see _is_enough). An
     indexer the user points Auryn at by an environment variable is theirs to set up, so it is never
     missing here."""
     root = str(Path(root).expanduser().resolve())
     file_filter = file_filter or SourceFilter()
     skipped = effective_excluded_dirs(_NOT_ITS_CODE)
+    detect_generated = generated.detection_enabled()
     files: defaultdict[str, list[str]] = defaultdict(list)
-    for rel in _file_names(root, file_filter, commit):
-        package = plugins.PLUGIN_PACKAGES.get(PurePosixPath(rel).suffix)
-        folders = rel.split("/")[:-1]
-        if not package or skipped.intersection(folders) or not file_filter.allows(rel):
-            continue
-        if package == "auryn-typescript" and _BUILT_JAVASCRIPT.intersection(folders):
-            continue
-        if generated.detection_enabled() and generated.is_generated(rel, b""):  # by its name alone
-            continue
-        files[package].append(rel)
-    needed = max(1, min(_MIN_FILES, _MIN_SHARE * sum(map(len, files.values()))))
-    return [tool for tool in TOOLS if len(files[tool.package]) >= needed and not tool.found(root)
-            and _has_code(root, files[tool.package], needed, commit)]
-
-
-def _has_code(root: str, names: list[str], needed: float, commit: str | None) -> bool:
-    """Whether at least `needed` of the files `names` are not generated, going by their first lines too, as
-    the ingest does. It reads no more files than that takes: in most repos, as many as are needed."""
-    if not generated.detection_enabled():
-        return True
-    found = 0
-    with closing(_heads(root, names, commit)) as heads:
-        for rel, head in heads:
-            found += generated.is_generated(rel, head) is None
-            if found >= needed:
-                return True
-    return False
-
-
-def _heads(root: str, names: list[str], commit: str | None) -> Iterator[tuple[str, bytes]]:
-    """Each of the files `names` with its first bytes, in `commit` if given. One that can't be read, or that
-    a symlink puts outside the repo, is left out: the ingest doesn't take it either."""
-    if commit is None:
+    with _source(root, file_filter, commit) as (names, head):
         for rel in names:
+            package = plugins.PLUGIN_PACKAGES.get(PurePosixPath(rel).suffix)
+            folders = rel.split("/")[:-1]
+            if not package or skipped.intersection(folders) or not file_filter.allows(rel):
+                continue
+            if package == "auryn-typescript" and _BUILT_JAVASCRIPT.intersection(folders):
+                continue
+            if detect_generated and generated.is_generated(rel, b""):  # by its name alone
+                continue
+            files[package].append(rel)
+
+        @functools.cache
+        def written(rel: str) -> bool:
+            """Whether the file is not generated, going by its first lines too, as the ingest does."""
+            if not detect_generated:
+                return True
+            start = head(rel)
+            return start is not None and generated.is_generated(rel, start) is None
+
+        return [tool for tool in TOOLS
+                if files[tool.package] and not tool.found(root) and _is_enough(files, tool.package, written)]
+
+
+def _is_enough(files: dict[str, list[str]], package: str, written: Callable[[str], bool]) -> bool:
+    """Whether the repo has enough files of `package` for a question (_ONE_IN, _MIN_FILES). Only `written`
+    files count, for the package and for the whole: five Go files beside sixty generated ones are all the
+    code there is. It looks into no more files than that takes: the package's own first, and others only
+    while they could still be too many."""
+    own, others = files[package], [rel for name, names in files.items() if name != package for rel in names]
+    needed = min(_MIN_FILES, math.ceil((len(own) + len(others)) / _ONE_IN))  # enough even if none is generated
+    found = _count(own, written, needed)
+    if found == needed:
+        return True
+    room = found * _ONE_IN - found
+    return found > 0 and _count(others, written, room + 1) <= room
+
+
+def _count(names: list[str], written: Callable[[str], bool], enough: int) -> int:
+    """How many of the files `names` are `written`, counted no further than `enough`."""
+    return sum(1 for _ in islice(filter(written, names), enough))
+
+
+@contextmanager
+def _source(root: str, file_filter: SourceFilter,
+            commit: str | None) -> Iterator[tuple[Iterable[str], Callable[[str], bytes | None]]]:
+    """The names of the repo's files, in `commit` if given, and what reads the first bytes of one: None for
+    a file that can't be read, or that a symlink puts outside the repo. The ingest doesn't take it either."""
+    if commit is None:
+        source = (WorkingTreeSource if WorkingTreeSource.is_git_worktree(root) else LocalDirectorySource)(root, file_filter)
+
+        def head(rel: str) -> bytes | None:
             path = os.path.join(root, rel)
             try:
                 if is_inside(path, root):
                     with open(path, "rb") as file:
-                        yield rel, file.read(generated.HEAD_BYTES)
+                        return file.read(generated.HEAD_BYTES)
             except OSError:
-                continue
+                pass
+            return None
+
+        yield [path.relative_to(root).as_posix() for path in source._iter_candidate_files()], head
         return
+    refuse_option_like(commit)
     with git.Repo(root) as repo:
-        tree = repo.commit(commit).tree
-        for rel in names:
-            item = tree / rel
-            if item.type == "blob":  # a submodule's folder can be called `three.js`
-                yield rel, item.data_stream.read(generated.HEAD_BYTES)
-
-
-def _file_names(root: str, file_filter: SourceFilter, commit: str | None) -> list[str]:
-    if commit is not None:
-        refuse_option_like(commit)
-        return git.Repo(root).git.ls_tree("-r", "--name-only", "-z", commit).split("\0")
-    source = (WorkingTreeSource if WorkingTreeSource.is_git_worktree(root) else LocalDirectorySource)(root, file_filter)
-    return [path.relative_to(root).as_posix() for path in source._iter_candidate_files()]
+        # The ids come with the names: looking a file up by its name (`tree / name`) parses the listing
+        # of its folder each time.
+        blobs = {}
+        for entry in repo.git.ls_tree("-r", "-z", commit).split("\0"):
+            about, _, name = entry.partition("\t")  # "<mode> <type> <id>", a tab and the name
+            if " blob " in about:  # a submodule's folder can be called `three.js`
+                blobs[name] = about.split()[2]
+        yield blobs, lambda rel: repo.odb.stream(bytes.fromhex(blobs[rel])).read(generated.HEAD_BYTES)
 
 
 def install(tool: DeepTool, root: str | Path) -> str | None:

@@ -10,6 +10,7 @@ import os
 import shutil
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -150,7 +151,7 @@ def test_files_that_only_say_inside_that_they_are_generated_dont_count(tmp_path,
     for i in range(7):
         (repo / f"main{i}.go").write_text("package main\n")
     _commit(repo)
-    assert _missing(repo, None, commit) == ["scip-go"]  # more than a tenth of the 68 files by name
+    assert _missing(repo, None, commit) == ["scip-go"]
     monkeypatch.setenv("AURYN_INCLUDE_GENERATED", "1")
     (repo / "main0.go").unlink()
     _commit(repo)
@@ -158,19 +159,52 @@ def test_files_that_only_say_inside_that_they_are_generated_dont_count(tmp_path,
 
 
 @pytest.mark.parametrize("commit", [None, "HEAD"])
+@pytest.mark.parametrize("written, generated, names", [
+    ({"main.go": 5}, {"mocks/m.go": 60}, ["scip-go"]),  # less than a tenth of the files, and all of the code
+    ({"main.go": 1}, {"api/stub.py": 60}, ["scip-go"]),
+    ({"main.go": 1, "app.py": 9}, {"mocks/m.go": 30, "api/stub.py": 30}, ["scip-go"]),
+    ({"main.go": 1, "app.py": 10}, {"mocks/m.go": 30, "api/stub.py": 30}, []),
+    ({"main.go": 1, "lib.rs": 1, "app.py": 9}, {"mocks/m.go": 30}, []),
+])
+def test_generated_files_dont_make_a_languages_share_smaller(tmp_path, written, generated, names, commit):
+    repo = _repo(tmp_path / "shop", {**written, **generated})
+    for name in generated:
+        for file in (repo / name).parent.iterdir():
+            file.write_text(BANNER)
+    _commit(repo)
+    assert _missing(repo, None, commit) == names
+
+
+def test_a_look_at_a_commit_lists_its_files_once(tmp_path, monkeypatch):
+    """It listed the folder again for each file it read: half a minute for 4,000 generated files in one."""
+    import git.objects.tree as tree
+
+    repo = _repo(tmp_path / "shop", {"mocks/m.go": 60})
+    for file in (repo / "mocks").iterdir():
+        file.write_text(BANNER)
+    _commit(repo)
+    listed, entries = [], tree.tree_entries_from_data
+    monkeypatch.setattr(tree, "tree_entries_from_data", lambda data: listed.append(1) or entries(data))
+    assert _missing(repo, None, "HEAD") == []
+    assert len(listed) < 5
+
+
+@pytest.mark.parametrize("commit", [None, "HEAD"])
 def test_the_look_reads_no_more_files_than_it_needs(tmp_path, machine, monkeypatch, commit):
-    repo = _repo(tmp_path / "shop", {"main.go": 200, "app.py": 200})
+    repo = _repo(tmp_path / "shop", {"main.go": 200, "app.py": 200, "lib.rs": 1})
+    for file in [f for f in repo.iterdir() if f.is_file()]:
+        file.write_text("package main\n")
     _commit(repo)
     read = []
     monkeypatch.setattr(deep_tools.generated, "is_generated", lambda rel, head: read.append(rel) if head else None)
-    for file in repo.glob("*.go"):
-        file.write_text("package main\n")
-    _commit(repo)
     assert _missing(repo, None, commit) == ["scip-go"]
-    assert len(read) == 40 and all(name.endswith(".go") for name in read)  # a tenth of the 400 files
+    kinds = Counter(Path(name).suffix for name in read)
+    # a tenth of the 401 files, and for the one Rust file as many others as make it less than a tenth
+    assert kinds[".go"] == 41 and kinds[".rs"] == 1 and kinds[".py"] <= 10
     read.clear()
-    _program(machine / "scip-go")
-    assert _missing(repo, None, commit) == [] and read == []  # its tool is there: nothing to find out
+    for tool in ("scip-go", "rust-analyzer"):
+        _program(machine / tool)
+    assert _missing(repo, None, commit) == [] and read == []  # the tools are there: nothing to find out
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs symlinks")
@@ -418,10 +452,11 @@ c.cli(["ingest", "dir", repo, "--trigger", "manual"])
 
 
 @pytest.mark.skipif(os.name == "nt", reason="needs a pty")
-@pytest.mark.parametrize("job", ["foreground", "to a file", "closed", "background"])
+@pytest.mark.parametrize("job", ["foreground", "to a file", "errors to a file", "closed", "background"])
 def test_only_a_question_that_is_seen_is_asked(tmp_path, machine, monkeypatch, job):
     """With the output in a file the command waited for an answer to a question nobody saw, and a
-    background job was stopped by it. With the output closed (`>&-`) there is no sys.stdout at all."""
+    background job was stopped by it. So did `2> file` alone, since Python writes the question to stderr.
+    With the output closed (`>&-`) there is no sys.stdout at all."""
     import pty
 
     repo = _repo(tmp_path / "shop", {"main.go": 1})
@@ -432,10 +467,11 @@ def test_only_a_question_that_is_seen_is_asked(tmp_path, machine, monkeypatch, j
     try:
         with open(tmp_path / "ingest.log", "wb") as log:
             out = log if job == "to a file" else terminal
+            err = log if job == "errors to a file" else out
             command = [sys.executable, "-c", _IN_A_TERMINAL, job, str(repo)]
             if job == "closed":
                 command = ["/bin/sh", "-c", 'exec "$@" >&-', "sh", *command]
-            process = subprocess.Popen(command, stdin=terminal, stdout=out, stderr=out, start_new_session=True)
+            process = subprocess.Popen(command, stdin=terminal, stdout=out, stderr=err, start_new_session=True)
         os.close(terminal)
         try:
             if job == "foreground":
@@ -455,13 +491,15 @@ def test_only_a_question_that_is_seen_is_asked(tmp_path, machine, monkeypatch, j
     assert load_config().declined_tools == (((str(repo), "scip-go"),) if job == "foreground" else ())
 
 
-def test_an_output_that_is_gone_is_not_a_terminal(monkeypatch):
+@pytest.mark.parametrize("gone, there", [("stdout", "stderr"), ("stderr", "stdout")])
+def test_an_output_that_is_gone_is_not_a_terminal(monkeypatch, gone, there):
     monkeypatch.setattr(cli_module, "_can_ask", lambda: True)
     closed = io.StringIO()
     closed.close()
     for output in (None, closed):
         with monkeypatch.context() as m:
-            m.setattr(sys, "stdout", output)
+            m.setattr(sys, there, SimpleNamespace(isatty=lambda: True))
+            m.setattr(sys, gone, output)
             asked = cli_module._can_ask_in_view()
         assert asked is False
 
