@@ -5212,7 +5212,7 @@ def _without_metadata(text: str) -> dict | None:
 
     try:
         data = tomllib.loads(text)
-    except (tomllib.TOMLDecodeError, ValueError):
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError):  # (newer tomllib: a key of over 1,000 parts)
         return None
     project = data.get("project")
     if isinstance(project, dict):

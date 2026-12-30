@@ -102,7 +102,7 @@ def test_any_other_edit_is_not_metadata_only(why, base, pairs):
 
 
 def test_a_table_nested_deeper_than_recursion_compares():
-    deep = "[tool." + ".".join(f"t{i}" for i in range(1500)) + "]\nx = 1\n"
+    deep = "[tool." + ".".join(f"t{i}" for i in range(990)) + "]\nx = 1\n"  # (tomllib's own cap: 1,000 parts)
     assert test_impact.pyproject_metadata_only(PEP621 + deep, _edit(PEP621, *META_ONLY[0][2]) + deep)
     assert not test_impact.pyproject_metadata_only(PEP621 + deep, PEP621 + deep.replace("x = 1", "x = 2"))
 
@@ -113,6 +113,16 @@ def test_an_unparsable_or_missing_side_is_not_metadata_only():
     assert not test_impact.pyproject_metadata_only(broken, PEP621)
     assert not test_impact.pyproject_metadata_only(None, PEP621)  # added (or moved here)
     assert not test_impact.pyproject_metadata_only(PEP621, None)  # deleted
+
+
+def test_a_document_tomllib_refuses_as_too_deep_is_unparsable(monkeypatch):
+    import tomllib
+
+    def refuse(text):
+        raise RecursionError("TOML key has more than the allowed 1000 parts")  # (Python 3.12.9+, 3.13.2+)
+
+    monkeypatch.setattr(tomllib, "loads", refuse)
+    assert not test_impact.pyproject_metadata_only(PEP621, PEP621)
 
 
 @pytest.mark.parametrize("path", ["pyproject.toml", "pkg/pyproject.toml"])
