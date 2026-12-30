@@ -361,6 +361,14 @@ def main() -> None:
 
     results: dict[str, dict] = {}
     ids: list[str] = []
+    # Python's interned-string table (a dict of every identifier of every module imported, and more)
+    # doubles when it fills: ~1.9 MB at once at 2**17 slots, in whichever stage's window crosses the
+    # line. A change that adds a few names anywhere moves the crossing: one stage's peak memory
+    # +1.9 MB, the next one's as much less (#1410: TIA coverage collect +13.6%, select -3.9%).
+    # Interning twice as many strings as the table holds, kept alive, makes it grow here, before
+    # any window, with room left for every stage's imports and data many times over.
+    held = getattr(sys, "getunicodeinternedsize", lambda: 50_000)()
+    interned_ballast = [sys.intern(f"bench-ballast-{i}") for i in range(2 * held)]  # noqa: F841
     to_run = [measured] if (measured and restore) else list(STAGES)
     last = os.environ.get("BENCH_LAST_STAGE")  # run.py --stages: nothing after the last stage it measures
     if last in to_run:
