@@ -8,6 +8,7 @@ graph, and answer in the compact, budgeted format of core/compact.py -- so the u
 
 Intent detection is deliberately simple keyword matching; when it can't tell, a bare symbol gets
 its budgeted neighbourhood (callers + callees), which answers most "what is X" questions anyway.
+A question that names several symbols gets an answer for each (see _subjects and answer_each).
 """
 
 from __future__ import annotations
@@ -133,6 +134,15 @@ _EXCLUDING = (r"not|no|excluding|exclude|except|outside|besides|without|ignoring
 _BEFORE_NAME = r"(?:\W+(?:in|under|inside|within|from|of|the|a|an|any|anything))*\W*$"
 _NO_NARROWING = re.compile(rf"\b(?:{_EXCLUDING}|and|or|vs|versus){_BEFORE_NAME}", re.I)
 _EXCLUDED = re.compile(rf"\b(?:{_EXCLUDING}){_BEFORE_NAME}", re.I)
+_KINDS = (r"(?:\W+(?:in|under|inside|within|from|of|the|a|an|any|anything|both|either"
+          r"|(?:file|module|package|class|type|struct|interface|function|method)(?:e?s)?)\b)*\W*")
+# Before a name that is left out or a place, not asked about: "excluding the class Store", "in nova". Not "nor",
+# as "neither A nor B" asks about both, and not a word inside a name (`a.md#what-not-to-put-in`).
+_OUT = rf"(?<![-#/.])\b(?!nor\b)(?:{_EXCLUDING})\b{_KINDS}"
+_IN = rf"(?<![-#/.])\b(?:in|under|inside|within|from)\b{_KINDS}"
+_MORE = rf"\W*(?:,|\b(?:and|or|nor)\b){_KINDS}"  # to the next name of a list
+# Arguments, cut off or not, and a return type: `load_env(cfg: Config): Store` asks about load_env only.
+_SIGNATURE = re.compile(r"(?<=\w)\((?:[^()]|\([^()]*\))*(?:\)|$)(?::\s*(?:readonly\s+)?\S+)?")
 # A plain word qualifies only where the question says it is a place: "in images", "(fileutils)".
 # ("from" is left out: "who calls X from nova" asks for callers *in* nova.)
 _PLACE_CUE = r"\b(?:in|under|inside|within)\s+"
@@ -166,16 +176,20 @@ def _cued(word: str, query: str, *, every: bool = False) -> bool:
 # them has CALLS edges: C# `Solution` holds Projects, Oracle `Schema` holds procedures and tables,
 # an Oracle `Database` holds Schemas, and a type holds its methods (calls go to the methods; an
 # instantiation goes to the constructor).
-_CONTAINER_LABELS = frozenset({"Solution", "Project", "Module", "Package", "File", "Namespace", "Crate",
-                               "Schema", "Database",
-                               "Class", "Interface", "Struct", "Trait", "Enum", "Record", "Protocol", "Object",
-                               "Union"})
+_MODULE_LABELS = frozenset({"Solution", "Project", "Module", "Package", "File", "Namespace", "Crate",
+                            "Schema", "Database"})
+_CONTAINER_LABELS = _MODULE_LABELS | {"Class", "Interface", "Struct", "Trait", "Enum", "Record", "Protocol", "Object",
+                                      "Union"}
+
+
+def _is_code(c: str, query: str) -> bool:
+    """A candidate that is unmistakably a code name: an id, `backticked`, dotted, snake_case, CamelCase."""
+    return "://" in c or f"`{c}`" in query or bool(re.search(r"[_.:]|[a-z][A-Z]", c))
 
 
 def _is_strong(c: str, query: str) -> bool:
-    """A candidate that is unmistakably a code name: an id, `backticked`, dotted, snake_case, CamelCase."""
-    return ("://" in c or f"`{c}`" in query or bool(re.search(r"[_.:]|[a-z][A-Z]", c))
-            or (c[:1].isupper() and c.lower() not in _GRAMMAR and c.lower() not in _DOMAIN))
+    """A code name, or a capitalised word."""
+    return _is_code(c, query) or (c[:1].isupper() and c.lower() not in _GRAMMAR and c.lower() not in _DOMAIN)
 
 
 def _negated(q: str, query: str, words: re.Pattern = _NO_NARROWING) -> bool:
@@ -242,7 +256,28 @@ def _narrow(pool: list[cx.Hit], c: str, cands: list[str], query: str) -> list[cx
     return narrowed if len(narrowed) == 1 else None
 
 
-def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool = True, query: str = ""):
+def _lookup(graph, c: str, cache: dict) -> tuple[list[cx.Hit], int]:
+    """The symbols that `c` names and how many rows the lookup returned; looked up once per question."""
+    if c not in cache:
+        try:
+            cache[c] = cx.resolve_hits(graph, c)
+        except cx.SymbolNotFound:
+            cache[c] = [], 0
+    return cache[c]
+
+
+def _match(graph, c: str, cands: list[str], query: str, cache: dict) -> tuple[cx.Hit | None, list[cx.Hit], int]:
+    """The one symbol that `c` names or None, then as _lookup, the symbols narrowed by the question's places."""
+    pool, total = _lookup(graph, c, cache)
+    # A lookup that filled its row cap may have left a same-named symbol out: then neither
+    # one match for the place, nor the one callable among the rows returned, is the only one.
+    capped = gq.lookup_truncated(total)
+    if len(pool) > 1 and not capped:  # "in oslo.utils", "(oslo.utils fileutils)" may pick one
+        pool = _narrow(pool, c, cands, query) or pool
+    return (pool[0] if len(pool) == 1 and not capped else None), pool, total
+
+
+def _resolve_first(graph, cands: list[str], n: int = 1, *, query: str, cache: dict):
     """The first `n` candidates that resolve to exactly one symbol, as (hit, the text that named
     it), plus the first ambiguity seen. Other names in the question may narrow an ambiguous
     candidate. A container (Project/Module/Namespace/Crate/...) that resolves uniquely is passed over
@@ -250,21 +285,12 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
     one-subject question when the question writes it as a place ("in X", "(X)") or it places a
     callable written as code; in a path question only when it is written as a place and places
     the callable, since it may be an end."""
-    cache: dict[str, tuple[list[cx.Hit], int] | None] = {}
-
-    def lookup(c: str):
-        if c not in cache:
-            try:
-                cache[c] = cx.resolve_hits(graph, c, prefer_callable=prefer_callable)
-            except cx.SymbolNotFound:
-                cache[c] = None
-        return cache[c]
 
     def is_hint(container: str) -> bool:
         for o in cands:
-            if o == container or _negated(o, query) or (r := lookup(o)) is None:
+            if o == container or _negated(o, query):
                 continue
-            callables = [h for h in r[0] if h.label in gq.CALLABLE_LABELS]
+            callables = [h for h in _lookup(graph, o, cache)[0] if h.label in gq.CALLABLE_LABELS]
             if not callables:
                 continue
             # One subject: X is a hint when the question writes it as a place ("who calls f in
@@ -287,10 +313,9 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
     for c in itertools.chain(cands, later):
         if c in later and ambiguous:
             break  # the code the question names is several symbols: say so, don't answer about a heading
-        r = lookup(c)
-        if r is None:
+        pool, _ = _lookup(graph, c, cache)
+        if not pool:
             continue
-        pool, total = r
         # A word that only names a heading ("## Installation") waits until the names of code had their turn,
         # and a name the question excludes waits behind it. A section's id or full name (`a.md#install`),
         # written out, is no such word.
@@ -299,12 +324,7 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
         if c not in later and not written_out and (docs or (later and _negated(c, query, _EXCLUDED))):
             later.append(c)
             continue
-        # A lookup that filled its row cap may have left a same-named symbol out: then neither
-        # one match for the place, nor the one callable among the rows returned, is the only one.
-        capped = gq.lookup_truncated(total)
-        if len(pool) > 1 and not capped:  # "in oslo.utils", "(oslo.utils fileutils)" may pick one
-            pool = _narrow(pool, c, cands, query) or pool
-        hit = pool[0] if len(pool) == 1 and not capped else None
+        hit, pool, total = _match(graph, c, cands, query, cache)
         if hit is not None and hit.label in _CONTAINER_LABELS and is_hint(c):
             continue
         if hit is not None:
@@ -315,6 +335,41 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
         elif ambiguous is None:
             ambiguous = cx.ambiguous_text(c, pool, total=total)
     return found, ambiguous
+
+
+def _subjects(graph, cands: list[str], query: str, cache: dict) -> list[tuple[str, cx.Hit | None, list[cx.Hit], int]]:
+    """The symbols a question asks about, in its order, as (name, *_match), or [] when it doesn't clearly
+    name two. A code name is clear, and so is a capitalised word that is the exact name of one symbol; such
+    a word with several matches ("the Git context") comes last. Names that say where to look are left out: a
+    module, package or document, a word that is only a heading, a name after "in", "from" or "excluding", a
+    type beside a function it holds, and an outer function in brackets, "inner (outer)"."""
+    named = {}
+    for c in [c for c in cands if _is_strong(c, query)][:20]:  # a pasted traceback holds dozens
+        hit, pool, total = _match(graph, c, cands, query, cache)
+        exact = any(h.props.get("name") == c and h.label not in ("Field", "Property") for h in pool)
+        # a section only counts when written out (`a.md#install`), as in _resolve_first
+        if (exact or _is_code(c, query)) and any(c in (h.id, h.qualified) if h.label == "Section" else
+                                                 h.label not in (*_MODULE_LABELS, "Document") for h in pool):
+            named[c] = hit, pool, total
+    functions = "\n".join(h.qualified for _, pool, _ in named.values() for h in pool if h.label in gq.CALLABLE_LABELS)
+    # "in" or "excluding" counts for the whole list after it: "in load_env, save_env or main_loop".
+    names = "|".join(map(re.escape, named))
+    aside = re.compile(rf"{_OUT}(?:[^\s,]*\w{_MORE})*+$|{_IN}(?:(?:{names}){_MORE}|\w+\s+n?or\b{_KINDS})*+$", re.I)
+    text = _SIGNATURE.sub(lambda m: " " * len(m[0]), _without_ids(query))
+    rows, seen = [], set()
+    # `Store.save` and `save` may be one symbol: the name with the fewest matches stands for it.
+    for c, (hit, pool, total) in sorted(named.items(), key=lambda item: len(item[1][1])):
+        name = re.compile(rf"(?<!\w)(?<!\w\.){re.escape(c.removesuffix('()'))}{_WORD_END}")
+        mentions = [m.start() for m in name.finditer(query if "://" in c else text)]
+        asked = next((i for i in mentions if not aside.search(query[:i])), None)
+        place = c if pool[0].label in _CONTAINER_LABELS else f"({c})" in query and pool[0].props.get("qualified_name")
+        holds = place and re.search(rf"(?:^|[\s.:#\\]){re.escape(place)}[.:#\\]", functions)
+        if asked is None or holds or seen & {c, *(h.id for h in pool)}:
+            continue
+        seen |= {h.id for h in pool} | {h.props.get("name") for h in pool if h.label != "Section"}
+        rows.append((hit is None and not _is_code(c, query), asked, c, hit, pool, total))
+    rows.sort(key=lambda row: row[:2])
+    return [row[2:] for row in rows] if sum(not row[0] for row in rows) > 1 else []
 
 
 def ask(graph, query: str, budget: int | None = None) -> str:
@@ -329,22 +384,30 @@ def ask(graph, query: str, budget: int | None = None) -> str:
         if ep is not None:
             return cx.trace(graph, ep, budget=budget)
 
-    cands = _candidates(q)
+    cands, cache = _candidates(q), {}
     if _PATH.search(low):
-        found, _ = _resolve_first(graph, cands, 2, query=q)
+        found, _ = _resolve_first(graph, cands, 2, query=q, cache=cache)
         if len(found) == 2:  # "from A to B": order by where each name appears in the question
             found.sort(key=lambda pair: low.find(pair[1].lower()))
             return path_answer(graph, found[0][0], found[1][0], budget)
+    elif names := _subjects(graph, cands, q, cache):
+        return answer_each(graph, names, low, budget)
 
-    found, ambiguous = _resolve_first(graph, cands, 1, query=q)
+    found, ambiguous = _resolve_first(graph, cands, 1, query=q, cache=cache)
     if not found:
         if ambiguous:
             return ambiguous
         return _no_symbol(graph, q, cands, budget)
     sym, named = found[0]
-    # Read the intent from the question minus the symbol, so `who calls route` isn't taken as an
+    return _answer(graph, sym, [named], low, budget)
+
+
+def _answer(graph, sym: cx.Hit, names: list[str], low: str, budget: int | None) -> str:
+    """The answer about one symbol, for a question (`low`: in lower case) that names `names`."""
+    # Read the intent from the question minus the symbols, so `who calls route` isn't taken as an
     # endpoint question and `trace_request` isn't a trace.
-    low = re.sub(rf"(?<![\w.]){re.escape(named.lower())}(?![\w])", " ", low)
+    for named in names:
+        low = re.sub(rf"(?<![\w.]){re.escape(named.lower())}(?![\w])", " ", low)
     deep = bool(_DEEP.search(low))
 
     if _ENDPOINTS.search(low) and not _TRACE.search(low):
@@ -362,6 +425,28 @@ def ask(graph, query: str, budget: int | None = None) -> str:
 
 
 # -- answers ------------------------------------------------------------------------------------
+
+
+MAX_NAMES = 3
+"""The symbols of one question that get an answer; each further one gets a line saying where it is."""
+
+
+def answer_each(graph, names: list[tuple], low: str, budget: int | None) -> str:
+    """An answer for each symbol a question names (`names`: from _subjects), with an equal share of the
+    budget: the first MAX_NAMES, fewer when a share would be too small for neighbourhood()'s head and two
+    lists. The others are listed with where each is. A name with several matches gets the list of them."""
+    tokens = cx.budget_chars(budget) // cx.CHARS_PER_TOKEN
+    n = max(1, min(MAX_NAMES, len(names), tokens // (100 + 2 * cx.MIN_BUDGET)))
+    rest = [f"{len(names) - n} more named in the question; ask again about:"]
+    for c, hit, pool, total in names[n:n + tokens // 100]:
+        kind = hit.label if hit else f"{len(pool)}{'+' if gq.lookup_truncated(total) else ''} symbols"
+        where = ", ".join(h.location() for h in pool[:3]) + (", ..." if len(pool) > 3 else "")
+        rest.append("  " + "  ".join(dict.fromkeys((hit.qualified if hit else c, kind, where))))
+    tail = ["\n".join(rest)] if names[n:] else []
+    share = (tokens - len("".join(tail)) // cx.CHARS_PER_TOKEN) // n
+    asked = [name[0] for name in names]
+    return "\n\n".join([_answer(graph, hit, asked, low, share) if hit else cx.ambiguous_text(c, pool, total, 12 // n)
+                        for c, hit, pool, total in names[:n]] + tail)
 
 
 def neighbourhood(graph, sym: cx.Hit, budget: int | None) -> str:
