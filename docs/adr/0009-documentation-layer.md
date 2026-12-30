@@ -88,11 +88,12 @@ Matching rules:
   is imported from: `from pkg import Name` finds a re-exported `pkg.sub.Name`, never a `Name`
   elsewhere in the project, and `from typing import get_origin` never finds the project's own
   `get_origin` just because the project also has a `typing` module.
-- A JS/TS import links to the symbol its module defines and exports in one statement. The module is
-  found as TypeScript finds it (`./store.js` is `store.ts`, `./ui` may be `ui/index.ts`). The graph
-  doesn't keep the rest of what a module exports (constants, `export { Button }`, re-exports, CommonJS),
-  so any other name is held back, a removed one included. Only an import from a module that isn't there
-  is `not_found`.
+- A JS/TS import links to the symbol its module defines and exports in one statement, at the top level.
+  The module is the first file there is, as TypeScript looks for it (`./store.js` is `store.ts`, `./ui`
+  may be `ui/index.ts`). Any other JS/TS import is held back, never `not_found`. The graph doesn't keep
+  the rest of what a module exports (constants, `export { Button }`, re-exports, CommonJS), nor every
+  file an import can name (a path alias such as `@/ui`, a `.vue` or `.json` file, one the ingest skips).
+  And an example's own files (`./app/store`) are most often made up.
 - A link with a line fragment (`billing.py#L40`) mentions the innermost symbol on that line. A range
   (`#L40-L52`) mentions the innermost symbol holding all of it, or the file when no one symbol does.
   The line of a macro, a constant or a field mentions that one where the graph has its lines and its

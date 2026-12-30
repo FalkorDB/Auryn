@@ -294,8 +294,8 @@ def test_the_stitch_equals_a_full_recompute_across_code_changes(falkordb_connect
 
 def test_what_a_js_or_python_module_may_hold_equals_a_full_recompute(falkordb_connection, tmp_path, monkeypatch):
     """A name held back follows the module it is written with: an `index.ts` that re-exports goes, and comes back
-    defining the name; a module with only a constant is added, in TypeScript and in Python. And a name two files
-    share becomes one file's."""
+    defining the name; one is added at the root; a `both.ts` hides `both/index.ts`, and goes; a Python module with
+    only a constant is added. And a name two files share becomes one file's."""
     from auryn.ingestors.docs.stitch import ALL_LINKS_ENV
 
     def example(line):
@@ -310,28 +310,31 @@ def test_what_a_js_or_python_module_may_hold_equals_a_full_recompute(falkordb_co
         "app/other.py": "def settle_it():\n    return 2\n",
         "docs/barrel.md": example("import { runIt } from '../src';"),
         "docs/built.md": example("import { runIt } from '../src/index.js';"),
-        "docs/late.md": example("import { LIMIT } from '../src/late';"),
+        "docs/root.md": example("import { atRoot } from '..';"),
+        "src/both/index.ts": "export function twin(): number {\n  return 1;\n}\n",
+        "docs/both.md": example("import { twin } from '../src/both';"),
         "docs/names.md": "`app.core.MAX_N` and `app.late.MAX_M`.\n",
         "docs/shared.md": "Call `settle_it()`.\n",
     }).commit("base")]
-    refs.append(repo.rm("src/index.ts").rm("app/other.py").commit("the re-exporting module goes, and one settle_it"))
-    refs.append(repo.write({"src/late.ts": "export const LIMIT = 5;\n", "app/late.py": "MAX_M = 1\n"}).commit(
-        "a module with only a constant, in each language"))
+    refs.append(repo.rm("src/index.ts").rm("app/other.py").write({"src/both.ts": "export * from './a';\n"}).commit(
+        "the re-exporting module goes, and one settle_it; both.ts comes before both/index.ts"))
+    refs.append(repo.write({"index.ts": "export function atRoot(): number {\n  return 1;\n}\n",
+                            "app/late.py": "MAX_M = 1\n"}).commit("a root module, and one with only a constant"))
     refs.append(repo.write({"src/index.ts": "export function runIt(): number {\n  return 2;\n}\n"}).rm(
-        "app/core.py").commit("index.ts comes back with the name, and the constant's module goes"))
-    marks = {}
+        "app/core.py").rm("src/both.ts").commit("index.ts comes back with the name; the constant's module and both.ts go"))
+    marks, links = {}, {}
 
     def check(graph, ref):
         marks[ref] = [n for n, in graph.query("MATCH (p:CodeRef) RETURN p.name ORDER BY p.name").result_set]
+        links[ref] = [n for n, in graph.query(
+            "MATCH ()-[r:LINKS_TO {via: 'import'}]->(t) RETURN t.name ORDER BY t.name").result_set]
 
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [*refs, refs[1], refs[0]], project="demo",
                     label="held back", check_hop=check)
     assert [marks[ref] for ref in refs] == [
-        ["LIMIT", "app.late.MAX_M"],
-        ["LIMIT", "app.late.MAX_M", "runIt", "runIt"],
-        ["runIt", "runIt"],
-        ["app.core.MAX_N", "settle_it"],
+        ["app.late.MAX_M"], ["app.late.MAX_M"], [], ["app.core.MAX_N", "settle_it"],
     ]
+    assert [links[ref] for ref in refs] == [["twin"], [], ["atRoot"], ["atRoot", "runIt", "runIt", "twin"]]
     monkeypatch.setenv(ALL_LINKS_ENV, "all")  # `settle_it` links: its count goes with the second file
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache2", [refs[0], refs[1], refs[0]], project="demo",
                     label="held back, all kinds")
@@ -646,8 +649,8 @@ def test_a_forgotten_projects_module_stays_a_library(falkordb_connection, tmp_pa
 def test_a_document_is_read_again_when_its_library_comes_or_goes(falkordb_connection, tmp_path):
     """A name a library defines gets no placeholder. When the code drops the library, the name is `not_found`,
     though no document changed; when it is back, the placeholder goes again, in every document: `ContextVar`
-    written as a code span and as an import from a file that is gone are two names. A dotted name goes by the
-    imported module, a bare one by the function the code calls."""
+    written as a code span and as an import are two names. A dotted name goes by the imported module, a bare one
+    by the function the code calls."""
     with_library = ("import functools\nfrom contextvars import ContextVar\n\n\ndef current():\n"
                     "    return functools.partial(ContextVar('x'))\n")
     repo = GitRepo.init(tmp_path / "repo")
@@ -657,7 +660,7 @@ def test_a_document_is_read_again_when_its_library_comes_or_goes(falkordb_connec
         "docs/a.md": "Uses `functools.partial`.\n",
         "docs/b.md": "Uses `ContextVar`.\n",
         "docs/c.md": "Later: `ledger.gone`.\n",
-        "docs/d.md": "```ts\nimport { ContextVar } from './gone';\n```\n",
+        "docs/d.md": "```python\nfrom contextvars import ContextVar\n```\n",
     }).commit("base")]
     refs.append(repo.write({"app/core.py": "def current():\n    return 1\n"}).commit("library gone"))
     refs.append(repo.write({"app/core.py": with_library}).commit("library back"))
@@ -670,8 +673,8 @@ def test_a_document_is_read_again_when_its_library_comes_or_goes(falkordb_connec
             read = _stitched(ingest_repo(GraphWriter(g), repo, ref, tmp_path / "cache2", "demo"))["documents"]
             names = g.query("MATCH (p:CodeRef) RETURN p.name ORDER BY p.name").result_set
             seen.append((read, [n for n, in names]))
-        assert seen == [(4, ["ledger.gone"]), (3, ["ContextVar", "ContextVar", "functools.partial", "ledger.gone"]),
-                        (3, ["ledger.gone"])]
+        assert seen == [(4, ["ledger.gone"]), (3, ["ContextVar", "contextvars.ContextVar", "functools.partial",
+                                                      "ledger.gone"]), (3, ["ledger.gone"])]
     finally:
         drop(g)
 

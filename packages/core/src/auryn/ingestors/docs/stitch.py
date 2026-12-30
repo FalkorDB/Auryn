@@ -44,10 +44,10 @@ symbols share, however it is written. They link to nothing and leave no node (`k
 log); ``AURYN_DOC_LINKS=all`` links them as described above. A bare name that only a member, a module or
 an unexported constant has (a class's `EXECUTABLE_LANGUAGES` field) is held back the same way, even with
 ``all``: the code exists, so it is never `not_found`. So is a name the graph can't tell about: a constant of
-a Python module (`app.core.MAX_RETRIES`), and any other name imported from a JavaScript module the project
-has, as the graph doesn't keep a module's export lists and re-exports. A path or a link to a code file links
-by default, and so does a qualified name, a variable's member (`request.form`) or an import that matches one
-symbol.
+a Python module (`app.core.MAX_RETRIES`), and every JavaScript import that links to nothing, as the graph
+doesn't keep a module's export lists and re-exports, nor every file an import can name. A path or a link to a
+code file links by default, and so does a qualified name, a variable's member (`request.form`) or an import
+that matches one symbol.
 
 Graph-only + idempotent: it owns its layer (the `docs-stitch`-provenanced LINKS_TO edges and the
 `extern://doc/` placeholders), computed from the current graph, so docs-first vs code-first ingestion
@@ -214,8 +214,8 @@ class _Ref:
     resolves (`pid`), and every mention of it -- (order, document label, document id, text, via). An
     import and a code span writing the same name are two names, each resolved by its own rules, so a
     name resolves the same whichever documents are read. A JavaScript import names its symbol in one
-    module: `module_files` are the project's files that module can be, the likeliest first (none when it is
-    not one of them), and the name is only that module's."""
+    module: `module_files` is that module's file (with its `.d.ts`; none when the graph has no such file),
+    and the name is only that module's. It has no placeholder."""
 
     proj: str
     name: str
@@ -352,7 +352,7 @@ def _documents(writer: GraphWriter, prefixes: list[str], ids: list[str]) -> list
 def _document_names(writer: GraphWriter, schema: Schema, docs, owners: Owners, order,
                     keys: dict[str, set[str]]) -> tuple[list[tuple[int, GraphEdge]], dict[tuple[str, bool], _Ref]]:
     """The edges the documents' links and paths make directly, each with its position, and every name
-    they write as code, by placeholder id and whether an import writes it. Adds to `keys` the file name
+    they write as code, by its key and whether an import writes it. Adds to `keys` the file name
     (`b:`) of every path a document writes and the module (`m:`) of every JavaScript import, found or not: a
     change to that file re-reads the document."""
     paths = _code_paths(writer, owners) if docs else {}
@@ -388,8 +388,8 @@ def _document_names(writer: GraphWriter, schema: Schema, docs, owners: Owners, o
             if sep:  # a JavaScript import names the module it comes from, which the document resolves
                 key, files = _module_files(module, path, proj, paths)
                 keys[did].add(f"m:{_module_stem(key)}")
-                pid = _placeholder_id(proj, f"{key}::{name}")
-                ref = refs.setdefault((pid, True), _Ref(proj, name, False, True, module_files=files, pid=pid))
+                ref = refs.setdefault((f"{proj}::{key}::{name}", True),
+                                      _Ref(proj, name, False, True, module_files=files))
             else:
                 pid = _placeholder_id(proj, entry)
                 ref = refs.setdefault((pid, True), _Ref(proj, entry, False, True, pid=pid))
@@ -400,7 +400,7 @@ def _document_names(writer: GraphWriter, schema: Schema, docs, owners: Owners, o
 # What a JavaScript import may leave out of its module's file name, in the order TypeScript tries them. It never
 # leaves out `.mts` or `.cts`, but an example may.
 _MODULE_SUFFIXES = (".ts", ".tsx", ".d.ts", ".js", ".jsx", ".mjs", ".cjs", ".mts", ".cts")
-# TypeScript names the file it builds: `./store.js` is `store.ts`.
+# TypeScript names the file it builds: `./store.js` is `store.ts`. The last one is its declaration file.
 _BUILT_FROM = {".js": (".ts", ".tsx", ".d.ts"), ".jsx": (".tsx", ".d.ts"), ".mjs": (".mts", ".d.mts"),
                ".cjs": (".cts", ".d.cts")}
 # A JavaScript path alias (`@/lib`, `~/lib`) has no base the document can resolve it against.
@@ -421,22 +421,31 @@ def _module_stem(path: str) -> str:
 
 
 def _module_files(module: str, from_path: str, proj: str, paths) -> tuple[str, tuple[str, ...]]:
-    """The module a JavaScript import names, as the repo-relative path it resolves to (its placeholder's key),
-    and the project's files it can be, in the order TypeScript tries them: the file itself, the one it is built
-    from, `<module>.<ext>`, then `<module>/index.<ext>`. A module that resolves to no file, or an alias or a
-    path with no document to resolve it from, is no file."""
+    """The module a JavaScript import names, as the repo-relative path it resolves to, and the project's file
+    it is: the first there is of the file itself, the one it is built from, `<module>.<ext>` and
+    `<module>/index.<ext>`. A `.d.ts` comes with the JavaScript it declares: they are one module. An alias, a
+    path out of the repo and a file the graph doesn't have are no file."""
     if not from_path or module.startswith(_ALIAS_PREFIXES):
         return module, ()
-    resolved = resolve_path(from_path, module)
+    folder = posixpath.basename(module) in ("", ".", "..")  # `..` and `./ui/` are a folder's index, not `ui.ts`
+    resolved = resolve_path(from_path, posixpath.join(module, "index") if folder else module)
     if resolved is None:
         return module, ()
     stem, ext = posixpath.splitext(resolved)
-    wanted = [resolved, *(stem + e for e in _BUILT_FROM.get(ext, ())), *(resolved + e for e in _MODULE_SUFFIXES),
-              *(f"{resolved}/index{e}" for e in _MODULE_SUFFIXES)]
+    wanted = [resolved, *(stem + e for e in _BUILT_FROM.get(ext, ())), *(resolved + e for e in _MODULE_SUFFIXES)]
+    if not folder:
+        wanted += [f"{resolved}/index{e}" for e in _MODULE_SUFFIXES]
     # Only a JavaScript or TypeScript file exports a JavaScript import's name: `./other.py` is no module.
-    return resolved, tuple(dict.fromkeys(
+    files = list(dict.fromkeys(
         p for want in wanted if posixpath.splitext(want)[1] in _MODULE_SUFFIXES
         for p, _label, _nid in paths.get(proj, {}).get(posixpath.basename(want), []) if p == want))
+    return resolved, tuple(p for p in files if p == files[0] or _declares(p, files[0]) or _declares(files[0], p))
+
+
+def _declares(declaration: str, script: str) -> bool:
+    """Whether `declaration` is the `.d.ts` of the JavaScript file `script`."""
+    stem, ext = posixpath.splitext(script)
+    return ext in _BUILT_FROM and declaration == stem + _BUILT_FROM[ext][-1]
 
 
 def _code_paths(writer: GraphWriter, owners: Owners) -> dict[str, dict[str, list[tuple[str, str, str]]]]:
@@ -677,10 +686,10 @@ def _reconcile(refs: dict[tuple[str, bool], _Ref], symbols, containers: Containe
             # mention isn't stale -- held back like the other bare kinds, never `not_found`.
             unresolved[pid] = (ref, len({c.id for c in named}), True)
             continue
-        if not distinct and (ref.module_files or _python_constant(ref, symbols)):
-            # No sign that the code lacks it: a Python module's constant is no node, and a JavaScript module may
-            # export a constant, what it imports (`export { a as b } from "./a"`) or a symbol from a list
-            # (`export { Button }`), none of which the graph keeps.
+        if not distinct and (ref.module_files is not None or _python_constant(ref, symbols)):
+            # No sign that the code lacks it: a Python module's constant is no node, and the graph keeps neither
+            # all a JavaScript module exports (a constant, `export { a as b } from "./a"`, `export { Button }`)
+            # nor every file one can import (an alias, `./Comp.vue`, a file the ingest skipped).
             unresolved[pid] = (ref, 0, True)
             continue
         if not 1 <= distinct <= MAX_LINKED_CANDIDATES:
@@ -708,15 +717,16 @@ def _reconcile(refs: dict[tuple[str, bool], _Ref], symbols, containers: Containe
 
 def _module_symbol_files(writer: GraphWriter, schema: Schema, symbols, refs) -> dict[str, str]:
     """The file of each symbol a JavaScript import's name could mean: whether it is in the module the import
-    names is decided by its file. A symbol stored as not exported is no export of that module."""
+    names is decided by its file. A symbol stored as not exported, or as a member of a `namespace`, is no export
+    of that module."""
     ids = sorted({c.id for ref in refs.values() if ref.module_files is not None
                   for c in _bare(_named(ref, symbols))})
     if not ids:
         return {}
     files = symbol_files(writer, schema, ids)
     unexported = {str(row[0]) for i in range(0, len(ids), CHUNK) for row in writer.ro_query(
-        f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids AND n.is_exported = false RETURN n.id",
-        {"ids": ids[i:i + CHUNK]}
+        f"MATCH (n:{SHARED_NODE_LABEL}) WHERE n.id IN $ids AND (n.is_exported = false OR n.namespace IS NOT NULL) "
+        "RETURN n.id", {"ids": ids[i:i + CHUNK]}
     ).result_set}
     return {nid: path for nid, path in files.items() if nid not in unexported}
 
@@ -733,7 +743,7 @@ def _candidates(ref: _Ref, symbols, containers: Containers, files: dict[str, str
       (`import`) -- only when its top module is the project's own (a re-export, `from pkg import Name`);
       an example's made-up module (`from example import app`) names nothing here.
     - A JavaScript import names its symbol in the module it imports from, and no other (`import`): a
-      module that is not in the project, or an alias, names nothing.
+      module that is not in the graph, or an alias, names nothing.
     - A bare name: any symbol of that name that is not a container or a member (`name`)."""
     parts = tuple(ref.name.split("."))
     found = _named(ref, symbols)

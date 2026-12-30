@@ -340,5 +340,5 @@ A `CodeRef` (`extern://doc/<project>/<name>`, `resolved: false`, `reason: not_fo
 write as code that the code does not define: a possible stale doc. It links by itself when the code
 appears. These link to nothing and leave no node; the stitch log counts them: a name held back by default (a
 bare name or one several symbols share, which link only with `AURYN_DOC_LINKS=all`, set for every sync), a
-constant written with its Python module, a name imported from a JS/TS module that doesn't define and export it
-in one statement, a library's name, and a name more than 20 symbols share.
+constant written with its Python module, a JS/TS import of anything but what its module defines and exports in
+one statement, a library's name, and a name more than 20 symbols share.

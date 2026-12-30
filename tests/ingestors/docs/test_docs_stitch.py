@@ -416,8 +416,7 @@ def test_a_js_import_names_only_the_symbol_of_the_module_it_imports_from(graph, 
         "docs/missing.md": "# Missing\n```ts\nimport { Widget } from './missing';\n```\n",
         "docs/present.md": "# Present\n```ts\nimport { Widget } from '../ui/unrelated';\n```\n",
     })
-    assert _targets(graph, "Missing") == []
-    assert _placeholders(graph, "Missing") == [("Widget", "not_found", "Widget")]
+    assert _linked_ids(graph, "Missing") == []
     assert _targets(graph, "Present") == [("Class", "Widget", "import", "import")]
 
 
@@ -451,12 +450,15 @@ def test_a_js_import_names_no_python_file_and_no_unexported_symbol(graph, tmp_pa
 
 
 def test_a_js_import_finds_its_name_as_typescript_resolves_the_module(graph, tmp_path):
-    """`./a.js` is `a.ts`, the file it is built from; `./m` may be `m.mts`; and a folder is its `index.ts`. All of
-    them were marked `not_found`. With `both.js` next to `both.ts`, the import means the file it writes."""
+    """`./a.js` is `a.ts`, the file it is built from; `./m` may be `m.mts`; and a folder is its `index.ts`, the
+    repo's root (`..`) too. With `both.js` next to `both.ts`, the import means the file it writes. `./ui` is
+    `ui.ts` and `./ui/` the folder beside it. A `.d.ts` and its JavaScript are one module."""
     imports = {
         "Built": ("runIt", "../src/a.js"), "Folder": ("start", "../src"), "Esm": ("inEsm", "../src/m"),
         "EsmBuilt": ("inEsm", "../src/m.mjs"), "CommonBuilt": ("inCommon", "../src/c.cjs"),
-        "Both": ("twice", "../src/both.js"),
+        "Both": ("twice", "../src/both.js"), "Root": ("atRoot", ".."), "RootIndex": ("atRoot", "../index"),
+        "File": ("shape", "../src/ui"), "Slash": ("shape", "../src/ui/"),
+        "Typed": ("typed", "../src/typed"), "TypedBuilt": ("Options", "../src/typed.js"),
     }
     _ingest(graph, tmp_path, {
         "src/a.ts": "export function runIt(): number {\n  return 1;\n}\n",
@@ -465,6 +467,12 @@ def test_a_js_import_finds_its_name_as_typescript_resolves_the_module(graph, tmp
         "src/index.ts": "export function start(): number {\n  return 1;\n}\n",
         "src/both.ts": "export function twice(): number {\n  return 1;\n}\n",
         "src/both.js": "export function twice() {\n  return 1;\n}\n",
+        "index.ts": "export function atRoot(): number {\n  return 1;\n}\n",
+        "src/ui.ts": "export function shape(): number {\n  return 1;\n}\n",
+        "src/ui/index.ts": "export function shape(): number {\n  return 2;\n}\n",
+        "src/typed.js": "export function typed() {\n  return 1;\n}\n",
+        "src/typed.d.ts": "export interface Options {\n  deep: boolean;\n}\nexport declare function typed(): number;\n",
+        "README.md": "# Readme\n```ts\nimport { atRoot } from '.';\n```\n",
         **{f"docs/{doc}.md": f"# {doc}\n```ts\nimport {{ {name} }} from '{module}';\n```\n"
            for doc, (name, module) in imports.items()},
     })
@@ -475,7 +483,14 @@ def test_a_js_import_finds_its_name_as_typescript_resolves_the_module(graph, tmp
         "EsmBuilt": ["ts://demo/module/src/m.mts.func.inEsm()"],
         "CommonBuilt": ["ts://demo/module/src/c.cts.func.inCommon()"],
         "Both": ["ts://demo/module/src/both.js.func.twice()"],
+        "Root": ["ts://demo/module/index.ts.func.atRoot()"],
+        "RootIndex": ["ts://demo/module/index.ts.func.atRoot()"],
+        "File": ["ts://demo/module/src/ui.ts.func.shape()"],
+        "Slash": ["ts://demo/module/src/ui/index.ts.func.shape()"],
+        "Typed": ["ts://demo/module/src/typed.js.func.typed()"],
+        "TypedBuilt": ["ts://demo/module/src/typed.d.ts.iface.Options"],
     }
+    assert _linked_ids(graph, "Readme") == ["ts://demo/module/index.ts.func.atRoot()"]
 
 
 def _linked_ids(graph, source_name):
@@ -493,21 +508,52 @@ def _linked_ids(graph, source_name):
     ("import { debounce } from 'lodash';\nexport { debounce };\n", "debounce"),
     ("function Button() {\n  return 1;\n}\nexport { Button };\n", "Button"),
     ("function go() {\n  return 1;\n}\nexport { go as start };\n", "start"),
+    ("export namespace NS {\n  export function deep() {\n    return 1;\n  }\n}\nexport { deep } from './a';\n", "deep"),
 ])
 def test_a_js_name_the_graph_cant_tell_about_is_held_back(graph, tmp_path, module, name):
     """The graph keeps no list of what a module exports: a name its module doesn't define and export in one
-    statement links to nothing and is no sign of a stale doc. One from a module that doesn't exist is."""
+    statement, at its top level, links to nothing and is no sign of a stale doc. Nor is it the name of the next
+    file the import could be (`src/index/index.ts`)."""
     _ingest(graph, tmp_path, {
         "src/a.ts": "export function runIt() {\n  return 1;\n}\nexport function hidden() {\n  return 2;\n}\n"
                     "export function other() {\n  return 3;\n}\n",
         "src/mid.ts": "export * from './a';\n",
         "src/index.ts": module,
+        "src/index/index.ts": f"export function {name}() {{\n  return 4;\n}}\n",
         "docs/known.md": f"# Known\n```ts\nimport {{ {name} }} from '../src/index';\n```\n",
-        "docs/gone.md": f"# Gone\n```ts\nimport {{ {name} }} from '../src/gone';\n```\n",
     })
     assert _linked_ids(graph, "Known") == []
     assert _held_back(graph)["kind_off"] == 1
-    assert _placeholders(graph, "Gone") == [(name, "not_found", name)]
+
+
+def test_a_js_import_of_a_file_the_graph_doesnt_have_is_held_back(graph, tmp_path):
+    """An alias (`@/`, `~/`) has no base to resolve it, and the graph has no node for a `.vue` or `.json` file or
+    for one the ingest skips (`dist/`), so it can't tell them from a file that isn't there: none is marked."""
+    modules = ["@/components/button", "~/components/button", "../src/Comp.vue", "../src/data.json",
+               "../dist/gen.js", "../src/gone", "../../outside"]
+    _ingest(graph, tmp_path, {
+        "src/components/button.tsx": "export function Button() {\n  return null;\n}\n",
+        "src/Comp.vue": "<script>\nexport function Button() {}\n</script>\n",
+        "src/data.json": '{"Button": 1}\n',
+        "dist/gen.js": "export function Button() {\n  return 1;\n}\n",
+        **{f"docs/d{i}.md": f"# D{i}\n```ts\nimport {{ Button }} from '{module}';\n```\n"
+           for i, module in enumerate(modules)},
+    })
+    assert {m: _linked_ids(graph, f"D{i}") for i, m in enumerate(modules)} == {m: [] for m in modules}
+    assert graph.query("MATCH (p:CodeRef) RETURN count(p)").result_set == [[0]]
+    assert _held_back(graph)["kind_off"] == len(modules)
+
+
+def test_a_js_import_of_one_project_is_not_anothers(graph, tmp_path):
+    """`library/x` in the project `app` and `x` in the project `app/library` are two names, though a project's
+    name and a path both hold a `/`."""
+    code = "export function runIt(): number {\n  return 1;\n}\n"
+    example = "# {}\n```ts\nimport {{ runIt }} from './{}';\n```\n"
+    _ingest(graph, tmp_path / "one", {"a.ts": code, "one.md": example.format("One", "library/x")}, project="app")
+    _ingest(graph, tmp_path / "two", {"x.ts": code, "two.md": example.format("Two", "x")}, project="app/library")
+    stitch(GraphWriter(graph))  # reads the documents of both
+    assert _linked_ids(graph, "One") == []
+    assert _linked_ids(graph, "Two") == ["ts://app/library/module/x.ts.func.runIt()"]
 
 
 def test_a_python_modules_constant_is_not_marked(graph, tmp_path):
