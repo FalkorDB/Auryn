@@ -470,7 +470,7 @@ _SAFE_MODULES = frozenset({
 # partial, Formatter.get_field; not io: a file written)
 # what writes a file by its path (the script's own, which a start of "itself" would then run): none of
 # it. A file object's `write` stays: one written to comes only from `open` (read modes only, below)
-_WRITES = frozenset({"rename", "renames", "replace", "link", "symlink",
+_WRITES = frozenset({"rename", "renames", "replace", "link", "symlink", "fdopen", "dup", "dup2",
                      "truncate", "ftruncate", "sendfile", "copy_file_range", "mkfifo", "mknod", "copy", "copy2",
                      "copyfile", "copyfileobj", "copytree", "move", "write_text", "write_bytes", "dump"})
 # names that run code from a string or a file, or reach what does (builtins under another name)
@@ -521,6 +521,7 @@ def _contained(tree) -> bool:
     allowed: set = set()  # nodes vouched for: a start this checks; a type annotation never evaluated
     owners: set = set()   # module names used as `module.attribute`, the only use a module's name may have
     callees: set = set()  # names called right where they stand: `getattr(...)`, not `g = getattr`
+    owners_of_attr: set = set()  # attributes that own a further attribute: `os.path` in `os.path.join`
     docs: set = set()     # strings standing alone as statements (filled as the walk below meets them)
     postponed = any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
                     and any(a.name == "annotations" for a in n.names) for n in tree.body)
@@ -533,6 +534,8 @@ def _contained(tree) -> bool:
                 allowed.update(id(n) for n in ast.walk(note))
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             owners.add(id(node.value))
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Attribute):
+            owners_of_attr.add(id(node.value))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
             callees.add(id(node.func))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in (
@@ -569,6 +572,9 @@ def _contained(tree) -> bool:
                 return False  # a module bound or handed on under another name: what it reaches is unknown
         elif isinstance(node, ast.Attribute) and id(node) not in allowed and not _attribute_ok(node, alias):
             return False
+        if isinstance(node, ast.Attribute) and id(node) not in owners_of_attr and id(node) not in allowed \
+                and _module_valued(node, alias):
+            return False  # `p = os.path`: a module as a value, under a name nothing tracks
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open":
             mode = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == "mode"), None)
             if len(node.args) > 2 or any(k.arg not in ("mode", "encoding", "errors") for k in node.keywords) or not (
@@ -598,8 +604,8 @@ def _attribute_ok(node, alias) -> bool:
         return False
     if attr.startswith("_") and attr != "_exit" and not isinstance(node.ctx, ast.Store):
         return False  # `__globals__`, `os._execvpe`, `sys._getframe`...: a way back to the builtins
-    if attr in _WRITES or (attr == "open" and module == "os"):
-        return False  # a file written (`os.open` gives a descriptor to write)
+    if attr in _WRITES or (module == "os" and attr in ("open", "write", "writev", "pwrite", "pwritev")):
+        return False  # a file written (`os.open` gives a descriptor to write; `os.write` to one inherited)
     if module == "shutil" and attr != "rmtree":
         return False  # of shutil only rmtree: the rest copies, moves or unpacks files
     if attr.startswith(_FRAMES):
@@ -609,6 +615,26 @@ def _attribute_ok(node, alias) -> bool:
     if attr in _IMPORT_PATH and not (module == "os" and attr == "path"):
         return False  # sys.path (under any name), not os.path
     return True
+
+
+def _module_valued(node, alias) -> bool:
+    """Whether an attribute chain rooted in an imported module is itself a module (`os.path`)."""
+    import ast
+    import importlib
+    import types
+    chain = []
+    while isinstance(node, ast.Attribute):
+        chain.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name) or node.id not in alias:
+        return False
+    try:
+        obj = importlib.import_module(alias[node.id])
+    except Exception:
+        return True
+    for attr in reversed(chain):
+        obj = getattr(obj, attr, None)
+    return isinstance(obj, types.ModuleType)
 
 
 def _plain_member(node, alias) -> bool:
