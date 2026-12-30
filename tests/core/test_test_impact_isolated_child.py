@@ -264,13 +264,21 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("x: 'subprocess.Popen'\nimport subprocess\ny: subprocess.Popen | None = None\n", False),  # evaluated, kept
     ("from __future__ import annotations\nimport subprocess\ny: subprocess.Popen | None = None\n", True),
     # what it starts: a program that isn't Python, or itself isolated (what it runs is credited)
-    ("import subprocess\nsubprocess.run(['ps', '-p', '1'], capture_output=True)\n", True),
+    ("import subprocess\nsubprocess.run(['/bin/ps', '-p', '1'], capture_output=True)\n", True),
+    ("import subprocess\nsubprocess.run(['/usr/bin/kill', '-0', '1'])\n", True),
+    # a program by its name is looked up on PATH, where a project folder may come first (#1428)
+    ("import subprocess\nsubprocess.run(['ps', '-p', '1'], capture_output=True)\n", False),
+    ("import subprocess\nsubprocess.run(['./ps'])\n", False),
+    ("import subprocess\nsubprocess.run(['bin/ps'])\n", False),
+    ("import subprocess\nsubprocess.run(['/project/bin/ps'])\n", False),
+    ("import subprocess\nsubprocess.run(['/bin/../project/ps'])\n", False),
+    ("import subprocess\nsubprocess.run(['/usr/bin/python3', 'x.py'])\n", False),
     ("import subprocess, sys\nsubprocess.Popen([sys.executable, '-I', '-S', __file__, 'x'])\n", True),
     ("import subprocess, sys\nsubprocess.Popen([sys.executable, '-I', __file__])\n", False),
     ("import subprocess, sys\nsubprocess.run([sys.executable, '-c', 'pass'])\n", False),
     ("import subprocess\nsubprocess.run(['python3', 'x.py'])\n", False),
     ("import subprocess\nsubprocess.run('python3 x.py', shell=True)\n", False),
-    ("import subprocess\nsubprocess.run(['ps'], executable='/usr/bin/python3')\n", False),
+    ("import subprocess\nsubprocess.run(['/bin/ps'], executable='/usr/bin/python3')\n", False),
     ("import subprocess, sys\nsubprocess.run(sys.argv[1:])\n", False),
     ("import subprocess\nrun = subprocess.run\n", False),
     ("from subprocess import run\n", False),
@@ -286,7 +294,7 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import pickle\npickle.loads(b'')\n", False),         # not on the allowlist
     ("import subprocess\nsp = subprocess\nsp.run(['python3', '-I', '-S', 'other.py'])\n", False),
     ("import subprocess\nf(subprocess)\n", False),
-    ("import subprocess\nsubprocess.Popen(['ps', '-I', '-S', 'other.py'], 0, 'python3')\n", False),
+    ("import subprocess\nsubprocess.Popen(['/bin/ps', '-I', '-S', 'other.py'], 0, 'python3')\n", False),
     ("import subprocess\nsubprocess.run(['/bin/sh', '-c', 'python3 -I -S other.py'])\n", False),
     ("import subprocess\nsubprocess.run(['env', 'python3', 'other.py'])\n", False),
     ("import subprocess, sys\n__file__ = sys.argv[1]\nsubprocess.run([sys.executable, '-I', '-S', __file__])\n", False),
@@ -305,9 +313,9 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import subprocess\ndef f():\n    import math as subprocess\nsubprocess.run(['python3', 'x.py'])\n", False),
     ("import subprocess\nclass C:\n    x: subprocess.Popen\nC.__annotations__['x'](['python3', 'x.py'])\n", False),
     ("from __future__ import annotations\nimport subprocess\ndef f(p: subprocess.Popen) -> None:\n    pass\n", True),
-    ("import subprocess\nsubprocess.run(['ps'], env={'PATH': '/project/bin'})\n", False),
-    ("import subprocess\nsubprocess.run(['ps'], cwd='/project')\n", False),
-    ("import os, subprocess\nsubprocess.run(['ps'], preexec_fn=os.getpid)\n", False),
+    ("import subprocess\nsubprocess.run(['/bin/ps'], env={'PATH': '/project/bin'})\n", False),
+    ("import subprocess\nsubprocess.run(['/bin/ps'], cwd='/project')\n", False),
+    ("import os, subprocess\nsubprocess.run(['/bin/ps'], preexec_fn=os.getpid)\n", False),
     ("import subprocess, sys\nsys.modules['subprocess'].run(['python3', 'x.py'])\n", False),
     ("import subprocess\ndef subprocess():\n    pass\n", False),
     ("import os\ntry:\n    pass\nexcept OSError as os:\n    pass\n", False),
@@ -315,7 +323,7 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("from os.path import exists\nexists.__globals__['__builtins__']\n", False),
     ("import os\nos.__class__\n", False),
     ("from os.path import exists\ngetattr(exists, '__globals__')\n", False),
-    ("import os, subprocess\nos.environ['PATH'] = '/project/bin'\nsubprocess.run(['ps'])\n", False),
+    ("import os, subprocess\nos.environ['PATH'] = '/project/bin'\nsubprocess.run(['/bin/ps'])\n", False),
     ("import os\nos.putenv('PATH', '/project/bin')\n", False),
     ("from os import environ\n", False),
     ("import operator\n", False),
@@ -508,3 +516,53 @@ def test_module_members_are_resolved_on_the_standard_library_only(tmp_path, monk
     assert child_coverage._stdlib_module("colorsys") is None
     assert child_coverage._stdlib_module("json") is sys.modules["json"]
 
+
+
+def test_the_embedded_watchdog_stays_self_contained():
+    # the session fixture's watchdog (open_embedded) is credited to every DB test only while it
+    # qualifies: its `ps` by an absolute system path
+    from auryn.core import embedded_watchdog
+    assert child_coverage._self_contained(os.path.realpath(embedded_watchdog.__file__)) is not None
+
+
+# a project folder ahead of the system's on PATH, holding a `ps` that is a Python script isolated by
+# its `#!` (so not measured) and that runs project code: an isolated helper starting `ps` by name
+# would start it, unseen (#1428)
+PATH_PS = """\
+#!{python} -I
+import os
+import sys
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from pkg import lib
+
+lib.plain()
+"""
+
+PATH_WATCH = """\
+import subprocess
+import sys
+
+try:
+    subprocess.run(["ps"])
+except OSError:
+    pass
+sys.stdin.read()
+"""
+
+
+def test_a_helper_starting_a_program_by_name_keeps_its_tests_unrecorded(tmp_path):
+    pytest.importorskip("pytest_cov")
+    root, _ = _project(tmp_path)
+    ps = root / "bin" / "ps"
+    ps.parent.mkdir()
+    ps.write_text(PATH_PS.format(python=sys.executable))
+    ps.chmod(0o755)
+    (root / "pkg" / "watch.py").write_text(PATH_WATCH)
+    conftest = root / "tests" / "conftest.py"
+    conftest.write_text(conftest.read_text().replace(
+        "def watched():\n",
+        "def watched():\n    os.environ['PATH'] = os.path.join(HERE, 'bin') + os.pathsep + os.environ['PATH']\n"))
+    out = _run(root)
+    assert sorted(out.unrecorded) == [T + "test_a", T + "test_b", T + "test_loader"], out.unrecorded

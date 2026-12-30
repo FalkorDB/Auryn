@@ -234,9 +234,16 @@ def _command(pid: int) -> str:
     the server from a later process given the same pid."""
     if not pid:
         return ""
+    # `ps` by its absolute path, never looked up on PATH: test impact credits this script to its
+    # fixture's tests only while every program it starts is a known system one (child_coverage)
     try:
-        return subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
-                              timeout=5).stdout.strip()
+        try:
+            done = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                                  timeout=5)
+        except FileNotFoundError:  # a system without /bin/ps (no merged /usr)
+            done = subprocess.run(["/usr/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True,
+                                  text=True, timeout=5)
+        return done.stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
 

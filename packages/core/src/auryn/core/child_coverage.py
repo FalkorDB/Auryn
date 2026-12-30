@@ -488,9 +488,20 @@ _STARTS = ("exec", "spawn", "posix_spawn")  # os.execv, os.spawnl, os.posix_spaw
 _SHELLS = frozenset({"system", "popen", "startfile", "getoutput", "getstatusoutput", "executable",
                      "_base_executable"})
 _SPAWN = frozenset({"run", "Popen", "call", "check_call", "check_output"})
-# the programs a self-contained script may start: none runs a command it is given, nor Python
+# the programs a self-contained script may start: none runs a command it is given, nor Python. Only
+# by an absolute path in a system folder (`/bin/ps`): a bare `ps` is looked up on PATH, where a
+# project folder ahead of the system's could hold a same-named script that runs unseen
 _SAFE_PROGRAMS = frozenset({"ps", "kill", "pkill", "pgrep", "true", "false", "sleep", "uname", "hostname", "id",
                             "date"})
+_SYSTEM_DIRS = frozenset({"/bin", "/usr/bin", "/sbin", "/usr/sbin"})
+
+
+def _safe_program(word: str) -> bool:
+    """Whether `word`, a program a self-contained script starts, is one of `_SAFE_PROGRAMS` by its
+    absolute path in a system folder: `/bin/ps`, `/usr/bin/kill`; not `ps` (PATH), `./ps`,
+    `/bin/../tmp/ps` or `/bin//ps`."""
+    head, sep, name = word.rpartition("/")
+    return bool(sep) and head in _SYSTEM_DIRS and name in _SAFE_PROGRAMS
 _FLAGS = frozenset("bBdEIOPqsSuvR")  # interpreter options taking no value that run no code of their own
 # (not -x: it skips the first line, so the script that runs isn't the one parsed)
 _scripts: dict = {}  # (path, mtime, size) -> its line count, or None: not self-contained
@@ -711,8 +722,8 @@ def _plain_member(node, alias) -> bool:
 
 def _spawns_safely(call, alias, allowed) -> bool:
     """Whether a `subprocess.run/Popen/...` call of a self-contained script starts no Python nothing
-    counts: its program a literal of `_SAFE_PROGRAMS` (`ps`: no shell, nothing that runs a command
-    it is given), or this very script again, isolated (`[sys.executable, "-I", "-S", __file__,
+    counts: its program a literal of `_SAFE_PROGRAMS` by its absolute system path (`/bin/ps`: no
+    shell, nothing that runs a command it is given, not looked up on PATH), or this very script again, isolated (`[sys.executable, "-I", "-S", __file__,
     ...]`: what it runs is credited already). The argument list written out, alone: no other
     positional argument (Popen's third is the executable), no `executable=`, `shell=`, `env=` (`PATH`),
     `cwd=` or `preexec_fn=`."""
@@ -724,7 +735,7 @@ def _spawns_safely(call, alias, allowed) -> bool:
     words = call.args[0].elts
     first = words[0]
     if isinstance(first, ast.Constant) and isinstance(first.value, str):
-        return first.value in _SAFE_PROGRAMS
+        return _safe_program(first.value)
     if not (isinstance(first, ast.Attribute) and first.attr == "executable" and isinstance(first.value, ast.Name)
             and alias.get(first.value.id) == "sys"):
         return False
