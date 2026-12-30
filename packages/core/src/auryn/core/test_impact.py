@@ -3214,9 +3214,41 @@ class _ClassTests:
     outside: bool                   # something outside those classes may call it
     names: set[str]                 # its name, and those of the methods of those classes calling it
     members: set[str]               # the ids of those classes' methods
+    inherited: dict[str, str]       # the methods of the classes its class extends: id -> file
 
 
 _CLASS_DEPTH = 8  # EXTENDS hops followed from a test class, up and down; deeper: the fallbacks stay
+
+
+def _subtypes_of(graph, ids: list[str], depth: int) -> tuple[dict[str, set[str]], bool]:
+    """({type id: the types extending or implementing it, up to `depth` levels}, whether some go
+    deeper): walked a level at a time, each type once (see _supertypes)."""
+    down: dict[str, set[str]] = {}
+    frontier = set(ids)
+    for _ in range(depth):
+        todo = [i for i in frontier if i not in down]
+        if not todo:
+            break
+        for i in todo:
+            down[i] = set()
+        for i, sub in _rows(graph, "UNWIND $ids AS id MATCH (s)-[:EXTENDS|IMPLEMENTS]->(:Entity {id: id}) "
+                                   "RETURN DISTINCT id, s.id", todo):
+            if sub:
+                down[i].add(sub)
+        frontier = {s for i in todo for s in down[i]}
+    deeper = bool([i for i in frontier if i not in down]) and bool(_rows(
+        graph, "UNWIND $ids AS id MATCH (s)-[:EXTENDS|IMPLEMENTS]->(:Entity {id: id}) RETURN s.id LIMIT 1",
+        [i for i in frontier if i not in down]))
+    out: dict[str, set[str]] = {}
+    for start in ids:
+        seen: set[str] = set()
+        level = down.get(start, set())
+        while level - seen:
+            level = level - seen
+            seen |= level
+            level = {s for x in level for s in down.get(x, ())}
+        out[start] = seen
+    return out, deeper
 
 
 def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
@@ -3226,50 +3258,59 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
     every class extending it, which inherit them -- each by an id of that class (an inherited test
     method's node holds one per class). Only a class one of whose tests (or a subclass's) is
     recorded. Outside: a caller over CALLS that is no method of those classes, or one reached
-    through such methods (a module's function calling a helper that calls it), or a hierarchy
-    deeper than _CLASS_DEPTH: what runs it there is not one of these tests."""
+    through such methods (a module's function calling a helper that calls it), a hierarchy deeper
+    than _CLASS_DEPTH, or a class of it whose file or name the graph lacks (its tests can't all be
+    told): what runs it there is not one of these tests. Hierarchies are walked a level at a time,
+    each type once: interfaces multiply the paths of a variable-length match."""
     out: dict[str, _ClassTests] = {}
     if not ids:
         return out
-    owners: dict[str, tuple[str, list[tuple[str, str, str]], bool]] = {}
-    for mid, kid, name, path, subs, deeper in _rows(
-            graph, "UNWIND $ids AS id MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) "
-                   "WHERE coalesce(k.is_test, false) <> true "
-                   f"OPTIONAL MATCH (sub)-[:EXTENDS|IMPLEMENTS*1..{_CLASS_DEPTH}]->(k) "
-                   "WITH id, k, collect(DISTINCT [sub.id, sub.name, coalesce(sub.file_path, sub.path)]) AS subs "
-                   f"OPTIONAL MATCH (deep)-[:EXTENDS|IMPLEMENTS*{_CLASS_DEPTH + 1}]->(k) "
-                   "WITH id, k, subs, count(deep) AS deep "  # each count apart: not deep x high rows
-                   f"OPTIONAL MATCH (k)-[:EXTENDS|IMPLEMENTS*{_CLASS_DEPTH + 1}]->(high) "
-                   "RETURN id, k.id, k.name, coalesce(k.file_path, k.path), subs, "
-                   "deep + count(high) > 0", ids):
-        owners[mid] = (name, [(kid, name, path)] + [tuple(x) for x in subs if x and x[0]], bool(deeper))
-    if not owners:
+    owner: dict[str, str] = {}
+    info: dict[str, tuple[str | None, str | None, bool, list[str]]] = {}  # id -> name, path, is_test, test_ids
+    for mid, kid in _rows(graph, "UNWIND $ids AS id MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) "
+                                 "WHERE coalesce(k.is_test, false) <> true RETURN id, k.id", ids):
+        owner[mid] = kid
+    if not owner:
         return out
-    classes = {c[0]: c for _, cs, _ in owners.values() for c in cs}
+    kids = sorted(set(owner.values()))
+    subs, deeper = _subtypes_of(graph, kids, _CLASS_DEPTH)
+    high = {k for k, ups in _supertypes(graph, kids, _CLASS_DEPTH + 1).items()
+            if len(ups) > len(_supertypes(graph, [k], _CLASS_DEPTH)[k])}
+    classes = sorted(set(kids) | {c for k in kids for c in subs.get(k, ())})
+    ups = _supertypes(graph, classes, _CLASS_DEPTH)  # whose test methods each class inherits
+    holders = sorted(set(classes) | {a for c in classes for a in ups.get(c, ())})
+    for cid, name, path, is_test, tids in _rows(
+            graph, "UNWIND $ids AS id MATCH (c:Entity {id: id}) "
+                   "RETURN id, c.name, coalesce(c.file_path, c.path), c.is_test, c.test_ids", holders):
+        info[cid] = (name, path, bool(is_test), list(tids or ()))
     methods: dict[str, set[str]] = defaultdict(set)  # class id -> its methods' ids
     method_name: dict[str, str] = {}
-    for cid, mid, mname in _rows(graph, "UNWIND $ids AS id MATCH (:Entity {id: id})-[:HAS_METHOD]->(m) "
-                                        "RETURN id, m.id, m.name", list(classes)):
+    test_ids_of: dict[str, list[str]] = defaultdict(list)  # class id -> its test methods' runner ids
+    for cid, mid, mname, is_test, tids in _rows(
+            graph, "UNWIND $ids AS id MATCH (:Entity {id: id})-[:HAS_METHOD]->(m) "
+                   "RETURN id, m.id, m.name, m.is_test, m.test_ids", holders):
         methods[cid].add(mid)
         method_name[mid] = mname
+        if is_test:
+            test_ids_of[cid] += list(tids or ())
     tests_of: dict[str, set[str]] = defaultdict(set)
-    for cid, is_test, own, inherited in _rows(
-            graph, "UNWIND $ids AS id MATCH (c:Entity {id: id}) "
-                   f"OPTIONAL MATCH (c)-[:EXTENDS|IMPLEMENTS*0..{_CLASS_DEPTH}]->(a)-[:HAS_METHOD]->(t) "
-                   "WHERE t.is_test = true RETURN id, c.is_test, c.test_ids, collect(t.test_ids)", list(classes)):
-        _, name, path = classes[cid]
+    for cid in classes:
+        name, path, is_test, own = info.get(cid, (None, None, False, []))
         if is_test:  # a subclass that is a test itself (C#, per class): its ids are its own
-            tests_of[cid].update(own or ())
-        for r in (r for tids in inherited for r in tids or ()):  # those under this class
+            tests_of[cid].update(own)
+        for r in (r for a in [cid, *ups.get(cid, ())] for r in test_ids_of.get(a, ())):  # those under this class
             if _test_class_of(r) == (path, name):
                 tests_of[cid].add(r)
-    for mid, (name, cs, deeper) in owners.items():
-        rids = sorted({r for c in cs for r in tests_of.get(c[0], ())})
+    for mid, kid in owner.items():
+        cs = [kid, *sorted(subs.get(kid, ()))]
+        rids = sorted({r for c in cs for r in tests_of.get(c, ())})
         if not rids:
             continue
-        members = {m for c in cs for m in methods.get(c[0], ())}
+        told = [(info.get(c, (None, None))[1], info.get(c, (None, None))[0]) for c in cs]
+        members = {m for c in cs for m in methods.get(c, ())}
         # its callers, and through those of them that are methods of these classes, theirs
-        outside, seen, frontier = deeper, {mid}, {mid}
+        outside = deeper or kid in high or not all(f and n for f, n in told)
+        seen, frontier = {mid}, {mid}
         for _ in range(_STATIC_DEPTH):
             if outside or not frontier:
                 break
@@ -3283,8 +3324,12 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
                     nxt.add(cid)
             frontier = nxt
         outside = outside or bool(frontier)  # a chain longer than the walk: unknown
-        out[mid] = _ClassTests(name, rids, {(c[2], c[1]) for c in cs if c[2] and c[1]}, outside,
-                               {method_name[m].rsplit(".", 1)[-1] for m in seen if method_name.get(m)}, members)
+        inherited = {m: info.get(a, (None, None))[1] or "" for a in ups.get(kid, ()) for m in methods.get(a, ())
+                     if m not in members}
+        outside = outside or not all(inherited.values())
+        out[mid] = _ClassTests(info.get(kid, (None,))[0] or "", rids, {(f, n) for f, n in told if f and n}, outside,
+                               {method_name[m].rsplit(".", 1)[-1] for m in seen if method_name.get(m)}, members,
+                               inherited)
     return out
 
 
@@ -6297,34 +6342,70 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             why = f"{s.name} is a method of the test class {ct.name}"
             class_why.add(why)
             sel.add([r for r in dict.fromkeys(rids) if live(r)], why)
-            # a call the fast pass didn't resolve, in its file outside those classes' methods (a
-            # module's function), to it or to a method of theirs calling it: nothing need import the
-            # file to call it there (comments and docstrings aside). Its source unread: unknown, so
-            # as if called from outside
-            source = _read(source_root, s.path)
-            text = source or ""
-            skip = set(inert_lines(s.path, text) or ())
-            lines = text.splitlines()
-            mine = [x for x in spans.get(s.path, ()) if x.id in ct.members]
-            inside = [(x.lo, x.hi) for x in mine]
+            # a call the fast pass didn't resolve, outside those classes' methods (a module's
+            # function, a fixture), to it or to a method of theirs calling it -- in the classes'
+            # files, the files importing them (a conftest's fixture, a helper module), and the
+            # conftest.py files above them (comments and docstrings aside). A dynamic lookup there
+            # (getattr) may name anything; a file that can't be read, anything too.
+            homes = {f for f, _ in ct.keys} | {s.path}
+            scan = homes | importing_files(homes)
+            for f in homes:
+                d = posixpath.dirname(f)
+                while True:
+                    scan.add(posixpath.join(d, "conftest.py") if d else "conftest.py")
+                    if not d:
+                        break
+                    d = posixpath.dirname(d)
+            texts: dict[str, list[str]] = {}
+            skips: dict[str, set[int]] = {}
+            unread = False
+            for f in sorted(scan | set(ct.inherited.values())):
+                t = _read(source_root, f)
+                if t is None:
+                    unread = unread or f not in scan or f in homes or f in modules  # (no such conftest.py)
+                    continue
+                texts[f], skips[f] = t.splitlines(), set(inert_lines(f, t) or ())
+            mine = [x for f in texts for x in spans.get(f, ()) if x.id in ct.members]
+            above = [x for f in texts for x in spans.get(f, ()) if x.id in ct.inherited]
 
-            def says(body: str, names: set[str]) -> bool:
-                return any(re.search(rf"(?<!\w){re.escape(n)}(?!\w)", body) for n in names)
+            def calls(body: str, names: set[str]) -> bool:
+                """A use of one of `names`: called, an attribute, or quoted -- not its own `def`."""
+                return any(re.search(rf"(?<!def )(?<![\w.]){re.escape(n)}\s*\(|\.{re.escape(n)}(?!\w)|"
+                                     rf"[\"']{re.escape(n)}[\"']", body) for n in names)
 
-            # by name too, through the classes' own methods: one naming it (a call no pass resolved)
-            # passes it on to whatever calls that method
-            names, grew = set(ct.names), True
-            while grew:
+            def on_self(body: str, names: set[str]) -> bool:
+                return any(re.search(rf"\b(?:self|cls)\.{re.escape(n)}(?!\w)", body) for n in names)
+
+            def body(x) -> str:
+                return "\n".join(ln for n, ln in enumerate(texts[x.path][x.lo - 1:x.hi], x.lo) if n not in skips[x.path])
+
+            dynamic = re.compile(r"\b(?:getattr|methodcaller|attrgetter)\s*\(|__dict__\s*\[")
+            # by name too, through the classes' own methods (in any of those files): one using it (a
+            # call no pass resolved), or looking a name up, passes it on to whatever calls it. A method
+            # of a class they extend passes it on when it calls it on itself (a template method);
+            # naming it otherwise (`TestX().helper()`), it runs it for its other subclasses too.
+            names, grew, outside = set(ct.names), True, ct.outside or unread
+            while grew and not outside:
                 grew = False
-                for x in mine:
+                for x in mine + above:
                     short = x.name.rsplit(".", 1)[-1]
-                    if short not in names and says("\n".join(
-                            ln for n, ln in enumerate(lines[x.lo - 1:x.hi], x.lo) if n not in skip), names):
+                    if short in names:
+                        continue
+                    b = body(x)
+                    if x.id in ct.inherited and calls(re.sub(  # a use of it other than on itself
+                            r"\b(?:self|cls)\.(?:" + "|".join(map(re.escape, sorted(names))) + r")(?!\w)", "_", b), names):
+                        outside = True
+                        break
+                    if (on_self(b, names) if x.id in ct.inherited else calls(b, names)) or dynamic.search(b):
                         names.add(short)
                         grew = True
-            rest = "\n".join(ln for n, ln in enumerate(lines, 1)
-                              if n not in skip and not any(lo <= n <= hi for lo, hi in inside))
-            outside = ct.outside or source is None or says(rest, names)
+            for f in sorted(scan & set(texts)):
+                if outside:
+                    break
+                inside = [(x.lo, x.hi) for x in mine + above if x.path == f]
+                rest = "\n".join(ln for n, ln in enumerate(texts[f], 1)
+                                 if n not in skips[f] and not any(lo <= n <= hi for lo, hi in inside))
+                outside = calls(rest, names) or bool(dynamic.search(rest))
             # what reaches it otherwise still selects (its callers, its file's importers: a call the
             # fast pass didn't resolve); called from outside, the folder fallback too
             if outside:

@@ -135,8 +135,12 @@ def _commit(repo, msg):
 
 @pytest.fixture
 def project(graph, tmp_path, monkeypatch):
+    return _project(graph, tmp_path, monkeypatch, FILES)
+
+
+def _project(graph, tmp_path, monkeypatch, files):
     root = tmp_path / "proj"
-    for rel, text in FILES.items():
+    for rel, text in files.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(text)
     repo = git.Repo.init(str(root), initial_branch="main")
@@ -229,3 +233,39 @@ def test_a_method_whose_file_cant_be_read_keeps_the_folder_fallback(project):
     unread = test_impact.select_tests(graph, {"tests/flow/test_z.py": [(n, n)]}, None)
     assert set(read.tests) == {"tests/flow/test_z.py::TestZ::test_z"}, read.tests
     assert set(unread.tests) >= set(TESTS), unread.tests
+
+
+Z_HELPER = FILES["tests/flow/test_z.py"].replace(
+    "    def test_z(self):", "    def zhelp(self):\n        return 5\n\n    def test_z(self):")
+
+
+@pytest.mark.parametrize("extra", [
+    {},  # (nothing reaches it from outside: TestZ's tests alone)
+    # a fixture in a conftest.py: the tests using it import neither file
+    {"tests/flow/conftest.py": "import pytest\nfrom tests.flow.test_z import TestZ\n\n\n"
+                               "@pytest.fixture\ndef z():\n    return TestZ().zhelp()\n"},
+    # a lookup by a computed name
+    {"tests/flow/test_z.py": Z_HELPER + '\n\ndef dyn():\n    return getattr(TestZ(), "zh" + "elp")()\n'},
+    # a method of the class it extends calling it on itself, called from outside on an instance
+    {"tests/flow/base.py": FILES["tests/flow/base.py"] + "\n    def bridge(self):\n        return self.zhelp()\n",
+     "tests/flow/test_z.py": "from tests.flow.base import FlowBase\n\n\n" + Z_HELPER.replace(
+         "class TestZ:", "class TestZ(FlowBase):") + "\n\ndef via():\n    return TestZ().bridge()\n"},
+], ids=["none", "conftest-fixture", "getattr", "inherited-template-method"])
+def test_a_method_reached_from_outside_where_no_pass_resolves_keeps_the_folder_fallback(graph, tmp_path, monkeypatch,
+                                                                                         extra):
+    project = _project(graph, tmp_path, monkeypatch, {**FILES, "tests/flow/test_z.py": Z_HELPER, **extra})
+    sel = _select(project, "tests/flow/test_z.py", "return 5", line="x = 0")
+    if extra:
+        assert set(sel["tests"]) >= set(TESTS), sel
+    else:
+        assert set(sel["tests"]) == {"tests/flow/test_z.py::TestZ::test_z"}, sel
+
+
+def test_a_class_whose_file_the_graph_lacks_counts_as_called_from_outside(project):
+    """(C#: a class's file is a DEFINED_IN edge, not a property.) TestY's unrecorded tests couldn't
+    be told, so nothing is left to the class's tests alone: the fallbacks stay."""
+    graph = cli._repo_graph()[1]
+    helper = graph.ro_query("MATCH (:Entity {name: 'TestX'})-[:HAS_METHOD]->(m {name: 'helper'}) RETURN m.id").result_set[0][0]
+    assert test_impact._class_of_tests(graph, [helper])[helper].outside is False
+    graph.query("MATCH (c) WHERE c.name = 'TestY' SET c.file_path = NULL, c.path = NULL")
+    assert test_impact._class_of_tests(graph, [helper])[helper].outside is True
