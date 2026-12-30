@@ -309,6 +309,10 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     # round three
     ("from os.path import exists\nexists.__globals__['__builtins__']\n", False),
     ("import os\nos.__class__\n", False),
+    ("from os.path import exists\ngetattr(exists, '__globals__')\n", False),
+    ("import os, subprocess\nos.environ['PATH'] = '/project/bin'\nsubprocess.run(['ps'])\n", False),
+    ("import os\nos.putenv('PATH', '/project/bin')\n", False),
+    ("from os import environ\n", False),
     ("import os\nif hasattr(os, 'register_at_fork'):\n    os.register_at_fork(after_in_child=print)\n", True),
 ])
 def test_what_counts_as_a_self_contained_script(tmp_path, source, contained):
@@ -400,3 +404,10 @@ def test_an_isolated_script_outside_the_project_keeps_its_test_unrecorded(tmp_pa
         "    p.stdin.close()\n    p.wait()\n")
     out = _run(root)
     assert sorted(out.unrecorded) == ["tests/test_outside.py::test_outside", T + "test_loader"], out.unrecorded
+
+
+def test_a_script_is_credited_with_every_line_whatever_its_line_endings(tmp_path):
+    s = tmp_path / "w.py"
+    s.write_bytes(b"import os\r\r\ndef f():\r    return os.getpid()\r\nf()\n")
+    assert child_coverage._self_contained(str(s)) == 5
+

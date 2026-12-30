@@ -469,7 +469,9 @@ _SAFE_MODULES = frozenset({
     "uuid"})  # (not typing: get_type_hints evaluates strings)
 # names that run code from a string or a file, or reach what does (builtins under another name)
 _DYNAMIC = frozenset({"exec", "eval", "compile", "__import__", "globals", "vars", "locals", "__builtins__",
-                      "breakpoint", "__dict__", "__loader__", "__spec__", "builtins", "open_code", "modules"})
+                      "breakpoint", "__dict__", "__loader__", "__spec__", "builtins", "open_code", "modules",
+                      # and the environment a program started by its name is looked up in (PATH)
+                      "environ", "environb", "putenv", "unsetenv"})
 _IMPORT_PATH = frozenset({"path", "meta_path", "path_hooks", "path_importer_cache"})
 _STARTS = ("exec", "spawn", "posix_spawn")  # os.execv, os.spawnl, os.posix_spawnp, ...
 _SHELLS = frozenset({"system", "popen", "startfile", "getoutput", "getstatusoutput", "executable",
@@ -562,7 +564,8 @@ def _contained(tree) -> bool:
             if len(node.args) < 2 or not isinstance(node.args[1], ast.Constant):
                 return False
             name = str(node.args[1].value)
-            if name in _DYNAMIC | _SHELLS | _IMPORT_PATH | _SPAWN or name.startswith(_STARTS):
+            if name in _DYNAMIC | _SHELLS | _IMPORT_PATH | _SPAWN or name.startswith(_STARTS) \
+                    or (name.startswith("__") and name.endswith("__")):
                 return False
     return True
 
@@ -619,7 +622,7 @@ def _self_contained(path):
     try:
         import ast
         if _contained(ast.parse(source)):
-            lines = max(1, source.count(b"\n") + (0 if source.endswith(b"\n") else 1))
+            lines = max(1, len(source.splitlines()))  # \n, \r\n or a lone \r, as Python reads it
     except (SyntaxError, ValueError, RecursionError, MemoryError):
         lines = None
     _scripts[key] = lines
