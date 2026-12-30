@@ -5182,7 +5182,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if path in decl_resolved:
                 return
             outside = [p for lo, hi in changed.get(path, ()) for p in _outside_spans(lo, hi, with_bodies(path))]
-            if not outside and old_side_outside(path):
+            if old_side_outside(path):  # (a deletion beside a function too: every range, read by name)
                 outside = list(changed.get(path, ()))
             if not outside or refer_declarations(path, outside) is not None:  # (inside functions only: their own names)
                 return
@@ -5354,17 +5354,19 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             where: dict[str, tuple[int, int]] = {}
             count: dict[str, int] = defaultdict(int)
             for sp in spans.get(f, ()):
-                count[sp.name] += 1
                 near = min(by_name.get(sp.name, ()), key=lambda b: abs(b.head - sp.lo), default=None)
-                if near is None and got and "{" not in "".join(_decl_context(got[0], f).code[sp.lo - 1:sp.hi]):
+                sig = "".join(_decl_context(got[0], f).code[sp.lo - 1:sp.hi]) if got else "{"
+                if "{" not in sig and (near is None or sig.rstrip().endswith(";")):
                     continue  # (a trait's function with no body, `fn f(..);`: a declaration, which no test runs)
+                count[sp.name] += 1
                 where[sp.id] = (near.head, near.close) if near is not None else (sp.lo, sp.hi)
             loose = [(b.head, b.close) for name, bs in by_name.items() if len(bs) > count[name] for b in bs]
             placed[f] = (where, loose)
         return placed[f]
 
     def declaration_readers(path: str, names: set[str], local: set[tuple[str, str]],
-                            added: frozenset[tuple[str, str]] = frozenset()) -> tuple[list[Span], set[str]]:
+                            added: frozenset[tuple[str, str]] = frozenset()
+                            ) -> tuple[list[Span], set[str], dict[str, dict[str, Span]]]:
         """The functions naming a changed declaration of `path`, in its language's files where the name
         can mean it (`lang.sees`: its own module's, or a file importing the name): by name (and what is
         declared from one, however deep: a field of its type, an alias, a re-export -- each a
@@ -5377,12 +5379,27 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         words_of = {f: frozenset().union(*got[2]) if got[2] else frozenset() for f, got in texts.items()}
         macro_files: set[str] = set()
         bodies: list[tuple[str, int, int]] = []
+        outer: dict[str, dict[str, Span]] = {}  # a reader -> the functions around it
+
+        # a trait's function, called on a value (`w.held(1)`): visible where its trait is
+        trait_of: dict[str, str] = {}
+        if path in texts:
+            ctx_home = _decl_context(texts[path][0], path)
+            for b in ctx_home.blocks:
+                if b.kind == "trait":
+                    for k in range(b.open, min(b.close, len(ctx_home.code)) + 1):
+                        for fn in re.findall(r"\bfn\s+([A-Za-z_]\w*)", ctx_home.code[k - 1]):
+                            trait_of.setdefault(fn, b.name)
 
         def meant(f: str, pending: set[tuple[str, str]]) -> frozenset[str]:
             """The names of `pending` ((name, declaring file)) that `f`'s code may mean."""
             here = words_of[f]
-            return frozenset(n for n, home in pending if n in here and lang.sees(
-                f, texts[f][0], n, home, texts[home][0] if home in texts else ""))
+
+            def sees(n: str, home: str) -> bool:
+                home_text = texts[home][0] if home in texts else ""
+                return lang.sees(f, texts[f][0], n, home, home_text) or (
+                    home == path and n in trait_of and lang.sees(f, texts[f][0], trait_of[n], home, home_text))
+            return frozenset(n for n, home in pending if n in here and sees(n, home))
 
         every: set[tuple[str, str]] = {(n, path) for n in names}
         # a changed import's name read in its scope by more than a function's code: a declaration
@@ -5407,10 +5424,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                              and not re.match(r"\s*(?:pub(?:\([^)]*\))?\s+)?use\b", code_p[k - 1])]
                     trait = re.compile(rf"\bimpl\b[^{{;]*\b{re.escape(name)}\b[^{{;]*\bfor\b|\b(?:dyn|impl)\s+{re.escape(name)}\b"
                                        rf"|(?<!:):\s*{re.escape(name)}\b|\+\s*{re.escape(name)}\b")
+                    known_type = re.compile(rf"\b(?:struct|enum|union|type)\s+{re.escape(name)}\b")
                     if not named and ((scope, name) in added or not lang.may_be_trait(name)):
                         pass  # (nothing names it: a new trait's import only lets a call compile, and a
                         # module's or a function's binding no code reads is no one's)
-                    elif not named or any(trait.search(code_p[k - 1]) for k in named):
+                    elif not named or any(trait.search(code_p[k - 1]) for k in named) or (
+                            (scope, name) not in added and lang.may_be_trait(name)
+                            and not any(known_type.search(t[0]) for t in texts.values())):
+                        # (a trait rebound, or what may be one -- not a type the project declares:
+                        # code calling its methods names it nowhere, wherever else code does)
                         scoped.append((a, z, None))
                     else:
                         scoped.append((a, z, name))
@@ -5422,7 +5444,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                         every |= {(n, path) for n in eff.names}
                         bodies += [(path, lo, hi) for lo, hi in eff.bodies]
         frontier = set(every)
-        for _round in range(8):  # (a declaration naming one names others in turn: a few rounds settle it)
+        while frontier:  # (a declaration naming one names others in turn, however deep: `every` ends cycles)
             if not frontier:
                 break
             more: set[tuple[str, str]] = set()
@@ -5460,13 +5482,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not want and not (f == path and scoped) and not any(bf == f for bf, _a, _z in bodies):
                 continue
             where, _loose = place_functions(f)
-            placed_spans = [(sp, *where.get(sp.id, (sp.lo, sp.hi))) for sp in spans.get(f, ())]
+            placed_spans = [(sp, *where[sp.id]) for sp in spans.get(f, ()) if sp.id in where]
 
             def innermost(k: int) -> Span | None:
                 """The function whose own code line k is: the innermost holding it (a closure's code,
                 `cypher_fn!(.., fn f(..) {..})` in a registering function, is the closure's)."""
-                holding = [(hi - lo, sp) for sp, lo, hi in placed_spans if lo <= k <= hi]
-                return min(holding, key=lambda t: t[0])[1] if holding else None
+                holding = sorted(((hi - lo, sp) for sp, lo, hi in placed_spans if lo <= k <= hi), key=lambda t: t[0])
+                if not holding:
+                    return None
+                # (the ones around it: a recording that measured no inner function credits theirs)
+                outer.setdefault(holding[0][1].id, {}).update({sp.id: sp for _n, sp in holding[1:]})
+                return holding[0][1]
 
             for k, w_k in enumerate(words, 1):
                 if not w_k.isdisjoint(want) or (f == path and any(
@@ -5478,7 +5504,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if any(bf == f and a <= lo and hi <= z for bf, a, z in bodies) or \
                         (f == path and any(a <= lo and hi <= z and w is None for a, z, w in scoped)):
                     found[sp.id] = sp
-        return list(found.values()), macro_files
+        return list(found.values()), macro_files, outer
 
     def refer_declarations(path: str, parts: list[tuple[int, int]]) -> list[tuple[int, int]] | None:
         """A change to code outside any function of a declarative language's file (`_DECLARATIVE`),
@@ -5508,6 +5534,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             elif any(lo <= k <= hi for lo, hi in loose):
                 if old_text is not None or old_root is None:
                     leftover.append((k, k))
+                elif lang.by_symbol.search(new_text):  # (run by symbol, `#[ctor]`: no caller names it)
+                    return None
                 else:  # (a new file's function, which no test ran: flagged; its callers' changes select)
                     new_code = True
             else:
@@ -5548,16 +5576,33 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         what = ", ".join(sorted(shown)[:3]) + (", ..." if len(shown) > 3 else "")
         why = f"runs code using {path}: line {first} changes {what}, which that code names" if what else \
             f"runs code using {path}: line {first} changes the functions of an impl block"
-        readers, macro_files = declaration_readers(path, names, local, added) if names or local else ([], set())
+        readers, macro_files, outer = declaration_readers(path, names, local, added) if names or local else ([], set(), {})
         if any(lo <= a and z <= hi for lo, hi in eff_new.bodies for a, z in loose):
             macro_files.add(path)  # (an impl's function the graph holds no node for: its file's coverage)
+        covered: set[str] = set()
         for rows in _chunks([s.id for s in readers], 500):
-            for (tids,) in graph.ro_query(f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
-                                          "RETURN DISTINCT t.test_ids", {"ids": rows}).result_set:
+            for (rid, tids) in graph.ro_query(f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(x:Entity {{id: id}}) "
+                                              "RETURN x.id, t.test_ids", {"ids": rows}).result_set:
+                covered.add(rid)
                 sel.add([r for r in tids or () if live(r)], why)
             for (tids,) in graph.ro_query("UNWIND $ids AS id MATCH (t:Entity {id: id}) WHERE t.is_test = true "
                                           "RETURN t.test_ids", {"ids": rows}).result_set:
                 sel.add([r for r in tids or () if live(r)], why)
+        # a reader no test is credited with, inside another function: a recording that measured no
+        # inner function credits its lines to the one around it
+        around = sorted({i for r in readers if r.id not in covered for i in outer.get(r.id, {})})
+        for rows in _chunks(around, 500):
+            for (tids,) in graph.ro_query(f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                          "RETURN DISTINCT t.test_ids", {"ids": rows}).result_set:
+                sel.add([r for r in tids or () if live(r)], f"{why} (around the function naming it)")
+        # what the readers compute may reach other tests: a shared setup's, code run once per process
+        # (the order check's flags, as for a changed function)
+        shared = shared_by([r.id for r in readers])
+        if shared is None:
+            if path not in sel.run_all:
+                sel.run_all.append(path)
+        else:
+            sel.add([r for r in shared if live(r) and _runnable(r, listed)], f"{why} (shares its setup)")
         # ...and the tests whose own files name one: a test of the language naming it in its code
         # (`assert_eq!(search::DEPTH, 2)` in a `#[test]` no graph function holds), and any test
         # naming a macro's use (`"spare!()"`, a string a test feeds in)
@@ -6214,7 +6259,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if ranges and _declarative(path) is not None:  # declarations, read by name (refer_declarations)
             bodied = with_bodies(path)
             outside = [p for lo, hi in ranges for p in _outside_spans(lo, hi, bodied)]
-            if not outside and old_side_outside(path):
+            if old_side_outside(path):
                 outside = list(ranges)  # (a declaration deleted beside a function: its line is the function's)
             if outside and (leftover := refer_declarations(path, outside)) is not None:
                 ranges = sorted([p for lo, hi in ranges for p in _inside_spans(lo, hi, bodied)] + leftover)
@@ -7156,7 +7201,7 @@ def _rust_sees(f: str, text: str, name: str, home: str, home_text: str = "") -> 
         return False  # (its own item of that name at the top of the file -- in its code, not a comment or
         # a string -- which hides any a glob brings; one in a block hides it only there)
     for (scope, bound), target in bindings.items():
-        if bound == name:
+        if bound == name or (bound != "*" and target.rsplit("::", 1)[-1] == name):  # (`{Workers as W}`)
             return True
         if bound == "*":
             for glob in target.split(","):
@@ -7406,13 +7451,18 @@ def _names_unqualified(lines: list[str], name: str) -> bool:
     return any(word.search(line) for line in lines)
 
 
-def _item_text(code: list[str], inside: list[_Block], start: int, line: int) -> str:
+def _item_text(code: list[str], inside: list[_Block], start: int, line: int,
+               attributes: dict[int, int] | None = None) -> str:
     """The text of the outermost item holding `line` up to it -- from its first attribute (the lines
-    of `#[...]` right above it) -- where an attribute saying it runs by symbol would be: an item's
-    own (`#[no_mangle] static`), or its container's."""
+    of `#[...]` right above it, one over lines whole: `attributes`, a line -> its attribute's last)
+    -- where an attribute saying it runs by symbol would be: an item's own (`#[no_mangle] static`),
+    or its container's."""
     head = min([b.head for b in inside] + [start])
-    while head > 1 and (_ATTRIBUTE.match(code[head - 2]) or code[head - 2].strip().startswith("#")):
-        head -= 1
+    starts: dict[int, int] = {}
+    for k, last in (attributes or {}).items():
+        starts[last] = min(starts.get(last, k), k)
+    while head > 1 and (head - 1 in starts or _ATTRIBUTE.match(code[head - 2]) or code[head - 2].strip().startswith("#")):
+        head = starts.get(head - 1, head - 1)
     return "\n".join(code[head - 1:line])
 
 
@@ -7498,7 +7548,7 @@ def _declaration_effect(text: str | None, lines: Iterable[int], path: str,
             # signature's `);` is of it)
         n_item = item_line(ctx.attributes[n] + 1) if n in ctx.attributes else n
         inside = [b for b in blocks if b.head <= n_item <= b.close and not (n_item == b.close and b.close != b.head)]
-        if lang.by_symbol.search(_item_text(code, inside, statement_start(n_item), n_item)):
+        if lang.by_symbol.search(_item_text(code, inside, statement_start(n_item), n_item, ctx.attributes)):
             eff.unresolved = f"line {n} is in an item run by symbol, or as the binary loads"
             return eff
         if any(b.kind == "macro" for b in inside):
@@ -7561,7 +7611,8 @@ def _declaration_effect(text: str | None, lines: Iterable[int], path: str,
                 if not members:
                     pass
                 elif b.kind == "enum" and word:
-                    eff.names.add(word)
+                    # (a discriminant, a variant added or removed: the ones after it number anew)
+                    eff.names |= {word} | _variants(code, b)
                 elif b.kind == "trait":
                     eff.names |= _declared_names(line) | set(re.findall(r"\bfn\s+([A-Za-z_]\w*)", line))
             elif b.kind == "impl":  # an associated constant or type: the impl's functions read it
@@ -7579,7 +7630,7 @@ def _declaration_effect(text: str | None, lines: Iterable[int], path: str,
         if why:
             eff.unresolved = why
             return eff
-    eff.names -= _KEYWORDS
+    eff.names -= _KEYWORDS - {"None", "Some", "Ok", "Err"}  # (an enum may name its variants so)
     return eff
 
 
@@ -7591,9 +7642,9 @@ def _variants(code: list[str], enum: _Block) -> set[str]:
     out: set[str] = set()
     depth, part = 0, []
     for ch in body + ",":
-        if ch in "([{<":
+        if ch in "([{":  # (not `<`: `1 << 0` is a discriminant's; a type's commas are in its brackets)
             depth += 1
-        elif ch in ")]}>":
+        elif ch in ")]}":
             depth -= 1
         if ch == "," and depth <= 0:
             piece = re.sub(r"#!?\[[^\]]*\]", " ", "".join(part))

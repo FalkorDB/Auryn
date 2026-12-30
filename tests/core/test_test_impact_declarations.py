@@ -108,12 +108,12 @@ RUST = {
     # pool.rs's `Workers`, imported: a comment naming a struct of that name, or a `Workers` of a
     # block's own, is not one of the file's
     "src/user.rs": textwrap.dedent("""\
-        use crate::pool::Workers;
+        use crate::pool::{Holds, Workers};
 
         // struct Workers is pool.rs's: this file declares none
 
         pub fn count(w: &Workers) -> usize {
-            w.count
+            w.count + w.held(0)
         }
 
         #[cfg(test)]
@@ -128,7 +128,7 @@ RUST = {
 FILES_ALIASES = textwrap.dedent("""\
     use crate::error::WriteError::*;
     use crate::pool as p;
-    use crate::pool::Workers as Renamed;
+    use crate::pool::{Workers as Renamed};
 
     pub struct Workers {
         pub own: u8,
@@ -172,23 +172,26 @@ RUST_CASES = {
     "a struct's field: the code naming the struct": (
         {"src/pool.rs": ("pub count: usize,", "pub count: u64,")},
         {"test_start", "test_user", "test_mod", "test_alias", "test_path"}),
+    # (a variant changed, added or removed: those after it number anew -- the code naming any, by a glob too)
     "an enum's new variant, in a file no report measured": (
-        {"src/error.rs": ("    RoundHeld,\n", "    RoundHeld,\n    NotWanted,\n")}, {"test_err"}),
+        {"src/error.rs": ("    RoundHeld,\n", "    RoundHeld,\n    NotWanted,\n")}, {"test_err", "test_glob"}),
     "a literal in a variant's attribute, on a line of its own: the code naming it": (
-        {"src/error.rs": ('"a held round ends"', '"a held round stops"')}, {"test_err"}),
+        {"src/error.rs": ('"a held round ends"', '"a held round stops"')}, {"test_err", "test_glob"}),
     "an attribute of an enum: the code naming it": (
         {"src/error.rs": ("#[derive(Debug)]", "#[derive(Debug, Clone)]")}, {"test_err", "test_glob"}),
     "a parameter of a trait's function, on a line of its own: the code calling it": (
-        {"src/pool.rs": ("        extra: usize,\n", "        extra: u64,\n")}, {"test_start"}),
+        {"src/pool.rs": ("        extra: usize,\n", "        extra: u64,\n")}, {"test_start", "test_user"}),
     "the end of a trait function's signature: the code calling it": (
-        {"src/pool.rs": ("    ) -> usize;", "    ) -> u64;")}, {"test_start"}),
+        {"src/pool.rs": ("    ) -> usize;", "    ) -> u64;")}, {"test_start", "test_user"}),
     "an impl block's header: its functions": (
         {"src/pool.rs": ("impl Workers {", "impl Workers where Self: Sized {")},
         {"test_start", "test_user", "test_mod", "test_alias", "test_path"}),
     "an import nothing reads differently": (
         {"src/pool.rs": ("use std::sync::Mutex;", "use std::sync::{Mutex, RwLock};")}, set()),
     "an import rebinding a name: the functions reading it": (
-        {"src/pool.rs": ("use std::sync::Mutex;", "use parking_lot::Mutex;")}, {"test_spare"}),
+        # (every function of the file: a name the project doesn't declare as a type may be a trait,
+        # whose methods code calls without naming it)
+        {"src/pool.rs": ("use std::sync::Mutex;", "use parking_lot::Mutex;")}, {"test_spare", "test_start"}),
     "an import of a trait no code names (its methods'): every function of its scope": (
         {"src/pool.rs": ("use std::io::Read;", "use std::io::BufRead;")}, {"test_start", "test_spare"}),
     "an import a declaration reads: the code naming what it declares": (
