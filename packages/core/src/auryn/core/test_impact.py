@@ -39,7 +39,6 @@ It also reports `uncovered`: changed functions no test runs, for a missing-tests
 from __future__ import annotations
 
 import bisect
-import builtins
 import itertools
 import json
 import ntpath
@@ -48,7 +47,6 @@ import posixpath
 import queue
 import re
 import subprocess
-import sys
 import threading
 from collections import defaultdict
 from collections.abc import Iterable
@@ -3246,9 +3244,9 @@ class _ClassTests:
 
 
 _CLASS_DEPTH = 8  # EXTENDS hops followed from a test class, up and down; deeper: the fallbacks stay
-# the roots of names a class may extend without a pass resolving them that call none of its methods
-# by name but their own hooks (`object`, `unittest.TestCase`, `abc.ABC`, `typing.Generic`)
-_STANDARD_NAMES = frozenset(sys.stdlib_module_names) | frozenset(dir(builtins)) | {"ABC", "Generic", "Protocol"}
+# the bases a class may extend unresolved whose code calls none of its methods but its tests' own
+# hooks, written qualified so no alias can pass for them; any other unresolved base keeps the fallbacks
+_INERT_BASES = frozenset({"object", "unittest.TestCase", "unittest.IsolatedAsyncioTestCase", "abc.ABC"})
 
 
 def _subtypes_of(graph, ids: list[str], depth: int) -> tuple[dict[str, set[str]], bool]:
@@ -3315,7 +3313,7 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
             graph, "UNWIND $ids AS id MATCH (c:Entity {id: id}) "
                    "RETURN id, c.name, coalesce(c.file_path, c.path), c.is_test, c.test_ids, c.unresolved_bases", holders):
         info[cid] = (name, path, bool(is_test), list(tids or ()))
-        if any(str(b).split(".")[0].split("[")[0] not in _STANDARD_NAMES for b in unresolved or ()):
+        if any(str(b).replace(" ", "") not in _INERT_BASES for b in unresolved or ()):
             opaque.add(cid)
     methods: dict[str, set[str]] = defaultdict(set)  # class id -> its methods' ids
     method_name: dict[str, str] = {}

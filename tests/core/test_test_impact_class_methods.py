@@ -280,10 +280,15 @@ Z_HELPER = FILES["tests/flow/test_z.py"].replace(
     {"tests/flow/test_z.py": Z_HELPER + '\n\ndef dyn():\n    return vars(TestZ)["zh" + "elp"](TestZ())\n'},
     # a base no pass resolves (a mixin from a package outside the repository) may call it on itself
     {"tests/flow/test_z.py": "from vendor.mixins import Hooks\n\n\n" + Z_HELPER.replace("class TestZ:", "class TestZ(Hooks):")},
+    # a standard library base calling an overridden method (`read` calls `readinto`)
+    {"tests/flow/test_z.py": "import io\n\n\n" + Z_HELPER.replace("class TestZ:", "class TestZ(io.RawIOBase):")},
+    # a base from elsewhere under a standard name
+    {"tests/flow/test_z.py": "from vendor.mixins import Hooks as Generic\n\n\n"
+     + Z_HELPER.replace("class TestZ:", "class TestZ(Generic):")},
     # a special method: `TestZ()()` names nothing
     {"tests/flow/test_z.py": Z_HELPER.replace("    def zhelp(self):", "    def __call__(self):")},
 ], ids=["none", "conftest-fixture", "getattr", "inherited-template-method", "alias", "mixin", "module-function-above",
-        "lambda-mixin", "importer-of-base", "same-named-base-method", "vars", "unresolved-base", "special-method"])
+        "lambda-mixin", "importer-of-base", "same-named-base-method", "vars", "unresolved-base", "callback-base", "aliased-base", "special-method"])
 def test_a_method_reached_from_outside_where_no_pass_resolves_keeps_the_folder_fallback(graph, tmp_path, monkeypatch,
                                                                                          extra):
     project = _project(graph, tmp_path, monkeypatch, {**FILES, "tests/flow/test_z.py": Z_HELPER, **extra})
