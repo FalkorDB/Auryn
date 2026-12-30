@@ -355,7 +355,7 @@ def stitch(writer: GraphWriter) -> dict | None:
     writer.merge_nodes(nodes)
     writer.merge_edges(edges + invokes)
     report = {"topics": len(topics), "publishes_edges": n_pub, "subscribes_edges": n_sub,
-              "invokes_edges": sum(e.properties["via"] == "message-bus" for e in invokes)}
+              "invokes_edges": sum(e.properties["provenance"] != celery.PROVENANCE for e in invokes)}
     if report_celery:
         report["celery"] = {**report_celery,
                             "invokes_edges": sum(e.properties["provenance"] == celery.PROVENANCE for e in invokes)}

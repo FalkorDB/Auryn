@@ -785,3 +785,33 @@ def test_task_routes_stay_in_their_project(graph, tmp_path):
             """}, name=name)
     rows = graph.query("MATCH (f)-[r:SUBSCRIBES_TO {provenance: 'celery'}]->() RETURN f.id, r.queues").result_set
     assert {(fid.split("/")[2], tuple(q or ())) for fid, q in rows} == {("billing", ("billing-q",)), ("shipping", ())}
+
+
+def test_review_round_three_edges(graph, tmp_path):
+    """A lambda's parameter binds only in the lambda; module code that rebinds a task name; a
+    function-level import of the project's app."""
+    _ingest(graph, tmp_path, {**TASKS, "proj/views.py": """\
+        from proj.tasks import add, mul
+
+        def with_lambda():
+            identity = lambda mul: mul.delay()   # the lambda's mul: not the task
+            add.delay(1, 2)                      # the task (a lambda's parameter doesn't shadow it)
+            return identity
+
+        def local_app():
+            from proj.celery import app
+            app.send_task("proj.tasks.mul")
+        """, "proj/rebind.py": """\
+        from proj.tasks import add
+
+        class Throttle:
+            def delay(self):
+                pass
+
+        add = Throttle()
+        add.delay()
+        """})
+    pubs = _pubs(graph)
+    assert {t for a, t in pubs if a == "proj.views.with_lambda"} == {"proj.tasks.add"}
+    assert ("proj.views.local_app", "proj.tasks.mul") in pubs
+    assert not [p for p in pubs if p[0] == "proj.rebind"]

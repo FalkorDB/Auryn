@@ -217,8 +217,8 @@ def _scope(tree: ast.Module) -> tuple[ast.AST, list[ast.AST]]:
 
 
 def _bound_names(root: ast.AST, nodes: list[ast.AST]) -> set[str]:
-    """The names the scope binds itself, not by an import: its parameters, assignment targets, the
-    defs and classes it holds, and its lambdas' parameters (conservatively, for the whole scope)."""
+    """The names the scope binds itself, not by an import: its parameters, assignment targets and the
+    defs and classes it holds (a lambda's parameters bind only inside it: _Scan._in_lambda)."""
     out: set[str] = set()
 
     def params(a: ast.arguments) -> None:
@@ -231,8 +231,6 @@ def _bound_names(root: ast.AST, nodes: list[ast.AST]) -> set[str]:
             out.add(n.id)
         elif isinstance(n, ast.ExceptHandler) and n.name:
             out.add(n.name)
-        elif isinstance(n, ast.Lambda):
-            params(n.args)
         out.update(c.name for c in ast.iter_child_nodes(n) if isinstance(c, _SCOPES))
     return out
 
@@ -250,6 +248,10 @@ class _Context:
                 writer, f"MATCH (x:{E}) WHERE x.id IN $ids MATCH (m)-[r:IMPORTS]->(x) RETURN m.id, r.names",
                 {"ids": celery_ids}, "ids"):
             self.imported[str(mid)].update(str(n) for n in names or ())
+        self.by_dotted: dict[str, str] = {}
+        for mid, dotted in modules.items():
+            if dotted:
+                self.by_dotted.setdefault(dotted, mid)
         self.receivers: dict[str, set[str]] = defaultdict(set)
         for mid, names in self.imported.items():
             self.receivers[mid].update(names)
@@ -299,6 +301,11 @@ class _Context:
                     names.update(t.id for t in targets if isinstance(t, ast.Name))
             out[str(mid)] = names
         return out
+
+    def receivers_of(self, dotted: str) -> set[str]:
+        """The Celery names of the module at `dotted` (a project module a function imports from)."""
+        mid = self.by_dotted.get(dotted)
+        return self.receivers.get(mid, set()) if mid else set()
 
     def is_receiver(self, mid: str | None, expr: ast.expr) -> bool:
         """`expr` (`app`, `celery`, `self.app`...) starts with a name the module binds to Celery."""
@@ -673,6 +680,23 @@ def _local_imports(nodes: list[ast.AST], dotted: str, is_package: bool) -> dict[
     return out
 
 
+def _module_rebound(tree: ast.Module) -> set[str]:
+    """The names module code assigns to something other than a task registration (`add = Throttle()`
+    replaces an imported or decorated `add`; `send = app.task(fn)` is the task's own alias)."""
+    out: set[str] = set()
+    for stmt in tree.body:
+        targets = stmt.targets if isinstance(stmt, ast.Assign) else \
+            [stmt.target] if isinstance(stmt, (ast.AnnAssign, ast.AugAssign)) else []
+        value = getattr(stmt, "value", None)
+        func = value.func if isinstance(value, ast.Call) else None
+        func = func.func if isinstance(func, ast.Call) else func   # app.task(name="n")(fn)
+        if isinstance(func, (ast.Attribute, ast.Name)) and \
+                (func.attr if isinstance(func, ast.Attribute) else func.id) in (*_TASK_DECORATORS, "register_task"):
+            continue
+        out.update(n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name))
+    return out
+
+
 class _Scan:
     """One sender's source: its task sends, string sends and beat entries."""
 
@@ -685,7 +709,8 @@ class _Scan:
         self.local = _local_imports(self.nodes, dotted, "/package/" in (mid or ""))
         # a name the function also binds itself (`add = Throttle()`) is not clearly the import or the
         # module's task; module-scope code's own names ARE the module's (`send = app.task(fn)`)
-        self.shadowed = _bound_names(self.root, self.nodes) if self.root is not tree else set()
+        self.shadowed = _bound_names(self.root, self.nodes) if self.root is not tree else \
+            _module_rebound(tree)
         self.parents = {id(c): p for p in [self.root, *self.nodes] for c in ast.iter_child_nodes(p)}
 
     def run(self) -> None:
@@ -705,10 +730,22 @@ class _Scan:
                 self._string_send(call, "signature", _literal(call.args[0]) if call.args else None)
         _beat(self.nodes, self.node, self.layer)
 
+    def _in_lambda(self, node: ast.AST, name: str) -> bool:
+        """`node` sits in a lambda that takes a parameter `name`."""
+        while id(node) in self.parents:
+            node = self.parents[id(node)]
+            if isinstance(node, ast.Lambda):
+                a = node.args
+                if name in {x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg) if x}:
+                    return True
+        return False
+
     def _celery_import(self, name: str) -> bool:
         """`name` is imported from celery, in the function itself or at module level (and not rebound)."""
         if name in self.local:
-            return self.local[name].split(".", 1)[0] == "celery" and name not in self.shadowed
+            module, _, attr = self.local[name].rpartition(".")
+            return name not in self.shadowed and (self.local[name].split(".", 1)[0] == "celery"
+                                                  or attr in self.ctx.receivers_of(module))
         return name not in self.shadowed and name in self.ctx.imported.get(self.mid or "", ())
 
     def _celery_signature(self, name: str) -> bool:
@@ -733,7 +770,7 @@ class _Scan:
         if recv == "self" and self.node[0] in self.bound:
             return self.tasks.get(self.bound[self.node[0]], project)
         head, _, rest = recv.partition(".")
-        if head in self.shadowed:  # a parameter or a local (even next to an import): not clearly the task
+        if head in self.shadowed or self._in_lambda(call, head):  # a parameter or a local: not clearly the task
             return []
         if head in self.local:  # an import in the function itself
             q = f"{self.local[head]}.{rest}" if rest else self.local[head]
