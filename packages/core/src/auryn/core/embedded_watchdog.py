@@ -235,16 +235,26 @@ def _command(pid: int) -> str:
     if not pid:
         return ""
     # `ps` by its absolute path, never looked up on PATH: test impact credits this script to its
-    # fixture's tests only while every program it starts is a known system one (child_coverage)
+    # fixture's tests only while every program it starts is a known system one (child_coverage).
+    # Each path written out (a literal is what that check reads); no `ps` there: /proc (Linux)
     try:
-        try:
-            done = subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
-                                  timeout=5)
-        except FileNotFoundError:  # a system without /bin/ps (no merged /usr)
-            done = subprocess.run(["/usr/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True,
-                                  text=True, timeout=5)
-        return done.stdout.strip()
-    except (OSError, subprocess.SubprocessError):
+        return subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=5).stdout.strip()
+    except subprocess.SubprocessError:
+        return ""
+    except OSError:  # missing (no merged /usr) or not executable
+        pass
+    try:
+        return subprocess.run(["/usr/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=5).stdout.strip()
+    except subprocess.SubprocessError:
+        return ""
+    except OSError:
+        pass
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as fh:
+            return b" ".join(fh.read().split(b"\0")).decode(errors="ignore").strip()
+    except OSError:
         return ""
 
 

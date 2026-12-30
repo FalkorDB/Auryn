@@ -566,3 +566,22 @@ def test_a_helper_starting_a_program_by_name_keeps_its_tests_unrecorded(tmp_path
         "def watched():\n    os.environ['PATH'] = os.path.join(HERE, 'bin') + os.pathsep + os.environ['PATH']\n"))
     out = _run(root)
     assert sorted(out.unrecorded) == [T + "test_a", T + "test_b", T + "test_loader"], out.unrecorded
+
+
+@pytest.mark.parametrize("error", [FileNotFoundError, PermissionError])
+def test_the_watchdog_finds_ps_where_bin_ps_cannot_run(monkeypatch, error):
+    from auryn.core import embedded_watchdog
+    tried = []
+
+    class Done:
+        stdout = "server --port 1\n"
+
+    def run(argv, **kw):
+        tried.append(argv[0])
+        if argv[0] == "/bin/ps":
+            raise error(argv[0])
+        return Done()
+
+    monkeypatch.setattr(embedded_watchdog.subprocess, "run", run)
+    assert embedded_watchdog._command(123) == "server --port 1"
+    assert tried == ["/bin/ps", "/usr/bin/ps"]
