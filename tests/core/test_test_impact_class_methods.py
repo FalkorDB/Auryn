@@ -292,10 +292,15 @@ Z_HELPER = FILES["tests/flow/test_z.py"].replace(
     {"tests/flow/conftest.py": "import pytest\n\nfrom tests.flow.test_z import TestZ\n\n\n"
      "@pytest.fixture\ndef z():\n    return TestZ()\n",
      "tests/flow/test_other.py": "def test_other(z):\n    assert z.zhelp()\n"},
+    # a fixture handing out an instance a helper module made
+    {"tests/flow/shared.py": "from tests.flow.test_z import TestZ\n\nshared = TestZ()\n",
+     "tests/flow/conftest.py": "import pytest\n\nfrom tests.flow.shared import shared\n\n\n"
+     "@pytest.fixture\ndef z():\n    return shared\n",
+     "tests/flow/test_other.py": "def test_other(z):\n    assert z.zhelp()\n"},
     # a special method: `TestZ()()` names nothing
     {"tests/flow/test_z.py": Z_HELPER.replace("    def zhelp(self):", "    def __call__(self):")},
 ], ids=["none", "conftest-fixture", "getattr", "inherited-template-method", "alias", "mixin", "module-function-above",
-        "lambda-mixin", "importer-of-base", "same-named-base-method", "vars", "unresolved-base", "callback-base", "aliased-base", "shadowed-builtin", "fixture-instance", "special-method"])
+        "lambda-mixin", "importer-of-base", "same-named-base-method", "vars", "unresolved-base", "callback-base", "aliased-base", "shadowed-builtin", "fixture-instance", "fixture-shared-instance", "special-method"])
 def test_a_method_reached_from_outside_where_no_pass_resolves_keeps_the_folder_fallback(graph, tmp_path, monkeypatch,
                                                                                          extra):
     project = _project(graph, tmp_path, monkeypatch, {**FILES, "tests/flow/test_z.py": Z_HELPER, **extra})

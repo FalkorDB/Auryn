@@ -6428,7 +6428,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # conftest.py files above them (comments and docstrings aside). A dynamic lookup there
             # (getattr) may name anything; a file that can't be read, anything too.
             homes = {f for f, _ in ct.keys} | {s.path} | ct.above | {f for f, _ in ct.unresolved}
-            scan = homes | importing_files(homes)
+            importers = importing_files(homes) - homes
+            scan = homes | importers
             for f in homes:
                 d = posixpath.dirname(f)
                 while True:
@@ -6498,9 +6499,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 rest = "\n".join(ln for n, ln in enumerate(scan_lines[f], 1)
                                  if n not in skips[f] and not any(lo <= n <= hi for lo, hi in inside))
                 outside = calls(rest, names) or bool(dynamic.search(rest))
-                # a fixture handing out an instance: its consumers needn't import anything
+                # a fixture handing out an instance (made there, or by a module it imports): its
+                # consumers needn't import anything
                 outside = outside or (posixpath.basename(f) == "conftest.py" and f not in homes
-                                      and calls(rest, {n for _, n in ct.keys}))
+                                      and (f in importers or calls(rest, {n for _, n in ct.keys})))
             # what reaches it otherwise still selects (its callers, its file's importers: a call the
             # fast pass didn't resolve); called from outside, the folder fallback too
             if outside:
