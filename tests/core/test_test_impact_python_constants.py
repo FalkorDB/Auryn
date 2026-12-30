@@ -1,0 +1,407 @@
+"""Python changes that used to run every test, though what they reach is known:
+
+- a module-level constant of plain data (`PATTERN = re.compile("...")`, a string) that only functions of
+  its own module read, in a module where some function runs at import: the tests of those functions;
+- a function that runs as modules are imported (a test module's `AVAILABLE = tool.find()`, which no
+  test's coverage holds): the tests of the code calling it, found by its name;
+- a new file whose imports bind what isn't known (`from __future__ import annotations`, a star
+  import): nothing read it before, so what it binds rebinds nothing;
+- blank lines left between two functions where a function's body was.
+
+Each keeps every test when what reads the change can't be told. Real pytest runs in a temp project."""
+
+from __future__ import annotations
+
+import json
+import shutil
+import sys
+import textwrap
+
+import git
+import pytest
+from click.testing import CliRunner
+
+from auryn import cli
+from auryn.core import ingest, test_collect, test_impact
+from auryn.core.graph_client import GraphWriter
+
+LIB = """\
+import functools
+import re
+
+PATTERN = re.compile(r"a+")
+GREETING = ("hello "
+            "world")
+WIDTH = 3
+FLAGS = frozenset({"x", "y"})
+
+
+def _default():
+    return 1
+
+
+DEFAULT = _default()
+
+
+def match(s):
+    return bool(PATTERN.match(s))
+
+
+def greet():
+    return GREETING
+
+
+def pad(s, width=WIDTH):
+    return s.ljust(width)
+
+
+def has_flag(f):
+    return f in FLAGS
+
+
+def other():
+    x = 1
+    return x
+
+
+@functools.lru_cache(maxsize=None)
+def cached():
+    return 5
+
+
+if __name__ == "__main__":  # (what only a process running it as a script runs)
+    print(other())
+"""
+
+SHOUT = """\
+from pkg import lib
+
+
+def shout():
+    return lib.FLAGS
+"""
+
+TOOL = """\
+HINT = "install it"
+
+
+def find():
+    return HINT
+
+
+def run():
+    return find()
+"""
+
+HIDDEN = """\
+def secret():
+    return True
+"""
+
+TESTS_LIB = """\
+import os
+import subprocess
+import sys
+
+from pkg import lib, shout
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def test_match():
+    assert lib.match("aa")
+
+
+def test_greet():
+    assert lib.greet()
+
+
+def test_pad():
+    assert lib.pad("a")
+
+
+def test_has_flag():
+    assert lib.has_flag("x")
+
+
+def test_other():
+    assert lib.other() == 1
+
+
+def test_shout():
+    assert shout.shout()
+
+
+def test_cached():
+    assert lib.cached() == 5
+
+
+def test_child():  # a process running the module, under this test's own coverage
+    subprocess.run([sys.executable, "-m", "pkg.lib"], check=True, cwd=ROOT)
+"""
+
+# a test module running code as it is imported: what it computes decides its tests
+TESTS_TOOL = """\
+import pytest
+
+from pkg import tool
+
+AVAILABLE = tool.find() == "install it"
+
+
+@pytest.mark.skipif(not AVAILABLE, reason="no tool")
+def test_tool():
+    assert True
+
+
+def test_also_here():
+    assert True
+"""
+
+# (importing it only as it runs: test_tool.py's import is the first, at collection)
+TESTS_RUN = """\
+def test_run():
+    from pkg import tool
+
+    assert tool.run()
+"""
+
+# ... and one calling a function by a name its code doesn't spell
+TESTS_HIDDEN = """\
+from pkg import hidden
+
+FOUND = getattr(hidden, "sec" + "ret")()
+
+
+def test_hidden():
+    assert FOUND
+"""
+
+T_LIB = "tests/test_lib.py::"
+
+
+def _project(tmp_path):
+    root = tmp_path / "proj"
+    for rel, text in {"pytest.ini": "[pytest]\n", "pkg/__init__.py": "", "pkg/lib.py": LIB, "pkg/shout.py": SHOUT,
+                      "pkg/tool.py": TOOL, "pkg/hidden.py": HIDDEN, "tests/__init__.py": "",
+                      "tests/test_lib.py": TESTS_LIB, "tests/test_tool.py": TESTS_TOOL, "tests/test_run.py": TESTS_RUN,
+                      "tests/test_hidden.py": TESTS_HIDDEN}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(textwrap.dedent(text))
+    repo = git.Repo.init(str(root), initial_branch="main")
+    with repo.config_writer() as cw:  # a CI runner has no git identity
+        cw.set_value("user", "name", "T"); cw.set_value("user", "email", "t@example.com")
+    return root, repo
+
+
+def _commit(repo, msg):
+    repo.git.add(A=True)
+    repo.index.commit(msg, author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    return repo.head.commit.hexsha
+
+
+@pytest.fixture(scope="module")
+def recorded(tmp_path_factory):
+    """The project, its base commit and its recording: once for the module (a real pytest run)."""
+    pytest.importorskip("pytest_cov")
+    root, repo = _project(tmp_path_factory.mktemp("constants"))
+    base = _commit(repo, "base")
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out = test_collect.Collected()
+    test_collect._pytest(str(root), runner, out, False, lambda m: None)
+    assert not out.errors and not out.failed, (out.errors, out.failed)
+    return root, repo, base, out
+
+
+@pytest.fixture
+def tests_for(monkeypatch, graph, recorded):
+    """`tests_for({path: (old, new), a list of them, or a new file's text})`: what `tests-for --json` says
+    of that change."""
+    root, repo, base, out = recorded
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    test_impact.mark_tests(graph, out.listed, str(root), unmark=True)
+    test_impact.ingest_coverage(graph, out.coverage, everywhere=out.everywhere, complete=True,
+                                unmeasured=out.unmeasured, measured=out.measured, unrecorded=out.unrecorded)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+
+    def run(changes: dict[str, tuple[str, str] | list[tuple[str, str]] | str]) -> dict:
+        for rel, change in changes.items():
+            f = root / rel
+            if not isinstance(change, str):
+                for old, new in [change] if isinstance(change, tuple) else change:
+                    assert old in f.read_text(), old
+                    f.write_text(f.read_text().replace(old, new))
+            else:
+                f.parent.mkdir(parents=True, exist_ok=True)
+                f.write_text(textwrap.dedent(change))
+        head = _commit(repo, "change")
+        try:  # (the graph synced to the head first, as a pull request's run does)
+            ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+            res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+        finally:
+            repo.git.reset("--hard", base)
+            repo.git.clean("-fd")
+        assert res.exit_code == 0, res.output
+        return json.loads(res.stdout)
+
+    return run
+
+
+def test_the_recording_shows_what_the_rules_read(tests_for):
+    # the module runs a function of its own at import, and test_tool.py runs find() at its own: the
+    # rules below are about code no test's coverage holds
+    sel = tests_for({"pkg/lib.py": ("    return 1\n\n\nDEFAULT", "    return 2\n\n\nDEFAULT")})
+    assert sel["run_all"], sel  # (a function run at import by its own module: every test may see it)
+
+
+@pytest.mark.parametrize("old, new, selected", [
+    ('re.compile(r"a+")', 're.compile(r"a*")', {"test_match"}),
+    ('re.compile(r"a+")', 're.compile(r"a+", re.I | re.M)', {"test_match"}),
+    ('"hello "\n            "world")', '"hello "\n            "there")', {"test_greet"}),
+    ('GREETING = ("hello "', 'GREETING: str = ("hello "', {"test_greet"}),
+])
+def test_a_constant_only_its_modules_functions_read_selects_their_tests(tests_for, old, new, selected):
+    sel = tests_for({"pkg/lib.py": (old, new)})
+    assert not sel["run_all"], sel["run_all"]
+    assert set(sel["tests"]) == {T_LIB + t for t in selected}, sel["tests"]
+
+
+@pytest.mark.parametrize("old, new", [
+    ('re.compile(r"a+")', 're.compile(r"a(")'),            # fails as the module loads: not plain data
+    ('re.compile(r"a+")', 're.compile(r"a+", _default())'),  # runs project code
+    ("WIDTH = 3", "WIDTH = 4"),                              # read by a header (a default value), at load
+    ('FLAGS = frozenset({"x", "y"})', 'FLAGS = frozenset({"x"})'),  # read by another module (shout.py)
+    ("DEFAULT = _default()", "DEFAULT = _default() + 1"),    # not plain data
+    ('GREETING = ("hello "', 'globals()["X"] = 1\nGREETING = ("hello "'),
+])
+def test_a_constant_something_else_may_read_still_runs_every_test(tests_for, old, new):
+    assert tests_for({"pkg/lib.py": (old, new)})["run_all"]
+
+
+def test_a_decorator_removed_beside_a_constant_is_still_load_time_code(tests_for):
+    sel = tests_for({"pkg/lib.py": [('re.compile(r"a+")', 're.compile(r"a*")'),
+                                    ("@functools.lru_cache(maxsize=None)\ndef cached", "def cached")]})
+    assert sel["run_all"] or {T_LIB + "test_cached", T_LIB + "test_greet"} <= set(sel["tests"]), sel["tests"]
+
+
+def test_blank_lines_where_a_functions_body_was_are_no_load_time_code(tests_for):
+    sel = tests_for({"pkg/lib.py": ("    x = 1\n    return x\n", "    return 1\n\n\ndef extra():\n    return 2\n")})
+    assert not sel["run_all"], sel["run_all"]
+    assert T_LIB + "test_other" in sel["tests"]
+
+
+@pytest.mark.parametrize("change", [
+    ("    return HINT", "    return HINT.strip()"),
+    ('HINT = "install it"', 'HINT = "install it from the web"'),  # the constant find() reads: find() changed
+])
+def test_a_function_run_at_import_selects_the_tests_of_its_callers(tests_for, change):
+    sel = tests_for({"pkg/tool.py": change})
+    assert not sel["run_all"], sel["run_all"]
+    # test_tool.py ran it as it loaded: all of its tests; test_run.py ran it in its test
+    assert set(sel["tests"]) == {"tests/test_tool.py::test_tool", "tests/test_tool.py::test_also_here",
+                                 "tests/test_run.py::test_run"}, sel["tests"]
+
+
+def test_a_function_run_at_import_by_a_name_no_code_spells_runs_every_test(tests_for):
+    assert tests_for({"pkg/hidden.py": ("    return True", "    return 1")})["run_all"]
+
+
+def test_an_existing_files_star_import_still_binds_what_isnt_known(tests_for):
+    sel = tests_for({"pkg/shout.py": ("from pkg import lib\n", "from pkg import lib\nfrom os.path import *  # noqa: F403\n")})
+    assert sel["run_all"] or {T_LIB + "test_shout"} <= set(sel["tests"]), sel
+
+
+@pytest.mark.parametrize("head", ["from __future__ import annotations\n\n",
+                                  "from __future__ import annotations\nfrom pkg.lib import *  # noqa: F403\n\n"])
+def test_a_new_test_module_whose_imports_bind_what_isnt_known_selects_its_own_tests(graph, tmp_path, head):
+    """`from __future__ import annotations` (how the file compiles) or a star import in a new file:
+    nothing read the file before, so what they bind rebinds nothing -- its own tests, not every test
+    (the users of a module no one imports)."""
+    root = tmp_path / "proj"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    (root / "pkg" / "lib.py").write_text("def area(x):\n    return x * x\n")
+    (root / "tests").mkdir()
+    (root / "tests" / "test_old.py").write_text("from pkg.lib import area\n\n\ndef test_old():\n    assert area(2)\n")
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, {"tests/test_old.py::test_old": {"pkg/lib.py": {2}, "tests/test_old.py": {5}}})
+    shutil.copytree(root, tmp_path / "old")
+    text = head + "from pkg.lib import area\n\n\ndef test_new():\n    assert area(3)\n"
+    (root / "tests" / "test_new.py").write_text(text)
+    _ingest(graph, root)
+    sel = test_impact.select_tests(graph, {"tests/test_new.py": [(1, text.count("\n"))]}, str(root),
+                                   old_root=str(tmp_path / "old"))
+    assert (sorted(sel.tests), sel.run_all) == (["tests/test_new.py::test_new"], [])
+
+
+def _ingest(graph, root):
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+
+
+def test_what_a_new_files_imports_bind():
+    text = "from __future__ import annotations\nfrom os.path import *\nimport json\n"
+    lines = {1, 2, 3}
+    assert test_impact.changed_import_names("a.py", text, None, lines, set()) is None
+    assert test_impact.changed_import_names("a.py", text, None, lines, set(), added=True) == {"json"}
+    # a file that was there: what a star import or a future import changes isn't known
+    assert test_impact.changed_import_names("a.py", text, "import json\n", {1, 2}, set(), added=False) is None
+
+
+def test_plain_data_and_who_reads_it():
+    layout = test_impact._PythonLayout.of(
+        "import re\n"
+        "A = re.compile(r'a+', re.I | re.M)\n"   # 2
+        "B = ('x'\n     'y')\n"                    # 3-4
+        "C = frozenset({'a'})\n"                  # 5
+        "D = re.compile('(')\n"                   # 6: fails as the module loads
+        "E = make()\n"                            # 7: runs code
+        "F = frozenset([[1]])\n"                  # 8: fails (unhashable)
+        "G = 'a' * 10\n"                          # 9: not plain data (a product)
+        "H: int = -3\n"                           # 10
+        "\n"
+        "def f(x=A):\n"                           # 12: a default, read at load
+        "    return B + x\n"                      # 13
+        "\n"
+        "class K:\n"
+        "    z = C\n"                             # 16: a class body, at load
+        "\n"
+        "def g():\n"
+        "    global H\n"
+        "    H = 4\n"                             # 20
+        "    return H\n")                         # 21
+    assert set(layout.pure) == {2, 3, 4, 5, 10}
+    assert layout.readers({"B"}) == [13]
+    assert layout.readers({"H"}) == [20, 21]
+    assert layout.readers({"A"}) is None and layout.readers({"C"}) is None
+    for extra in ("x = globals()\n", "__all__ = ['B']\n", "import sys\nsys.modules[__name__]\n",
+                  "def __getattr__(n):\n    return 1\n", "from os import B\n", "def B():\n    pass\n"):
+        assert test_impact._PythonLayout.of("B = 1\n" + extra + "def f():\n    return B\n").readers({"B"}) is None, extra
+    assert 3 not in test_impact._PythonLayout.of("re = 1\nimport re\nA = re.compile('a')\n").pure  # (`re` rebound)
+    assert 3 not in test_impact._PythonLayout.of("def frozenset(x):\n    return x\nC = frozenset({1})\n").pure
+
+
+@pytest.mark.parametrize("script, builds", [("tools/agent/run.py", False), ("tools/agent/setup.py", True)])
+def test_a_scripts_function_selects_its_folders_tests_not_every_test_running_code_around_it(graph, tmp_path, script, builds):
+    """A function of a script no test runs (a benchmark's driver, beside no test): the tests of the
+    nearest folder holding tests -- not, as for a file that builds or configures the code around it,
+    every test running code under that folder, which with code there that runs once per process is
+    every test. A build script's (setup.py) still is."""
+    root = tmp_path / "proj"
+    for rel, text in {"tools/__init__.py": "", "tools/helper.py": "def helper():\n    return 1\n\n\nREADY = helper()\n",
+                      "tools/test_helper.py": "from tools.helper import helper\n\n\ndef test_helper():\n    assert helper()\n",
+                      script: "def prime():\n    return 'a'\n", "pkg/__init__.py": "", "pkg/lib.py": "def area():\n    return 1\n",
+                      "tests/test_lib.py": "from pkg.lib import area\n\n\ndef test_area():\n    assert area()\n"}.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(text)
+    _ingest(graph, root)
+    # helper() runs as tools.helper loads, credited to no test (code run once per process)
+    test_impact.ingest_coverage(graph, {"tools/test_helper.py::test_helper": {"tools/helper.py": {2}},
+                                        "tests/test_lib.py::test_area": {"pkg/lib.py": {2}}},
+                                everywhere={"tools/helper.py": {2, 5}})
+    shutil.copytree(root, tmp_path / "old")
+    (root / script).write_text("def prime():\n    return 'b'\n")
+    sel = test_impact.select_tests(graph, {script: [(2, 2)]}, str(root), old_root=str(tmp_path / "old"))
+    if builds:
+        assert sel.run_all, sel.tests
+    else:
+        assert (sorted(sel.tests), sel.run_all) == (["tools/test_helper.py::test_helper"], [])
