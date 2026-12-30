@@ -218,7 +218,7 @@ def _toplevel_source(body: list[ast.stmt], lines: list[str]) -> str | None:
     comment may be inside a string), in source order, cut at a statement once over _MAX_TOPLEVEL_SOURCE.
     None when there are none."""
     out: list[str] = []
-    size = 0
+    size = last = 0  # `last`: the last line taken (statements may share a line: `a = 1; b = {`)
     for i, stmt in enumerate(body):
         if isinstance(stmt, _TOPLEVEL_SKIP):
             continue
@@ -226,7 +226,8 @@ def _toplevel_source(body: list[ast.stmt], lines: list[str]) -> str | None:
                 and isinstance(stmt.value.value, str):
             continue  # the module docstring
         end = getattr(stmt, "end_lineno", None) or stmt.lineno
-        chunk = lines[stmt.lineno - 1:end]
+        chunk = lines[max(stmt.lineno, last + 1) - 1:end]
+        last = max(last, end)
         size += sum(len(ln) + 1 for ln in chunk)
         if size > _MAX_TOPLEVEL_SOURCE:
             break

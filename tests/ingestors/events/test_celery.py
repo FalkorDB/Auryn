@@ -481,7 +481,10 @@ def _commit(repo_dir, message):
 
 
 def _layer(graph):
-    return (_links(graph), sorted(_hops(graph)),
+    queues = sorted((str(a), t, tuple(q or ())) for a, t, q in graph.query(
+                        "MATCH (a)-[r:PUBLISHES_TO|SUBSCRIBES_TO {provenance: 'celery'}]->(t:Topic) "
+                        "RETURN a.id, t.name, r.queues").result_set)
+    return (_links(graph), sorted(_hops(graph)), queues,
             sorted(map(tuple, graph.query("MATCH (t:Topic) RETURN t.id, t.name").result_set)))
 
 
@@ -815,3 +818,38 @@ def test_review_round_three_edges(graph, tmp_path):
     assert {t for a, t in pubs if a == "proj.views.with_lambda"} == {"proj.tasks.add"}
     assert ("proj.views.local_app", "proj.tasks.mul") in pubs
     assert not [p for p in pubs if p[0] == "proj.rebind"]
+
+
+def test_review_round_four_edges(graph, tmp_path):
+    _ingest(graph, tmp_path, {**TASKS, "proj/script.py": """\
+        from celery import Celery
+        from proj.tasks import add
+
+        app = Celery("script"); app.conf.beat_schedule = {
+            "job": {"task": "proj.tasks.retry_me", "kwargs": {"task": "proj.tasks.mul"}},
+        }
+        app.send_task("proj.tasks.on_error")
+        later = lambda app: app.send_task("proj.tasks.mul")   # the lambda's app
+        add.rate_limit = "10/m"
+        add.delay(1, 2)
+
+        def resend(self):
+            self.apply_async(countdown=5)
+
+        resend_task = app.task(bind=True)(resend)
+        """, "proj/replaced.py": """\
+        from proj.tasks import mul
+
+        class Throttle:
+            def delay(self):
+                pass
+
+        mul = Throttle()
+
+        def go():
+            mul.delay()
+        """})
+    pubs = _pubs(graph)
+    assert {t for a, t in pubs if a == "proj.script"} == {"proj.tasks.retry_me", "proj.tasks.on_error", "proj.tasks.add"}
+    assert ("proj.script.resend", "proj.script.resend") in pubs
+    assert not [p for p in pubs if p[0].startswith("proj.replaced")]

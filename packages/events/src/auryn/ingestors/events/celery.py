@@ -255,7 +255,7 @@ class _Context:
         self.receivers: dict[str, set[str]] = defaultdict(set)
         for mid, names in self.imported.items():
             self.receivers[mid].update(names)
-        apps = self._apps(writer, modules, self.imported)
+        apps = self.apps = self._apps(writer, modules, self.imported)
         for mid, names in apps.items():
             self.receivers[mid].update(names)
         exporters = set(apps) | set(self.imported)
@@ -357,7 +357,7 @@ def extract(writer: GraphWriter) -> CeleryLayer | None:
     toplevel = _toplevel_sources(writer)
     for mid, src in toplevel.items():
         if ctx.receivers.get(mid):
-            _toplevel_tasks(mid, modules.get(mid, ""), src, ctx, writer, tasks)
+            _toplevel_tasks(mid, modules.get(mid, ""), src, ctx, writer, tasks, bound)
     settings = _settings_classes(writer)  # django-configurations style: settings as class attributes
     routes = _routes([*((_project(mid), src) for mid, src in toplevel.items()),
                       *((_project(cid), src) for (cid, _), (src, _) in settings.items())])
@@ -370,14 +370,18 @@ def extract(writer: GraphWriter) -> CeleryLayer | None:
         if any(k in toplevel[mid] for k in _SEND_KEYWORDS):
             senders[(mid, label)] = (toplevel[mid], None)
     placeholders = _placeholder_targets(writer, tasks)
-    imports = _imports(writer, {_module_of(cid, modules) for cid, _ in senders} - {None})
+    sender_mids = {_module_of(cid, modules) for cid, _ in senders} - {None}
+    imports = _imports(writer, sender_mids)
+    rebound = {str(m): _module_rebound(tree) for m, src in ro_rows_chunked(
+        writer, f"MATCH (m:{E}) WHERE m.id IN $ids AND m.{TOPLEVEL_SOURCE} IS NOT NULL "
+        f"RETURN m.id, m.{TOPLEVEL_SOURCE}", {"ids": sorted(sender_mids)}, "ids") if (tree := _parse(str(src)))}
     for (cid, label), (src, line_start) in senders.items():
         tree = _parse(src)
         if tree is None:
             continue
         mid = _module_of(cid, modules)
         _Scan(tree, (cid, label), mid, modules.get(mid, "") if mid else "", line_start, ctx, tasks, bound,
-              imports.get(mid, []), placeholders.get((cid, label), {}), layer).run()
+              imports.get(mid, []), placeholders.get((cid, label), {}), layer, rebound.get(mid, frozenset())).run()
     for node, (_, body) in settings.items():
         _beat(_scope(body)[1], node, layer)
     return layer
@@ -520,13 +524,14 @@ def _module_labels(writer: GraphWriter, toplevel: dict[str, str]) -> list[tuple[
         if lbl in ("Module", "Package")]
 
 
-def _toplevel_tasks(mid: str, dotted: str, src: str, ctx: _Context, writer: GraphWriter, tasks: _Tasks) -> None:
+def _toplevel_tasks(mid: str, dotted: str, src: str, ctx: _Context, writer: GraphWriter, tasks: _Tasks,
+                    bound: dict[str, str]) -> None:
     """`x = app.task(fn)`, `x = app.task(name="n")(fn)`, `app.register_task(Cls())` at module scope. Each
     registration is a task of its own (one function may be registered under two names)."""
     tree = _parse(src)
     if tree is None:
         return
-    found: list[tuple[str | None, str, object, str | None, str]] = []  # (alias, target, name, queue, how)
+    found: list[tuple] = []  # (alias, target, name, queue, how, bind=True)
     for stmt in tree.body:
         value = stmt.value if isinstance(stmt, (ast.Assign, ast.Expr)) else None
         alias = stmt.targets[0].id if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
@@ -536,13 +541,15 @@ def _toplevel_tasks(mid: str, dotted: str, src: str, ctx: _Context, writer: Grap
         func = value.func
         if isinstance(func, ast.Attribute) and func.attr == "register_task" and ctx.is_receiver(mid, func.value) \
                 and value.args and isinstance(value.args[0], ast.Call) and isinstance(value.args[0].func, ast.Name):
-            found.append((alias, value.args[0].func.id, None, None, "register_task"))
+            found.append((alias, value.args[0].func.id, None, None, "register_task", False))
             continue
         decorator = func.func if isinstance(func, ast.Call) else func   # app.task(name="n")(fn) / app.task(fn)
         options = func if isinstance(func, ast.Call) else value
         if _is_task_decorator(decorator, mid, ctx) and value.args and isinstance(value.args[0], ast.Name):
+            bind = _kwarg(options, "bind")
             found.append((alias, value.args[0].id, _given_name(_kwarg(options, "name")),
-                          _literal(_kwarg(options, "queue")), "app.task()"))
+                          _literal(_kwarg(options, "queue")), "app.task()",
+                          isinstance(bind, ast.Constant) and bind.value is True))
     if not found:
         return
 
@@ -553,7 +560,7 @@ def _toplevel_tasks(mid: str, dotted: str, src: str, ctx: _Context, writer: Grap
         writer, f"MATCH (m:{E} {{id: $mid}})-[:HAS_FUNCTION]->(f:Function) WHERE f.qualified_name IN $q "
         f"RETURN f.qualified_name, f.id, {semantic_label('f')}", {"mid": mid, "q": [qname_of(t) for _, t, *_ in found]},
         "q")}
-    for alias, target, name, queue, how in found:
+    for alias, target, name, queue, how, bind in found:
         q = qname_of(target)
         if how == "register_task":  # the class is a task already (it derives from Task)
             for task in tasks.get(q, _project(mid)) if alias else ():
@@ -563,6 +570,8 @@ def _toplevel_tasks(mid: str, dotted: str, src: str, ctx: _Context, writer: Grap
             continue
         task = _Task(name or q, nodes[q], how, "explicit" if name else "default", queue)
         tasks.add(qname_of(alias) if alias else None, task)
+        if bind and alias:  # `self.apply_async()` in the bound body re-sends this registration
+            bound[nodes[q][0]] = qname_of(alias)
 
 
 def _routes(sources) -> list[tuple[str, str, str]]:
@@ -693,14 +702,16 @@ def _module_rebound(tree: ast.Module) -> set[str]:
         if isinstance(func, (ast.Attribute, ast.Name)) and \
                 (func.attr if isinstance(func, ast.Attribute) else func.id) in (*_TASK_DECORATORS, "register_task"):
             continue
-        out.update(n.id for t in targets for n in ast.walk(t) if isinstance(n, ast.Name))
+        out.update(n.id for t in targets for n in ast.walk(t)
+                   if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store))  # not `add.rate_limit = ...`
     return out
 
 
 class _Scan:
     """One sender's source: its task sends, string sends and beat entries."""
 
-    def __init__(self, tree, node, mid, dotted, line_start, ctx, tasks, bound, imports, placeholders, layer):
+    def __init__(self, tree, node, mid, dotted, line_start, ctx, tasks, bound, imports, placeholders, layer,
+                 module_rebound=frozenset()):
         self.node, self.mid, self.dotted, self.ctx, self.tasks = node, mid, dotted, ctx, tasks
         self.bound, self.imports, self.placeholders, self.layer = bound, imports, placeholders, layer
         self.root, self.nodes = _scope(tree)
@@ -709,8 +720,10 @@ class _Scan:
         self.local = _local_imports(self.nodes, dotted, "/package/" in (mid or ""))
         # a name the function also binds itself (`add = Throttle()`) is not clearly the import or the
         # module's task; module-scope code's own names ARE the module's (`send = app.task(fn)`)
+        apps = ctx.apps.get(mid, set()) if mid else set()
+        self.module_rebound = module_rebound - apps  # module code's own `add = Throttle()`
         self.shadowed = _bound_names(self.root, self.nodes) if self.root is not tree else \
-            _module_rebound(tree)
+            _module_rebound(tree) - apps  # `app = Celery()` binds the app, it doesn't replace it
         self.parents = {id(c): p for p in [self.root, *self.nodes] for c in ast.iter_child_nodes(p)}
 
     def run(self) -> None:
@@ -722,11 +735,13 @@ class _Scan:
                     self._object_send(call, func.attr, targets)
                     continue
             if isinstance(func, ast.Attribute) and func.attr == "send_task":
-                if self._celery_name(func.value) or (_head(func.value) == "self" and self.node[0] in self.bound):
+                if self._celery_name(func.value, call) or \
+                        (_head(func.value) == "self" and self.node[0] in self.bound and not self._in_lambda(call, "self")):
                     self._string_send(call, "send_task", _literal(call.args[0]) if call.args else
                                       _literal(_kwarg(call, "name")))
-            elif (isinstance(func, ast.Name) and self._celery_signature(func.id)) or \
-                    (isinstance(func, ast.Attribute) and func.attr in _SIGNATURE_FUNCS and self._celery_name(func.value)):
+            elif (isinstance(func, ast.Name) and self._celery_signature(func.id) and not self._in_lambda(call, func.id)) \
+                    or (isinstance(func, ast.Attribute) and func.attr in _SIGNATURE_FUNCS
+                        and self._celery_name(func.value, call)):
                 self._string_send(call, "signature", _literal(call.args[0]) if call.args else None)
         _beat(self.nodes, self.node, self.layer)
 
@@ -753,10 +768,10 @@ class _Scan:
         spelled = self.local[name].rsplit(".", 1)[-1] if name in self.local else name
         return spelled in _SIGNATURE_FUNCS and self._celery_import(name)
 
-    def _celery_name(self, expr: ast.expr) -> bool:
+    def _celery_name(self, expr: ast.expr, call: ast.AST) -> bool:
         """`expr` starts with a name bound to Celery (`app`, `celery_app.control`) the function doesn't rebind."""
         head = _head(expr)
-        if head is None or head in self.shadowed:
+        if head is None or head in self.shadowed or self._in_lambda(call, head):
             return False
         if head in self.local:
             return self._celery_import(head)
@@ -775,6 +790,8 @@ class _Scan:
         if head in self.local:  # an import in the function itself
             q = f"{self.local[head]}.{rest}" if rest else self.local[head]
             return self.tasks.get(q, project)
+        if head in self.module_rebound:  # module code replaced the import / the task (`add = Throttle()`)
+            return []
         if self.offset is not None:  # the ingestor's own resolution of this very call (import aliases)
             line = getattr(func, "end_lineno", None) or call.lineno
             hit = self.placeholders.get((line + self.offset, func.attr), set())
@@ -867,15 +884,19 @@ def _names_beat(target: ast.expr) -> bool:
 
 
 def _beat_entries(value: ast.AST, node: tuple[str, str], layer: CeleryLayer) -> None:
-    for d in (n for n in ast.walk(value) if isinstance(n, ast.Dict)):
-        name = _literal(_dict_get(d, "task"))
-        if name:
-            opts = _dict_get(d, "options")
+    """Each schedule entry -- a `{"task": "name", ...}` or `dict(task="name", ...)` -- once: an entry's
+    own values (its `kwargs`, `args`, `options`) are the task's arguments, never more entries."""
+    stack = [value]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, ast.Dict) and _literal(_dict_get(n, "task")):
+            opts = _dict_get(n, "options")
             queue = _literal(_dict_get(opts, "queue")) if isinstance(opts, ast.Dict) else None
-            layer.add("publishes", node, name, "beat", "name", queue)
-    for call in (n for n in ast.walk(value) if isinstance(n, ast.Call)):  # dict(task="name", ...)
-        if isinstance(call.func, ast.Name) and call.func.id == "dict":
-            name = _literal(_kwarg(call, "task"))
-            if name:
-                layer.add("publishes", node, name, "beat", "name")
+            layer.add("publishes", node, _literal(_dict_get(n, "task")), "beat", "name", queue)
+            continue
+        if isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "dict" \
+                and _literal(_kwarg(n, "task")):
+            layer.add("publishes", node, _literal(_kwarg(n, "task")), "beat", "name")
+            continue
+        stack.extend(ast.iter_child_nodes(n))
 
