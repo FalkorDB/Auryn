@@ -5973,7 +5973,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if ranges and import_names(path) is None:
             # what a changed import binds isn't known (a star import): load-time code, wherever the
             # diff puts the change -- a deleted first line is on the function or blank line below it
-            at_load(path, file_spans, f"{path}: a changed import binds what no one knows")
+            why = f"{path}: a changed import binds what no one knows"
+            at_load(path, file_spans, why)
+            # ...and a test reading a name of the module (`lib.sep`) may have read one it bound
+            using = users_of_module(path)
+            sel.add(using, why)
+            if not using and path in modules:
+                sel.run_all.append(path)
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
             # its own tests: a test module importing it found it loaded, so coverage can't show it

@@ -1511,28 +1511,30 @@ def test_tests_for_takes_a_change_to_a_file_whose_name_is_not_utf8(monkeypatch, 
 
 @pytest.mark.parametrize("gap", ["", "\n\n"])
 @pytest.mark.parametrize("synced", [False, True])
-@pytest.mark.parametrize("imported, expected", [("*", {"a", "b"}), ("sep", {"b"})])
-def test_tests_for_a_deleted_first_line_import(monkeypatch, graph, tmp_path, synced, gap, imported, expected):
+@pytest.mark.parametrize("imported", ["*", "sep"])
+def test_tests_for_a_deleted_first_line_import(monkeypatch, graph, tmp_path, synced, gap, imported):
     """lib.py's first line, an import, is deleted: the diff puts the change on the new first line --
     a's header, or a blank line. A star import bound what no one knows, so every function may read
-    it: load-time code, the tests running any of the file's functions. A named one: the tests of the
-    functions reading what it bound (b, which reads sep)."""
+    it, and so may a test reading the module's names (c, `lib.sep`): load-time code, and the tests
+    using the module. A named one: the tests of the functions reading what it bound (b, which reads
+    sep), and a's too when the change lands on its header."""
+    expected = {"a", "b", "c"} if imported == "*" else {"b"} if gap else {"a", "b"}
     root = tmp_path / "r"
     (root / "tests").mkdir(parents=True)
     bodies = [("a", "    return x\n"), ("b", "    return sep + x\n")]
     (root / "lib.py").write_text(f"from os import {imported}\n" + gap + _lib(*bodies))
-    (root / "tests" / "test_lib.py").write_text("from lib import *\n\n\n" + "\n\n".join(
-        f"def test_{n}():\n    assert {n}('') is not None\n" for n in "ab"))
+    (root / "tests" / "test_lib.py").write_text("import lib\nfrom lib import *\n\n\n" + "\n\n".join(
+        f"def test_{n}():\n    assert {n}('') is not None\n" for n in "ab") + "\n\ndef test_c():\n    assert lib.sep\n")
     repo = _repo(root)
     _commit_all(repo, "recorded")
     _sync(graph, root)
     first = 2 + len(gap)  # a's header
-    test_impact.ingest_coverage(graph, {f"tests/test_lib.py::test_{n}": {"lib.py": {first + 4 * i + 1}}
-                                         for i, n in enumerate("ab")}, complete=True)
+    test_impact.ingest_coverage(graph, {**{f"tests/test_lib.py::test_{n}": {"lib.py": {first + 4 * i + 1}}
+                                           for i, n in enumerate("ab")}, "tests/test_lib.py::test_c": {}}, complete=True)
     cli._advance_coverage_commit(graph, root, None)
     monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
     (root / "lib.py").write_text(gap + _lib(*bodies))
     if synced:
         _commit_all(repo, "drop the import")
         _sync(graph, root)
-    assert expected <= _tests_for(root)[0]
+    assert _tests_for(root)[0] == expected
