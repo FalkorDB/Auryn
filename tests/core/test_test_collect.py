@@ -3309,3 +3309,19 @@ def test_dotnet_app_folders_any_project_any_depth_of_the_framework(tmp_path):
     assert rel("net8.0") == ["packages/Server/bin/Debug/net8.0", "src/Flat/bin/Debug", "src/Svc/bin/Release/net8.0/linux-x64/publish"]
     assert len(rel(None)) == 4  # every framework; a library's folder (no runtimeconfig) is none
     assert rel("net9.0-windows") == ["src/Svc/bin/Release/net9.0"]  # its runtimeconfig names net9.0
+
+
+def test_a_bug_failing_most_of_a_subset_is_a_result_not_the_wrong_environment():
+    """A recording of the tests a push reaches: a bug the push brings fails most of them (19 of 34
+    on Valkey), which isn't the wrong environment; all of them failing still is."""
+    from types import SimpleNamespace
+
+    def errors(subset, listed, failed):
+        out = test_collect.Collected()
+        test_collect._check_runs(SimpleNamespace(name="tcl", subset=subset, why=None), listed, failed, out)
+        return out.errors
+
+    assert errors(True, 34, 19) == []
+    assert errors(True, 34, 34) and "34 of 34 tests failed" in errors(True, 34, 34)[0]
+    assert errors(False, 34, 19)  # a whole recording mostly failing: still the environment
+    assert errors(True, 8, 6) == [] and errors(False, 8, 6)  # few tests: more than 5 must fail
