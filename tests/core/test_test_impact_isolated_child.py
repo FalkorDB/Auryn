@@ -217,10 +217,16 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     assert child_coverage.isolated_script([sys.executable, "-I", "-S", "w.py"], cwd=str(tmp_path)) is not None
     assert child_coverage.isolated_script([sys.executable, "-I", "-S", "w.py"], cwd=str(tmp_path / "x")) is None
     assert child_coverage.isolated_script(f"{sys.executable} -I -S w.py") is None  # one string: not parsed
+    # only this interpreter, by its path: not a name looked up on PATH, nor a launcher whose #! names one
+    assert child_coverage.isolated_script(["python3", "-I", "-S", "w.py"], cwd=str(tmp_path)) is None
+    launcher = tmp_path / "launch"
+    launcher.write_text(f"#!{sys.executable}\nimport runpy\n")
+    launcher.chmod(0o755)
+    assert child_coverage.isolated_script([str(launcher), "-I", "-S", "w.py"], cwd=str(tmp_path)) is None
+    assert child_coverage.isolated_script(["ps", "-I", "-S", "w.py"], executable=sys.executable, cwd=str(tmp_path)) is not None
     assert child_coverage.isolated_script([sys.executable, "-I", "-S", "w.py"], cwd=str(tmp_path), shell=True) is None
 
 
-@pytest.mark.skipif(not hasattr(sys, "stdlib_module_names"), reason="the standard library's names: Python 3.10+")
 @pytest.mark.parametrize("source, contained", [
     (WATCH, True),
     ("from __future__ import annotations\nimport os.path, json\nfrom collections import abc\n", True),
@@ -262,8 +268,71 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import multiprocessing\n", False),
     ("from concurrent import futures\n", False),
     ("import sys\nprint(sys.executable)\n", False),
+    # the reviews' cases: whatever could run another file, or start a Python, is counted
+    ("from builtins import exec as run\nrun(open('lib.py').read())\n", False),
+    ("import doctest\ndoctest.testfile('/x/lib.py', module_relative=False)\n", False),
+    ("import pickle\npickle.loads(b'')\n", False),         # not on the allowlist
+    ("import subprocess\nsp = subprocess\nsp.run(['python3', '-I', '-S', 'other.py'])\n", False),
+    ("import subprocess\nf(subprocess)\n", False),
+    ("import subprocess\nsubprocess.Popen(['ps', '-I', '-S', 'other.py'], 0, 'python3')\n", False),
+    ("import subprocess\nsubprocess.run(['/bin/sh', '-c', 'python3 -I -S other.py'])\n", False),
+    ("import subprocess\nsubprocess.run(['env', 'python3', 'other.py'])\n", False),
+    ("import subprocess, sys\n__file__ = sys.argv[1]\nsubprocess.run([sys.executable, '-I', '-S', __file__])\n", False),
+    ("import subprocess, sys\ndef f(__file__):\n    subprocess.run([sys.executable, '-I', '-S', __file__])\n", False),
+    ("import subprocess, sys\ndef f():\n    global __file__\n", False),
+    ("import os\nif hasattr(os, 'register_at_fork'):\n    os.register_at_fork(after_in_child=print)\n", True),
 ])
 def test_what_counts_as_a_self_contained_script(tmp_path, source, contained):
     s = tmp_path / "w.py"
     s.write_text(source)
     assert (child_coverage._self_contained(str(s)) is not None) == contained
+
+
+# Every test uses the fixture, so the child's lines are code every test runs (`everywhere`); one test
+# also starts the child itself, so its own coverage holds them too. A constant outside any function
+# was then credited to that test alone, though every test reads it through the fixture's child.
+SHARED_CONFTEST = CONFTEST.replace('[sys.executable, "-I", "-S",', "[sys.executable, *FLAGS,").replace(
+    "import pytest\n", 'import pytest\n\nFLAGS = ["-I", "-S"]\n')
+SHARED_TESTS = """\
+import os
+import subprocess
+import sys
+
+from tests.conftest import FLAGS, HERE
+
+
+def test_reads(watched):
+    assert watched
+
+
+def test_starts_its_own(watched):
+    p = subprocess.Popen([sys.executable, *FLAGS, os.path.join(HERE, "pkg", "watch.py")], stdin=subprocess.PIPE)
+    p.stdin.close()
+    p.wait()
+"""
+
+
+@pytest.mark.parametrize("isolated", [True, False])
+def test_a_constant_every_tests_fixture_child_reads_runs_every_test(monkeypatch, graph, tmp_path, isolated):
+    pytest.importorskip("pytest_cov")
+    root, repo = _project(tmp_path)
+    conftest = SHARED_CONFTEST if isolated else SHARED_CONFTEST.replace('FLAGS = ["-I", "-S"]', "FLAGS = []")
+    (root / "tests" / "conftest.py").write_text(conftest)
+    (root / "tests" / "test_watched.py").write_text(SHARED_TESTS)
+    (root / "pkg" / "watch.py").write_text(WATCH.replace("import sys\n", "import sys\n\nK = 1\n").replace(
+        "return os.getpid()", "return os.getpid() + K"))
+    base = _commit(repo, "base")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    out = _run(root)
+    assert out.unrecorded == []
+    test_impact.mark_tests(graph, out.listed, str(root), unmark=True)
+    test_impact.ingest_coverage(graph, out.coverage, everywhere=out.everywhere, complete=True,
+                                unmeasured=out.unmeasured, measured=out.measured, unrecorded=out.unrecorded)
+    watch = root / "pkg" / "watch.py"
+    watch.write_text(watch.read_text().replace("K = 1", "K = 2"))
+    head = _commit(repo, "K = 2")
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    sel = json.loads(res.stdout)
+    assert sel["run_all"] or {T + "test_reads", T + "test_starts_its_own"} <= set(sel["tests"]), sel

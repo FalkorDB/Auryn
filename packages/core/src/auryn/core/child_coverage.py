@@ -459,59 +459,80 @@ def is_python(args, executable=None, cwd=None, env=None, shell=False) -> bool:
         return False
 
 
-# A self-contained script (`isolated_script`): what it may not use, as it could then run code from a
-# file no import names -- a module loaded by path, source compiled and run, the import path changed,
-# `site` (the site-packages -S left out) -- or start a Python nothing counts (`_spawns_safely`).
-_LOADERS = frozenset({"importlib", "runpy", "imp", "zipimport", "pkgutil", "site", "code", "codeop",
-                      "multiprocessing", "concurrent", "pty"})
+# A self-contained script (`isolated_script`) may import only these modules of the standard library:
+# none of them runs code from a file (no importlib, runpy, pickle, doctest, unittest, code, site...)
+# or starts another Python of its own. An allowlist: whatever isn't on it, the script is counted.
+_SAFE_MODULES = frozenset({
+    "__future__", "base64", "binascii", "collections", "contextlib", "dataclasses", "datetime", "enum", "errno",
+    "fcntl", "functools", "hashlib", "io", "itertools", "json", "math", "operator", "os", "random", "re", "select",
+    "shutil", "signal", "socket", "stat", "string", "struct", "subprocess", "sys", "textwrap", "threading", "time",
+    "typing", "uuid"})
+# names that run code from a string or a file, or reach what does (builtins under another name)
 _DYNAMIC = frozenset({"exec", "eval", "compile", "__import__", "globals", "vars", "locals", "__builtins__",
-                      "breakpoint", "__dict__", "__loader__", "__spec__"})
+                      "breakpoint", "__dict__", "__loader__", "__spec__", "builtins", "open_code"})
 _IMPORT_PATH = frozenset({"path", "meta_path", "path_hooks", "path_importer_cache"})
 _STARTS = ("exec", "spawn", "posix_spawn")  # os.execv, os.spawnl, os.posix_spawnp, ...
 _SHELLS = frozenset({"system", "popen", "startfile", "getoutput", "getstatusoutput", "executable",
                      "_base_executable"})
 _SPAWN = frozenset({"run", "Popen", "call", "check_call", "check_output"})
+# the programs a self-contained script may start: none runs a command it is given, nor Python
+_SAFE_PROGRAMS = frozenset({"ps", "kill", "pkill", "pgrep", "true", "false", "sleep", "uname", "hostname", "id",
+                            "date"})
 _FLAGS = frozenset("bBdEIOPqsSuvRx")  # interpreter options taking no value that run no code of their own
 _scripts: dict = {}  # (path, mtime, size) -> its line count, or None: not self-contained
 
 
-def _contained(tree, names) -> bool:
-    """Whether a parsed script can run no code but its own and the standard library's (`names`): see
+def _contained(tree) -> bool:
+    """Whether a parsed script can run no code but its own and the standard library's: see
     `_self_contained`. Anything this can't vouch for is a no."""
     import ast
     alias: dict = {}  # name -> the module an import bound it to
     for node in ast.walk(tree):
         if isinstance(node, ast.Import):
             for a in node.names:
-                mod = a.name.split(".")[0]
-                if mod not in names or mod in _LOADERS:
+                if a.name.split(".")[0] not in _SAFE_MODULES:
                     return False
-                alias[a.asname or mod] = a.name if a.asname else mod
+                alias[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
         elif isinstance(node, ast.ImportFrom):
             mod = (node.module or "").split(".")[0]
-            if node.level or not mod or mod not in names or mod in _LOADERS:
+            if node.level or mod not in _SAFE_MODULES:
                 return False
-            if any(a.name == "*" or (mod == "sys" and a.name in _IMPORT_PATH)
-                   or (mod == "subprocess" and a.name in _SPAWN | _SHELLS)
-                   or (mod == "os" and (a.name.startswith(_STARTS) or a.name in _SHELLS)) for a in node.names):
-                return False
-    allowed: set = set()  # nodes vouched for: a start of this script itself, isolated; type annotations
-    for node in ast.walk(tree):  # (a type names, it starts nothing)
+            for a in node.names:
+                if (a.name == "*" or a.name in _DYNAMIC or a.name in _SPAWN | _SHELLS or a.name.startswith(_STARTS)
+                        or (a.name in _IMPORT_PATH and not (mod == "os" and a.name == "path"))):
+                    return False
+                if mod == "os" and a.name == "path":
+                    alias[a.asname or a.name] = "os.path"
+    allowed: set = set()  # nodes vouched for: a start this checks; a type annotation (it starts nothing)
+    owners: set = set()   # module names used as `module.attribute`, the only use a module's name may have
+    for node in ast.walk(tree):
         notes = [getattr(node, "returns", None)] if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else []
         notes += [node.annotation] if isinstance(node, (ast.arg, ast.AnnAssign)) else []
         for note in notes:
             if note is not None and not any(isinstance(n, ast.Call) for n in ast.walk(note)):
-                allowed.update(id(n) for n in ast.walk(note) if isinstance(n, ast.Attribute))
-    for node in ast.walk(tree):
+                allowed.update(id(n) for n in ast.walk(note))
+        if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
+            owners.add(id(node.value))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in (
+                "getattr", "hasattr") and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
+            owners.add(id(node.args[0]))  # `hasattr(os, "fork")`: an attribute by its name (checked below)
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr in _SPAWN \
                 and isinstance(node.func.value, ast.Name) and alias.get(node.func.value.id) == "subprocess":
             if not _spawns_safely(node, alias, allowed):
                 return False
             allowed.add(id(node.func))
     for node in ast.walk(tree):
+        if isinstance(node, ast.arg) and (node.arg == "__file__" or node.arg in alias):
+            return False  # a parameter shadowing a module, or the file a start of "itself" names
+        if isinstance(node, (ast.Global, ast.Nonlocal)) and "__file__" in node.names:
+            return False
         if isinstance(node, ast.Name):
-            if node.id in _DYNAMIC or (node.id in alias and not isinstance(node.ctx, ast.Load)):
-                return False  # (a module's name bound to something else: what it names is unknown)
+            if node.id in _DYNAMIC:
+                return False
+            if node.id == "__file__" and not isinstance(node.ctx, ast.Load):
+                return False  # what a start of "itself" names would be another file
+            if node.id in alias and (not isinstance(node.ctx, ast.Load) or id(node) not in owners | allowed):
+                return False  # a module bound or handed on under another name: what it reaches is unknown
         elif isinstance(node, ast.Attribute) and id(node) not in allowed:
             if node.attr in _DYNAMIC or node.attr in _SHELLS or node.attr.startswith(_STARTS):
                 return False
@@ -524,33 +545,34 @@ def _contained(tree, names) -> bool:
                 "getattr", "setattr", "delattr", "hasattr"):
             if len(node.args) < 2 or not isinstance(node.args[1], ast.Constant):
                 return False
-            if str(node.args[1].value) in _DYNAMIC | _SHELLS | _IMPORT_PATH | _SPAWN \
-                    or str(node.args[1].value).startswith(_STARTS):
+            name = str(node.args[1].value)
+            if name in _DYNAMIC | _SHELLS | _IMPORT_PATH | _SPAWN or name.startswith(_STARTS):
                 return False
     return True
 
 
 def _spawns_safely(call, alias, allowed) -> bool:
     """Whether a `subprocess.run/Popen/...` call of a self-contained script starts no Python nothing
-    counts: its program a literal that isn't one (`is_python`: `ps`, `git`), or this very script
-    again, isolated (`[sys.executable, "-I", "-S", __file__, ...]`: what it runs is credited already).
-    No shell, no `executable=`, an argument list written out."""
+    counts: its program a literal of `_SAFE_PROGRAMS` (`ps`: no shell, nothing that runs a command
+    it is given), or this very script again, isolated (`[sys.executable, "-I", "-S", __file__,
+    ...]`: what it runs is credited already). The argument list written out, alone: no other
+    positional argument (Popen's third is the executable), no `executable=` or `shell=`."""
     import ast
-    if any(k.arg in ("shell", "executable") or k.arg is None for k in call.keywords) or not call.args \
+    if len(call.args) != 1 or any(k.arg in ("shell", "executable", "args") or k.arg is None for k in call.keywords) \
             or not isinstance(call.args[0], (ast.List, ast.Tuple)) or not call.args[0].elts:
         return False
     words = call.args[0].elts
     first = words[0]
     if isinstance(first, ast.Constant) and isinstance(first.value, str):
-        return not is_python([first.value])
+        return first.value in _SAFE_PROGRAMS
     if not (isinstance(first, ast.Attribute) and first.attr == "executable" and isinstance(first.value, ast.Name)
             and alias.get(first.value.id) == "sys"):
         return False
     flags: set = set()
-    for i, w in enumerate(words[1:], 1):
+    for w in words[1:]:
         if isinstance(w, ast.Name) and w.id == "__file__":
             if {"I", "S"} <= flags:
-                allowed.add(id(first))
+                allowed.update((id(first), id(first.value)))
                 return True
             return False
         if not (isinstance(w, ast.Constant) and isinstance(w.value, str) and w.value.startswith("-")
@@ -562,11 +584,10 @@ def _spawns_safely(call, alias, allowed) -> bool:
 
 def _self_contained(path):
     """The number of lines of the Python script at `path` if it can run no code but its own and the
-    standard library's: it imports only the standard library, loads no code any other way
-    (`_LOADERS`, `_DYNAMIC`, the import path, getattr by a computed name) and starts no Python but
-    itself, isolated (`_spawns_safely`). None otherwise, or when this Python can't tell its standard
-    library apart (before 3.10)."""
-    names = getattr(sys, "stdlib_module_names", None)
+    standard library's: it imports only modules of `_SAFE_MODULES`, uses a module's name only as
+    `module.attribute`, runs no code from a string or another file (`_DYNAMIC`, the import path,
+    getattr by a computed name) and starts no Python but itself, isolated (`_spawns_safely`). None
+    otherwise."""
     try:
         st = os.stat(path)
         key = (path, st.st_mtime_ns, st.st_size)
@@ -577,13 +598,12 @@ def _self_contained(path):
     except (OSError, ValueError):
         return None
     lines = None
-    if names is not None:
-        try:
-            import ast
-            if _contained(ast.parse(source), names):
-                lines = max(1, source.count(b"\n") + (0 if source.endswith(b"\n") else 1))
-        except (SyntaxError, ValueError, RecursionError, MemoryError):
-            lines = None
+    try:
+        import ast
+        if _contained(ast.parse(source)):
+            lines = max(1, source.count(b"\n") + (0 if source.endswith(b"\n") else 1))
+    except (SyntaxError, ValueError, RecursionError, MemoryError):
+        lines = None
     _scripts[key] = lines
     return lines
 
@@ -592,8 +612,8 @@ def isolated_script(args, executable=None, cwd=None, shell=False):
     """(script path, its line count) when the Python `subprocess.Popen(args, ...)` starts can run no
     code but that script's (and the standard library's): it runs isolated and without `site` (`-I`
     and `-S`: no $PYTHON* variables, no script folder, no site-packages, so no other file on the
-    import path), the script, and the script imports only the standard library and loads no code
-    any other way (`_self_contained`). Such a child never measures itself (`-I` ignores $PYTHONPATH,
+    import path), the interpreter this one is (by its path: no launcher a `#!` makes run one), and
+    the script can run no code but its own and the standard library's (`_self_contained`). Such a child never measures itself (`-I` ignores $PYTHONPATH,
     so the run's sitecustomize never loads), but what it can run is known: the whole script, which
     `_credit` counts as run by the test that started it. None for anything else (`-c`, `-m`, an
     option this doesn't know): such a child is counted, as any Python is."""
@@ -601,7 +621,13 @@ def isolated_script(args, executable=None, cwd=None, shell=False):
         return None
     try:
         words = [os.fsdecode(a) for a in args]
-    except TypeError:
+        prog = os.fsdecode(executable) if executable is not None else words[0]
+        if cwd is not None and os.sep in prog and not os.path.isabs(prog):
+            prog = os.path.join(os.fsdecode(cwd), prog)
+        # this very interpreter, by its path: not a launcher whose #! names one, nor a name on PATH
+        if not os.path.isabs(prog) or os.path.realpath(prog) != os.path.realpath(sys.executable):
+            return None
+    except (TypeError, IndexError, ValueError, OSError):
         return None
     seen, i = set(), 1
     while i < len(words):
