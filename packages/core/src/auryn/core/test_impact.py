@@ -3141,6 +3141,24 @@ def _header_reads(path: str, text: str, names: set[str]) -> bool:
     return False
 
 
+def _reads_through(text: str | None, path: str, names: set[str]) -> bool:
+    """Whether `text` (a file importing `path`) may read one of `names` through that module:
+    `lib.sep`, `from lib import sep` or `from lib import *` and the word (a text that can't be
+    read may)."""
+    if text is None:
+        return True
+    stem = posixpath.splitext(posixpath.basename(path))[0]
+    if stem == "__init__":
+        stem = posixpath.basename(posixpath.dirname(path)) or stem
+    alt = "|".join(map(re.escape, sorted(names)))
+    s = re.escape(stem)
+    # the module under a name of the importer's own (`import lib as m`, `from pkg import lib as m`)
+    local = "|".join([s] + [re.escape(a) for a in re.findall(rf"(?<![\w$]){s}\s+as\s+([A-Za-z_]\w*)", text)])
+    return bool(re.search(rf"(?<![\w$])(?:{local})\s*\.\s*(?:{alt})(?![\w$])", text)
+                or re.search(rf"\bfrom\s+[\w.]*\b{s}\s+import\s*(?:\([^)]*|[^\n]*?)(?<![\w$])(?:{alt})(?![\w$])", text)
+                or (re.search(rf"\bfrom\s+[\w.]*\b{s}\s+import\s*\*", text) and reads_name(text, names)))
+
+
 def reads_name(text: str, names: set[str]) -> bool:
     """Whether `text` holds one of `names` as a word."""
     return bool(names) and re.search(r"(?<![\w$])(" + "|".join(map(re.escape, sorted(names))) + r")(?![\w$])",
@@ -4424,6 +4442,15 @@ def _cython_docstring_lines(text: str) -> set[int]:
     return out
 
 
+def _hunk_lines(c: int, d: int) -> tuple[int, int]:
+    """A hunk's new-side lines (1-based, inclusive): `d` lines from `c`, or -- deleting only -- the
+    line before the deletion, and line 1 for one at the top of the file (`+0,0`): never (0, 0),
+    which is `BUILD_CONSTRAINTS`, a marker that selects the file's whole folder."""
+    if d:
+        return (c, c + d - 1)
+    return (max(c, 1), max(c, 1))
+
+
 def code_changes(diff_text: str, read_old, read_new,
                  docs: set[str] | None = None) -> dict[str, list[tuple[int, int]]]:
     """parse_unified_diff's {path: new-side changed ranges}, without the hunks that only touch inert
@@ -4482,9 +4509,9 @@ def code_changes(diff_text: str, read_old, read_new,
         if (min(a, c) <= 2 and old_path and new_path.endswith((".py", ".pyx", ".pxd"))
                 and (old := read_old(old_path)) is not None and (new := read_new(new_path)) is not None
                 and _encoding(old) != _encoding(new)):  # a comment moved the encoding line in or out of lines 1-2
-            keep.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
+            keep.setdefault(new_path, []).append(_hunk_lines(c, d))
         elif is_code("old", old_path, a, removed):  # code went (or was commented out): the whole hunk
-            keep.setdefault(new_path, []).append((c, c if d == 0 else c + d - 1))
+            keep.setdefault(new_path, []).append(_hunk_lines(c, d))
         elif d and is_code("new", new_path, c, added):
             # only added code: its own lines, not the doc comment or blank line written beside it --
             # outside any function those would count as a change to the file's load-time code
@@ -5581,6 +5608,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
     spans_by_id: dict[str, Span] = {}
 
+
+    def add_module_users(path: str, why: str) -> None:
+        """The tests using `path` as a module (`users_of_module`), or every test when it can't tell
+        (a module run once per process: its empty answer)."""
+        using = users_of_module(path)
+        sel.add(using, why)
+        if not using and path in modules:
+            sel.run_all.append(path)
     def span_of() -> dict[str, Span]:
         if not spans_by_id:
             spans_by_id.update((x.id, x) for xs in spans.values() for x in xs)
@@ -6135,10 +6170,23 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if path.endswith(".rs"):
             hits = _changed_inside(graph, hits, file_spans, _read(source_root, path), _read(old_root, path), dropped)
         file_changed = any(hits.values())
-        # a changed import rebinds what the file's functions read: those that read it changed (when a
-        # function changed too: else the import is load-time code, below, which selects them all)
-        for s in import_readers(path, file_spans) if file_changed else ():
+        # a changed import rebinds what the file's functions read: those that read it changed (and with
+        # no function changed, the import is load-time code below too -- unless the diff anchors a
+        # deleted import on a blank line, as at a file's top: then only its readers say who it reaches)
+        for s in import_readers(path, file_spans):
             changed_spans[s.id] = s
+        if ranges and import_names(path) is None:
+            # what a changed import binds isn't known (a star import): load-time code, wherever the
+            # diff puts the change -- a deleted first line is on the function or blank line below it
+            why = f"{path}: a changed import binds what no one knows"
+            at_load(path, file_spans, why)
+            # ...and a test reading a name of the module (`lib.sep`) may have read one it bound
+            add_module_users(path, why)
+        elif ranges and path in modules and (names := import_names(path)) and any(
+                _reads_through(_read(source_root, f), path, names) for f in importing_files({path})):
+            # a name it bound (or binds) read through the module by a file importing it (`lib.sep`,
+            # `from lib import sep`): the tests using the module
+            add_module_users(path, f"{path}: a changed import binds a name its importers read")
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
             # its own tests: a test module importing it found it loaded, so coverage can't show it
