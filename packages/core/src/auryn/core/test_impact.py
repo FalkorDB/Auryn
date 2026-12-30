@@ -41,6 +41,7 @@ from __future__ import annotations
 import bisect
 import itertools
 import json
+import ntpath
 import os
 import posixpath
 import queue
@@ -2838,16 +2839,40 @@ def _new_lines(root: str | None, path: str, lo: int, hi: int) -> list[str] | Non
     return (text.splitlines()[lo - 1:hi] or None) if text is not None else None
 
 
+def _in_repo(path: str) -> bool:
+    """Whether `path` names a file inside the repository: a graph can hold a path that doesn't, as
+    written in the code (a Tcl `source "../../../tests/x.tcl"` resolved from the repository's root,
+    an include's `../`). git refuses to read one (and its `cat-file --batch` exits on it), and a
+    checkout's folder would read a file outside the repository: it has no text here."""
+    if not path or "\0" in path:
+        return False
+    if os.name == "nt":  # (`C:x` and a backslash are a file name's own characters elsewhere)
+        if ntpath.splitdrive(path)[0]:
+            return False
+        path = path.replace("\\", "/")
+    if path.startswith("/"):
+        return False
+    norm = posixpath.normpath(path)
+    return norm != ".." and not norm.startswith("../")
+
+
 def _read(root, path: str) -> str | None:
     """A file of the diff's new side. `root` is a checkout's folder, or a function from a
     repo-relative path to its text (None: no such file), e.g. `git show <head>:<path>` when the new
-    side is a commit rather than the files on disk; None reads nothing."""
-    if root is None:
+    side is a commit rather than the files on disk; None reads nothing, nor a path outside the
+    repository (in a checkout, through a link either)."""
+    if root is None or not _in_repo(path):
         return None
     if callable(root):
         return root(path)
+    file, real = os.path.realpath(os.path.join(root, path)), os.path.realpath(root)
     try:
-        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as fh:
+        if os.path.commonpath([file, real]) != real:
+            return None
+    except ValueError:  # (on Windows, a link to another drive)
+        return None
+    try:
+        with open(file, encoding="utf-8", errors="replace") as fh:
             return fh.read()
     except OSError:
         return None
