@@ -561,8 +561,8 @@ def _contained(tree) -> bool:
         if isinstance(node, ast.Name):
             if node.id in _DYNAMIC:
                 return False
-            if node.id in ("getattr", "setattr", "delattr") and id(node) not in callees:
-                return False  # handed on (`g = getattr`): the name it looks up goes unchecked
+            if node.id in ("getattr", "setattr", "delattr", "open") and id(node) not in callees:
+                return False  # handed on (`g = getattr`, `f = open`): what it's called with goes unchecked
             if node.id == "__file__" and not isinstance(node.ctx, ast.Load):
                 return False  # what a start of "itself" names would be another file
             if node.id in alias and (not isinstance(node.ctx, ast.Load) or id(node) not in owners | allowed):
@@ -577,6 +577,8 @@ def _contained(tree) -> bool:
             if node.attr in _WRITES or (node.attr == "open" and isinstance(node.value, ast.Name)
                                          and alias.get(node.value.id) == "os"):
                 return False  # a file written (`os.open` gives a descriptor to write)
+            if isinstance(node.value, ast.Name) and alias.get(node.value.id) == "shutil" and node.attr != "rmtree":
+                return False  # of shutil only rmtree: the rest copies, moves or unpacks files
             if node.attr.startswith(_FRAMES):
                 return False  # a frame's globals (a traceback's, a signal handler's): the builtins again
             if node.attr in _SPAWN and isinstance(node.value, ast.Name) and alias.get(node.value.id) == "subprocess":
