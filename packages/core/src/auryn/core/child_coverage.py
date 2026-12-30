@@ -464,14 +464,15 @@ def is_python(args, executable=None, cwd=None, env=None, shell=False) -> bool:
 # or starts another Python of its own. An allowlist: whatever isn't on it, the script is counted.
 _SAFE_MODULES = frozenset({
     "__future__", "base64", "binascii", "collections", "contextlib", "dataclasses", "datetime", "enum", "errno",
-    "fcntl", "functools", "hashlib", "io", "itertools", "json", "math", "operator", "os", "random", "re", "select",
+    "fcntl", "hashlib", "io", "itertools", "json", "math", "os", "random", "re", "select",
     "shutil", "signal", "socket", "stat", "string", "struct", "subprocess", "sys", "textwrap", "threading", "time",
-    "uuid"})  # (not typing: get_type_hints evaluates strings)
+    "uuid"})  # (not typing: get_type_hints evaluates strings; not operator or functools: attrgetter, partial)
 # names that run code from a string or a file, or reach what does (builtins under another name)
 _DYNAMIC = frozenset({"exec", "eval", "compile", "__import__", "globals", "vars", "locals", "__builtins__",
                       "breakpoint", "__dict__", "__loader__", "__spec__", "builtins", "open_code", "modules",
                       # and the environment a program started by its name is looked up in (PATH)
                       "environ", "environb", "putenv", "unsetenv"})
+_FRAMES = ("f_", "tb_", "gi_", "cr_", "ag_")  # a frame's, traceback's, generator's... attributes
 _IMPORT_PATH = frozenset({"path", "meta_path", "path_hooks", "path_importer_cache"})
 _STARTS = ("exec", "spawn", "posix_spawn")  # os.execv, os.spawnl, os.posix_spawnp, ...
 _SHELLS = frozenset({"system", "popen", "startfile", "getoutput", "getstatusoutput", "executable",
@@ -506,13 +507,14 @@ def _contained(tree) -> bool:
             if node.level or mod not in _SAFE_MODULES:
                 return False
             for a in node.names:
-                if (a.name == "*" or a.name in _DYNAMIC or a.name in _SPAWN | _SHELLS or a.name.startswith(_STARTS)
+                if (a.name == "*" or a.name.startswith("_") or a.name in _DYNAMIC or a.name in _SPAWN | _SHELLS or a.name.startswith(_STARTS)
                         or (a.name in _IMPORT_PATH and not (mod == "os" and a.name == "path"))):
                     return False
                 if mod == "os" and a.name == "path" and not bind(a.asname or a.name, "os.path"):
                     return False
     allowed: set = set()  # nodes vouched for: a start this checks; a type annotation never evaluated
     owners: set = set()   # module names used as `module.attribute`, the only use a module's name may have
+    callees: set = set()  # names called right where they stand: `getattr(...)`, not `g = getattr`
     postponed = any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
                     and any(a.name == "annotations" for a in n.names) for n in tree.body)
     for node in ast.walk(tree):
@@ -524,6 +526,8 @@ def _contained(tree) -> bool:
                 allowed.update(id(n) for n in ast.walk(note))
         if isinstance(node, ast.Attribute) and isinstance(node.value, ast.Name):
             owners.add(id(node.value))
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            callees.add(id(node.func))
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in (
                 "getattr", "hasattr") and len(node.args) >= 2 and isinstance(node.args[1], ast.Constant):
             owners.add(id(node.args[0]))  # `hasattr(os, "fork")`: an attribute by its name (checked below)
@@ -542,9 +546,14 @@ def _contained(tree) -> bool:
         if not isinstance(node, ast.alias) and (getattr(node, "name", None) in alias
                                                 or getattr(node, "rest", None) in alias):
             return False  # a `def`, `class`, `except ... as` or `match` capture rebinding a module's name
+        if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value != "__main__" \
+                and node.value.startswith("__") and node.value.endswith("__") and len(node.value) > 4:
+            return False  # a dunder name as a string: what attrgetter, a format spec... reach it by
         if isinstance(node, ast.Name):
             if node.id in _DYNAMIC:
                 return False
+            if node.id in ("getattr", "setattr", "delattr") and id(node) not in callees:
+                return False  # handed on (`g = getattr`): the name it looks up goes unchecked
             if node.id == "__file__" and not isinstance(node.ctx, ast.Load):
                 return False  # what a start of "itself" names would be another file
             if node.id in alias and (not isinstance(node.ctx, ast.Load) or id(node) not in owners | allowed):
@@ -552,8 +561,10 @@ def _contained(tree) -> bool:
         elif isinstance(node, ast.Attribute) and id(node) not in allowed:
             if node.attr in _DYNAMIC or node.attr in _SHELLS or node.attr.startswith(_STARTS):
                 return False
-            if node.attr.startswith("__") and node.attr.endswith("__"):
-                return False  # `__globals__`, `__class__`, `__subclasses__`...: a way back to the builtins
+            if node.attr.startswith("_") and node.attr != "_exit" and not isinstance(node.ctx, ast.Store):
+                return False  # `__globals__`, `os._execvpe`, `sys._getframe`...: a way back to the builtins
+            if node.attr.startswith(_FRAMES):
+                return False  # a frame's globals (a traceback's, a signal handler's): the builtins again
             if node.attr in _SPAWN and isinstance(node.value, ast.Name) and alias.get(node.value.id) == "subprocess":
                 return False  # handed on, not called here: what it starts is unknown
             if node.attr in _IMPORT_PATH and not (isinstance(node.value, ast.Name)

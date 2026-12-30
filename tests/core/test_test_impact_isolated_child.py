@@ -313,6 +313,15 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import os, subprocess\nos.environ['PATH'] = '/project/bin'\nsubprocess.run(['ps'])\n", False),
     ("import os\nos.putenv('PATH', '/project/bin')\n", False),
     ("from os import environ\n", False),
+    ("import operator\n", False),
+    ("import functools\n", False),
+    ("import os, sys\nos._execvpe(sys.argv[1], [sys.argv[1]], {})\n", False),
+    ("from os import _execvpe\n", False),
+    ("import sys\nsys._getframe().f_globals\n", False),
+    ("import sys\ntry:\n    1/0\nexcept Exception:\n    sys.exc_info()[2].tb_frame\n", False),
+    ("import os\nx = {'__globals__': 1}\n", False),
+    ("import os\ng = getattr\ng(os, 'getpid')\n", False),
+    ("import os\nos._exit(0)\nclass C:\n    pass\nC._seen = 1\nif __name__ == '__main__':\n    pass\n", True),
     ("import os\nif hasattr(os, 'register_at_fork'):\n    os.register_at_fork(after_in_child=print)\n", True),
 ])
 def test_what_counts_as_a_self_contained_script(tmp_path, source, contained):
