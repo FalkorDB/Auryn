@@ -81,6 +81,9 @@ RUN_ALL = [
     ("poetry description and a dependency", POETRY, [('description = "A package"', 'description = "New"'),
                                                      ('requests = "^2"', 'requests = "^3"')]),
     ("poetry version", POETRY, [('version = "1.0.0"', 'version = "2.0.0"')]),
+    # a setting's type changed, which Python's == would miss (True == 1 == 1.0)
+    ("a bool turned int", PEP621 + "\n[tool.x]\nflag = true\n", [("flag = true", "flag = 1")]),
+    ("an int turned float", PEP621 + "\n[tool.x]\nlimit = 1\n", [("limit = 1", "limit = 1.0")]),
 ]
 
 
@@ -114,19 +117,49 @@ def test_selection_runs_nothing_for_metadata_and_everything_otherwise(graph, tmp
     (root / "tests").mkdir()
     (root / "tests" / "test_lib.py").write_text("from pkg.lib import area\n\n\ndef test_area():\n"
                                                 "    assert area(2, 2) == 4\n")
+    (root / "tests" / "test_meta.py").write_text("import tomllib\n\n\ndef test_summary():\n"
+                                                 "    with open('pyproject.toml', 'rb') as fh:\n"
+                                                 "        assert len(tomllib.load(fh)['project']['description']) < 512\n")
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
-    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_area": {"pkg/lib.py": {2}, "tests/test_lib.py": {5}}})
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_area": {"pkg/lib.py": {2}, "tests/test_lib.py": {5}},
+                                        "tests/test_meta.py::test_summary": {"tests/test_meta.py": {5}}})
+    def disk(p: str):
+        f = root / p
+        return f.read_text() if f.is_file() else None
+
     def sel(old: str, new: str):
-        return test_impact.select_tests(graph, {path: [(1, 1)]}, source_root={path: new}.get,
+        return test_impact.select_tests(graph, {path: [(1, 1)]}, source_root=lambda p: new if p == path else disk(p),
                                         old_root={path: old}.get)
 
+    # only the tests whose files name it, which may read its metadata
+    reader = ["tests/test_meta.py::test_summary"]
     meta = sel(PEP621, _edit(PEP621, *META_ONLY[0][2]))
-    assert (meta.tests, meta.run_all) == ({}, [])
+    assert (sorted(meta.tests), meta.run_all) == (reader, [])
     meta = sel(POETRY, _edit(POETRY, *META_ONLY[3][2]))
-    assert (meta.tests, meta.run_all) == ({}, [])
+    assert (sorted(meta.tests), meta.run_all) == (reader, [])
     before = test_impact.select_tests(graph, {path: [(1, 1)]})  # (no sides to compare: as before this rule)
     assert before.run_all == [path]  # (pkg/ holds no test: the climb reaches the root)
     for new in (_edit(PEP621, *RUN_ALL[0][2]), _edit(PEP621, *RUN_ALL[1][2]),
                 PEP621.replace('version = "1.0.0"', 'version = 1.0.0"')):
         got = sel(PEP621, new)
         assert (sorted(got.tests), got.run_all) == (sorted(before.tests), before.run_all)
+
+
+def test_a_pyproject_in_test_data_selects_as_before(graph, tmp_path):
+    """A pyproject.toml under a test-data folder is a fixture a test may read whole: a metadata-only
+    edit to it selects what any change to it did (its folder's tests), not nothing."""
+    root = tmp_path / "proj"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    (root / "pkg" / "lib.py").write_text("def area(w, h):\n    return w * h\n")
+    (root / "tests" / "data").mkdir(parents=True)
+    (root / "tests" / "test_lib.py").write_text("from pkg.lib import area\n\n\ndef test_area():\n"
+                                                "    assert area(2, 2) == 4\n")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_area": {"pkg/lib.py": {2}, "tests/test_lib.py": {5}}})
+    path = "tests/data/pyproject.toml"
+    new = _edit(PEP621, *META_ONLY[0][2])
+    got = test_impact.select_tests(graph, {path: [(1, 1)]}, source_root={path: new}.get, old_root={path: PEP621}.get)
+    before = test_impact.select_tests(graph, {path: [(1, 1)]})
+    assert (sorted(got.tests), got.run_all) == (sorted(before.tests), before.run_all)
+    assert got.tests or got.run_all

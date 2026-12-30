@@ -5231,7 +5231,19 @@ def pyproject_metadata_only(old: str | None, new: str | None) -> bool:
     if old is None or new is None:
         return False
     before, after = _without_metadata(old), _without_metadata(new)
-    return before is not None and after is not None and before == after
+    return before is not None and after is not None and _same_toml(before, after)
+
+
+def _same_toml(a, b) -> bool:
+    """Two parsed TOML values equal in value and in type, recursively: `1`, `true` and `1.0` differ
+    (Python's `==` says they don't), and so do a table and an inline table's keys in another order."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, dict):
+        return a.keys() == b.keys() and all(_same_toml(a[k], b[k]) for k in a)
+    if isinstance(a, list):
+        return len(a) == len(b) and all(_same_toml(x, y) for x, y in zip(a, b))
+    return a == b
 
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
@@ -5884,10 +5896,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         select_naming(path, f"names {path}, which no test runs", f"run code naming {path}, which no test runs",
                       any_language=True)  # (any language's tests may read a file, of any language)
 
-    def select_naming(path: str, why: str, why_reader: str, any_language: bool = False) -> None:
+    def select_naming(path: str, why: str, why_reader: str, any_language: bool = False, readers: bool = True) -> None:
         """The tests whose files name `path` (by its file name), with those below a conftest naming
-        it, and the tests running code of a file that names it: what may read it as data. Python's
-        files only, or with `any_language` every test file and every file of code."""
+        it, and (with `readers`) the tests running code of a file that names it: what may read it as
+        data. Python's files only, or with `any_language` every test file and every file of code."""
         test_files_of()
         wanted = (lambda f: True) if any_language else (lambda f: f.endswith(".py"))  # noqa: E731
         named_in = [f for f in test_texts if wanted(f)]
@@ -5898,6 +5910,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                              if any(not d or p.startswith(d + "/") for d in below)}
         sel.add([r for r in dict.fromkeys(_tests_in_files(graph, spans, files, listed, project))
                  if live(r) and _runnable(r, listed)], why)
+        if not readers:
+            return
         # ...and the tests running code of a file that names it: a helper may read it for them
         # (`reader.read()` opening `schema.py`), and their own files never name it -- in a function,
         # or in its module-level code (`TEXT = open("release.yml").read()`)
@@ -6403,8 +6417,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
     for path, ranges in changed.items():
         if (posixpath.basename(path) == "pyproject.toml" and old_root is not None
+                and not any(d.lower() in _DATA_DIRS for d in path.split("/")[:-1])  # (test data: as before)
                 and pyproject_metadata_only(_read(old_root, path), _read(source_root, path))):
-            continue  # its description, classifiers, urls...: what an index shows, as documentation
+            # its description, classifiers, urls...: what an index shows, as documentation -- but for
+            # the tests whose files name it, which may read it (a check that each summary fits PyPI)
+            select_naming(path, f"names {path}, whose metadata changed", "", any_language=True, readers=False)
+            continue
         if BUILD_CONSTRAINTS in ranges:  # a Go file now compiled, or no longer: its package's tests
             pkg = os.path.dirname(path) or "."
             for tids in _marked(graph, project):
