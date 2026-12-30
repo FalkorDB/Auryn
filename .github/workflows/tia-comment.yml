@@ -27,4 +27,4 @@ jobs:
       actions: read          # to download the run's artifact
       pull-requests: write   # to post the comment
     steps:
-      - uses: FalkorDB/auryn-test-impact/comment@08a161a17f3c18303771403d185eb41caa44b826  # v1.16.6
+      - uses: FalkorDB/auryn-test-impact/comment@be9a4c5c3b1f600dfb6a45fcb37e19a46943343a  # v1.16.7
