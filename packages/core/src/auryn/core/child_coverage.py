@@ -563,7 +563,7 @@ def _contained(tree) -> bool:
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value != "__main__" \
                 and "__" in node.value and id(node) not in docs:
             return False  # a dunder name in a string: what attrgetter, a format field... reach it by
-        if isinstance(node, ast.Match):
+        if isinstance(node, getattr(ast, "Match", ())):  # (none before Python 3.10)
             return False  # a class pattern looks attributes up by name (`case F(__globals__=g)`)
         if isinstance(node, ast.Call) and (any(isinstance(x, ast.Starred) for x in node.args)
                                            or any(k.arg is None for k in node.keywords)):
@@ -723,7 +723,7 @@ def _self_contained(path):
         import ast
         if _contained(ast.parse(source)):
             lines = max(1, len(source.splitlines()))  # \n, \r\n or a lone \r, as Python reads it
-    except (SyntaxError, ValueError, RecursionError, MemoryError):
+    except Exception:  # anything this can't read through is a no
         lines = None
     _scripts[key] = lines
     return lines
@@ -835,14 +835,14 @@ def _popen_started(args, a, kw):
 
 
 def _may_write(script, kw) -> bool:
-    """Whether the child may write its own script through a descriptor it is handed: its output
-    (the file it prints to may be the script, opened for writing), or any other it inherits
+    """Whether the child may write its own script through a descriptor it is handed: its input or
+    output (the file may be the script, opened for writing), or any other it inherits
     (`pass_fds`, `close_fds=False`). Any doubt is a yes."""
     if kw.get("pass_fds") or kw.get("close_fds", True) is not True:
         return True
     try:
         mine = os.stat(script)
-        for default, given in ((1, kw.get("stdout")), (2, kw.get("stderr"))):
+        for default, given in ((0, kw.get("stdin")), (1, kw.get("stdout")), (2, kw.get("stderr"))):
             fd = default if given is None else given if isinstance(given, int) else given.fileno()
             if fd >= 0:
                 st = os.fstat(fd)
@@ -872,7 +872,10 @@ def _wrap_starts():
     def __init__(self, args, *a, **kw):
         orig_init(self, args, *a, **kw)
         if CFG in os.environ and os.environ.get(CTX):
-            _popen_started(args, a, kw)
+            try:
+                _popen_started(args, a, kw)
+            except Exception:  # the child runs already: never fail its start, count it
+                _count()
     start._auryn = __init__._auryn = True
     process.BaseProcess.start = start
     subprocess.Popen.__init__ = __init__

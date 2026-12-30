@@ -478,8 +478,9 @@ def test_a_child_that_may_write_its_own_script_stays_counted(tmp_path, monkeypat
     with open(script, "r+") as own:
         child_coverage._popen_started(argv, (), {"stdout": own})
         child_coverage._popen_started(argv, (), {"stderr": own.fileno()})
+        child_coverage._popen_started(argv, (), {"stdin": own})
     child_coverage._popen_started(argv, (), {"pass_fds": (3,)})
     child_coverage._popen_started(argv, (), {"close_fds": False})
     child_coverage._popen_started(argv, (), {"stdout": -3, "stderr": -3})
-    assert seen == ["lost", "lost", "lost", "lost", "credited"], seen
+    assert seen == ["lost", "lost", "lost", "lost", "lost", "credited"], seen
 
