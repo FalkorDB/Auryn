@@ -146,12 +146,12 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@08a161a17f3c18303771403d185eb41caa44b826  # v1.16.6
+        uses: FalkorDB/auryn-test-impact@be9a4c5c3b1f600dfb6a45fcb37e19a46943343a  # v1.16.7
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         with:
-          auryn-version: 1.15.5  # bumped deliberately, with the plugin's pin
+          auryn-version: 1.15.6  # bumped deliberately, with the plugin's pin
           # a push to main changing only CI, lockfiles or manifests (no code needing every test)
           # re-records the tests the rest of it selects; the scheduled run records every test
           full-recording: code
@@ -411,7 +411,7 @@ jobs:
       actions: read     # list this run's jobs
       id-token: write   # telemetry: an OIDC token proves the repository and run
     steps:
-      - uses: FalkorDB/auryn-test-impact/report@08a161a17f3c18303771403d185eb41caa44b826  # v1.16.6
+      - uses: FalkorDB/auryn-test-impact/report@be9a4c5c3b1f600dfb6a45fcb37e19a46943343a  # v1.16.7
         continue-on-error: true
         with:
           telemetry: dashboard
