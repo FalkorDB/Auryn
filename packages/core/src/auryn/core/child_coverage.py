@@ -526,6 +526,8 @@ def _contained(tree) -> bool:
             return False  # a parameter shadowing a module, or the file a start of "itself" names
         if isinstance(node, (ast.Global, ast.Nonlocal)) and "__file__" in node.names:
             return False
+        if "__file__" in (getattr(node, "name", None), getattr(node, "asname", None), getattr(node, "rest", None)):
+            return False  # `def`/`class`/`except ... as`/`import ... as`/a `match` capture binding it
         if isinstance(node, ast.Name):
             if node.id in _DYNAMIC:
                 return False
@@ -693,6 +695,21 @@ def _wrap_pools():
         pool.Pool._guarded_task_generation = _guarded_task_generation
 
 
+def _popen_started(args, a, kw):
+    """A child `Popen(args, *a, **kw)` started under a test's context: credited or counted."""
+    executable = kw.get("executable", a[1] if len(a) > 1 else None)
+    # Popen's options after `executable` by position: shell, cwd and env among them
+    shell = kw.get("shell", a[7] if len(a) > 7 else False)
+    cwd, env = kw.get("cwd", a[8] if len(a) > 8 else None), kw.get("env", a[9] if len(a) > 9 else None)
+    if is_python(args, executable, cwd, env, shell):
+        # a child that can run only its own script: that script, credited whole, instead of a child
+        # whose coverage is lost (the test then runs on every change); an option past `executable`
+        # given by position, which the credit would have to read right, is not worth the doubt
+        script = None if len(a) > 2 else isolated_script(args, executable, cwd, shell)
+        if script is None or not _credit(os.environ[CTX], script):
+            _count()
+
+
 def _wrap_starts():
     import subprocess
     from multiprocessing import process
@@ -712,13 +729,7 @@ def _wrap_starts():
     def __init__(self, args, *a, **kw):
         orig_init(self, args, *a, **kw)
         if CFG in os.environ and os.environ.get(CTX):
-            executable = kw.get("executable", a[1] if len(a) > 1 else None)
-            if is_python(args, executable, kw.get("cwd"), kw.get("env"), kw.get("shell", False)):
-                # a child that can run only its own script: that script, credited whole, instead of
-                # a child whose coverage is lost (the test then runs on every change)
-                script = isolated_script(args, executable, kw.get("cwd"), kw.get("shell", False))
-                if script is None or not _credit(os.environ[CTX], script):
-                    _count()
+            _popen_started(args, a, kw)
     start._auryn = __init__._auryn = True
     process.BaseProcess.start = start
     subprocess.Popen.__init__ = __init__

@@ -8,6 +8,7 @@ pytest runs in a temp project."""
 from __future__ import annotations
 
 import json
+import os
 import sys
 import textwrap
 
@@ -280,6 +281,14 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import subprocess, sys\n__file__ = sys.argv[1]\nsubprocess.run([sys.executable, '-I', '-S', __file__])\n", False),
     ("import subprocess, sys\ndef f(__file__):\n    subprocess.run([sys.executable, '-I', '-S', __file__])\n", False),
     ("import subprocess, sys\ndef f():\n    global __file__\n", False),
+    ("import sys\ndef __file__():\n    pass\n", False),
+    ("import sys\nclass __file__:\n    pass\n", False),
+    ("import sys\ntry:\n    pass\nexcept OSError as __file__:\n    pass\n", False),
+    ("from os import path as __file__\n", False),
+    ("import sys\nmatch sys.argv:\n    case [_, __file__]:\n        pass\n", False),
+    ("import sys\nmatch {}:\n    case {**__file__}:\n        pass\n", False),
+    ("import sys\ndel __file__\n", False),
+    ("import sys\nfor __file__ in sys.argv:\n    pass\n", False),
     ("import os\nif hasattr(os, 'register_at_fork'):\n    os.register_at_fork(after_in_child=print)\n", True),
 ])
 def test_what_counts_as_a_self_contained_script(tmp_path, source, contained):
@@ -336,3 +345,20 @@ def test_a_constant_every_tests_fixture_child_reads_runs_every_test(monkeypatch,
     assert res.exit_code == 0, res.output
     sel = json.loads(res.stdout)
     assert sel["run_all"] or {T + "test_reads", T + "test_starts_its_own"} <= set(sel["tests"]), sel
+
+
+def test_an_option_popen_takes_by_position_is_read_as_such(tmp_path, monkeypatch):
+    # `Popen(args, bufsize, executable, ..., cwd)`: a positional cwd (or anything past `executable`)
+    # gives the child a directory the credit could not know -- counted, not credited
+    script = tmp_path / "w.py"
+    script.write_text("import os\n")
+    seen = []
+    monkeypatch.setattr(child_coverage, "_credit", lambda ctx, s: seen.append(s) or True)
+    monkeypatch.setattr(child_coverage, "_count", lambda: seen.append("lost"))
+    monkeypatch.setenv(child_coverage.CFG, "x")
+    monkeypatch.setenv(child_coverage.CTX, "t")
+    child_coverage._popen_started([sys.executable, "-I", "-S", str(script)], (), {})
+    child_coverage._popen_started([sys.executable, "-I", "-S", "w.py"],
+                                  (-1, None, None, None, None, None, True, False, str(tmp_path)), {})
+    assert seen[0][0] == os.path.realpath(script) and seen[1:] == ["lost"], seen
+
