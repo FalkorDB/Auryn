@@ -5196,6 +5196,44 @@ def _build_time_changes(changed, source_root, repo: str | None, sides) -> dict[s
     return out
 
 
+# A pyproject.toml's descriptive metadata: what a package index shows, never what is installed, run or
+# configured (PEP 621's `[project]` keys, and Poetry's own under `[tool.poetry]`). A change to these
+# alone changes no test's outcome, as a change to documentation doesn't.
+_PROJECT_METADATA = frozenset({"description", "readme", "keywords", "classifiers", "authors", "maintainers",
+                               "license", "license-files", "urls"})
+_POETRY_METADATA = frozenset({"description", "readme", "keywords", "classifiers", "authors", "maintainers",
+                              "license", "homepage", "repository", "documentation", "urls"})
+
+
+def _without_metadata(text: str) -> dict | None:
+    """The pyproject.toml's tables less their descriptive metadata (`_PROJECT_METADATA`,
+    `_POETRY_METADATA`); None when it doesn't parse."""
+    import tomllib
+
+    try:
+        data = tomllib.loads(text)
+    except (tomllib.TOMLDecodeError, ValueError):
+        return None
+    project = data.get("project")
+    if isinstance(project, dict):
+        data["project"] = {k: v for k, v in project.items() if k not in _PROJECT_METADATA}
+    poetry = data.get("tool", {}).get("poetry") if isinstance(data.get("tool"), dict) else None
+    if isinstance(poetry, dict):
+        data["tool"]["poetry"] = {k: v for k, v in poetry.items() if k not in _POETRY_METADATA}
+    return data
+
+
+def pyproject_metadata_only(old: str | None, new: str | None) -> bool:
+    """Whether a pyproject.toml changed only in its descriptive metadata (description, classifiers,
+    authors, urls...), both sides parsed as TOML: then it changes no test's outcome. Not when either
+    side is missing (added, deleted, moved) or doesn't parse, nor for any other key -- a version, a
+    dependency, an entry point, `requires-python`, `[build-system]`, any other `[tool.*]` table."""
+    if old is None or new is None:
+        return False
+    before, after = _without_metadata(old), _without_metadata(new)
+    return before is not None and after is not None and before == after
+
+
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
                  test_list: Iterable[str] | None = None, project: str | None = None, old_root=None,
                  declared_tests: Iterable[str] = (), test_patterns: Iterable[str] = (),
@@ -6364,6 +6402,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         sel.run_all.append(f"{path} ({why})")
 
     for path, ranges in changed.items():
+        if (posixpath.basename(path) == "pyproject.toml" and old_root is not None
+                and pyproject_metadata_only(_read(old_root, path), _read(source_root, path))):
+            continue  # its description, classifiers, urls...: what an index shows, as documentation
         if BUILD_CONSTRAINTS in ranges:  # a Go file now compiled, or no longer: its package's tests
             pkg = os.path.dirname(path) or "."
             for tids in _marked(graph, project):

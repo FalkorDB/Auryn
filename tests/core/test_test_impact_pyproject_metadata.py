@@ -1,0 +1,132 @@
+"""A pyproject.toml change touching only descriptive metadata (`[project]`'s description, readme,
+keywords, classifiers, authors, maintainers, license, urls, and Poetry's equivalents) runs no test, as a
+documentation change doesn't; anything else in it still runs every test. Both sides are parsed as TOML
+and compared with those keys removed, not diffed by line."""
+
+from __future__ import annotations
+
+import pytest
+
+from auryn.core import ingest, test_impact
+from auryn.core.graph_client import GraphWriter
+
+PEP621 = """\
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "pkg"
+version = "1.0.0"
+description = "A package"
+requires-python = ">=3.10"
+dependencies = ["requests>=2"]
+classifiers = ["Programming Language :: Python :: 3"]
+
+[project.urls]
+Homepage = "https://example.com"
+
+[project.scripts]
+pkg = "pkg.cli:main"
+
+[tool.pytest.ini_options]
+addopts = "-q"
+"""
+
+POETRY = """\
+[tool.poetry]
+name = "pkg"
+version = "1.0.0"
+description = "A package"
+authors = ["A <a@example.com>"]
+homepage = "https://example.com"
+
+[tool.poetry.dependencies]
+python = "^3.10"
+requests = "^2"
+"""
+
+
+def _edit(text: str, *pairs: tuple[str, str]) -> str:
+    for old, new in pairs:
+        assert old in text, old
+        text = text.replace(old, new, 1)
+    return text
+
+
+META_ONLY = [
+    ("description", PEP621, [('description = "A package"', 'description = "A better package"')]),
+    ("classifiers and urls", PEP621, [('classifiers = ["Programming Language :: Python :: 3"]',
+                                       'classifiers = ["Programming Language :: Python :: 3", "Typing :: Typed"]'),
+                                      ('Homepage = "https://example.com"', 'Homepage = "https://example.org"\n'
+                                                                           'Issues = "https://example.org/issues"')]),
+    ("keywords, authors, license added", PEP621, [('description = "A package"',
+                                                   'description = "A package"\nkeywords = ["x"]\n'
+                                                   'authors = [{name = "A"}]\nlicense = "MIT"')]),
+    ("poetry description and homepage", POETRY, [('description = "A package"', 'description = "Another"'),
+                                                 ('homepage = "https://example.com"', 'homepage = "https://x.org"')]),
+]
+
+RUN_ALL = [
+    ("description and a dependency", PEP621, [('description = "A package"', 'description = "New"'),
+                                              ('"requests>=2"', '"requests>=2", "rich"')]),
+    ("description and pytest's options", PEP621, [('description = "A package"', 'description = "New"'),
+                                                  ('addopts = "-q"', 'addopts = "-q -x"')]),
+    ("version", PEP621, [('version = "1.0.0"', 'version = "1.0.1"')]),
+    ("requires-python", PEP621, [('">=3.10"', '">=3.11"')]),
+    ("an entry point", PEP621, [('pkg = "pkg.cli:main"', 'pkg = "pkg.cli:run"')]),
+    ("the build system", PEP621, [('"hatchling"]', '"hatchling>=1.20"]')]),
+    ("the name", PEP621, [('name = "pkg"', 'name = "pkg2"')]),
+    ("dynamic", PEP621, [('version = "1.0.0"', 'dynamic = ["version"]')]),
+    ("poetry description and a dependency", POETRY, [('description = "A package"', 'description = "New"'),
+                                                     ('requests = "^2"', 'requests = "^3"')]),
+    ("poetry version", POETRY, [('version = "1.0.0"', 'version = "2.0.0"')]),
+]
+
+
+@pytest.mark.parametrize("why, base, pairs", META_ONLY, ids=[c[0] for c in META_ONLY])
+def test_a_metadata_only_edit_changes_nothing(why, base, pairs):
+    assert test_impact.pyproject_metadata_only(base, _edit(base, *pairs))
+
+
+@pytest.mark.parametrize("why, base, pairs", RUN_ALL, ids=[c[0] for c in RUN_ALL])
+def test_any_other_edit_is_not_metadata_only(why, base, pairs):
+    assert not test_impact.pyproject_metadata_only(base, _edit(base, *pairs))
+
+
+def test_an_unparsable_or_missing_side_is_not_metadata_only():
+    broken = PEP621.replace('description = "A package"', 'description = "unterminated')
+    assert not test_impact.pyproject_metadata_only(PEP621, broken)
+    assert not test_impact.pyproject_metadata_only(broken, PEP621)
+    assert not test_impact.pyproject_metadata_only(None, PEP621)  # added (or moved here)
+    assert not test_impact.pyproject_metadata_only(PEP621, None)  # deleted
+
+
+@pytest.mark.parametrize("path", ["pyproject.toml", "pkg/pyproject.toml"])
+def test_selection_runs_nothing_for_metadata_and_everything_otherwise(graph, tmp_path, path):
+    """End to end through select_tests, at the root and in a package's folder: a metadata-only edit
+    selects nothing; with a dependency too, or TOML that doesn't parse, the file selects as before
+    (every test, here)."""
+    root = tmp_path / "proj"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    (root / "pkg" / "lib.py").write_text("def area(w, h):\n    return w * h\n")
+    (root / "tests").mkdir()
+    (root / "tests" / "test_lib.py").write_text("from pkg.lib import area\n\n\ndef test_area():\n"
+                                                "    assert area(2, 2) == 4\n")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_area": {"pkg/lib.py": {2}, "tests/test_lib.py": {5}}})
+    def sel(old: str, new: str):
+        return test_impact.select_tests(graph, {path: [(1, 1)]}, source_root={path: new}.get,
+                                        old_root={path: old}.get)
+
+    meta = sel(PEP621, _edit(PEP621, *META_ONLY[0][2]))
+    assert (meta.tests, meta.run_all) == ({}, [])
+    meta = sel(POETRY, _edit(POETRY, *META_ONLY[3][2]))
+    assert (meta.tests, meta.run_all) == ({}, [])
+    before = test_impact.select_tests(graph, {path: [(1, 1)]})  # (no sides to compare: as before this rule)
+    assert before.run_all == [path]  # (pkg/ holds no test: the climb reaches the root)
+    for new in (_edit(PEP621, *RUN_ALL[0][2]), _edit(PEP621, *RUN_ALL[1][2]),
+                PEP621.replace('version = "1.0.0"', 'version = 1.0.0"')):
+        got = sel(PEP621, new)
+        assert (sorted(got.tests), got.run_all) == (sorted(before.tests), before.run_all)
