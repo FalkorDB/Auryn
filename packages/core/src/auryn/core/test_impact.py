@@ -5969,6 +5969,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # function changed too: else the import is load-time code, below, which selects them all)
         for s in import_readers(path, file_spans) if file_changed else ():
             changed_spans[s.id] = s
+        if ranges and import_names(path) is None:
+            # what a changed import binds isn't known (a star import): load-time code, wherever the
+            # diff puts the change -- a deleted first line is on the function or blank line below it
+            at_load(path, file_spans, f"{path}: a changed import binds what no one knows")
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
             # its own tests: a test module importing it found it loaded, so coverage can't show it

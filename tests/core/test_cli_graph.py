@@ -1507,3 +1507,30 @@ def test_tests_for_takes_a_change_to_a_file_whose_name_is_not_utf8(monkeypatch, 
         assert out["tests"] == {"tests/caf\udce9.tcl": ["new test file (tests/*.tcl)"]}, (quote_path, out)
         assert tests_for(cafe).stdout_bytes == b"tests/caf\xe9.tcl\n"  # the runner's list: the name's own bytes
         selected({b"src/na\xefve.py": b"def f():\n    return 1\n"})  # not a test: still an answer
+
+
+@pytest.mark.parametrize("gap", ["", "\n\n"])
+@pytest.mark.parametrize("synced", [False, True])
+def test_tests_for_a_deleted_first_line_star_import(monkeypatch, graph, tmp_path, synced, gap):
+    """lib.py's first line, a star import, is deleted: the diff puts the change on the new first
+    line -- a's header, or a blank line -- but what the import bound is unknown, so every function
+    may read it: load-time code, the tests running any of the file's functions (b, which reads sep)."""
+    root = tmp_path / "r"
+    (root / "tests").mkdir(parents=True)
+    bodies = [("a", "    return x\n"), ("b", "    return sep + x\n")]
+    (root / "lib.py").write_text("from os import *\n" + gap + _lib(*bodies))
+    (root / "tests" / "test_lib.py").write_text("from lib import *\n\n\n" + "\n\n".join(
+        f"def test_{n}():\n    assert {n}('') is not None\n" for n in "ab"))
+    repo = _repo(root)
+    _commit_all(repo, "recorded")
+    _sync(graph, root)
+    first = 2 + len(gap)  # a's header
+    test_impact.ingest_coverage(graph, {f"tests/test_lib.py::test_{n}": {"lib.py": {first + 4 * i + 1}}
+                                         for i, n in enumerate("ab")}, complete=True)
+    cli._advance_coverage_commit(graph, root, None)
+    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+    (root / "lib.py").write_text(gap + _lib(*bodies))
+    if synced:
+        _commit_all(repo, "drop the star import")
+        _sync(graph, root)
+    assert _tests_for(root)[0] == {"a", "b"}
