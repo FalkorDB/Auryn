@@ -567,25 +567,8 @@ def _contained(tree) -> bool:
                 return False  # what a start of "itself" names would be another file
             if node.id in alias and (not isinstance(node.ctx, ast.Load) or id(node) not in owners | allowed):
                 return False  # a module bound or handed on under another name: what it reaches is unknown
-        elif isinstance(node, ast.Attribute) and not _plain_member(node, alias):
-            return False  # a module reached through another (`os.sys`, `dataclasses.inspect`)
-        if isinstance(node, ast.Attribute) and id(node) not in allowed:
-            if node.attr in _DYNAMIC or node.attr in _SHELLS or node.attr.startswith(_STARTS):
-                return False
-            if node.attr.startswith("_") and node.attr != "_exit" and not isinstance(node.ctx, ast.Store):
-                return False  # `__globals__`, `os._execvpe`, `sys._getframe`...: a way back to the builtins
-            if node.attr in _WRITES or (node.attr == "open" and isinstance(node.value, ast.Name)
-                                         and alias.get(node.value.id) == "os"):
-                return False  # a file written (`os.open` gives a descriptor to write)
-            if isinstance(node.value, ast.Name) and alias.get(node.value.id) == "shutil" and node.attr != "rmtree":
-                return False  # of shutil only rmtree: the rest copies, moves or unpacks files
-            if node.attr.startswith(_FRAMES):
-                return False  # a frame's globals (a traceback's, a signal handler's): the builtins again
-            if node.attr in _SPAWN and isinstance(node.value, ast.Name) and alias.get(node.value.id) == "subprocess":
-                return False  # handed on, not called here: what it starts is unknown
-            if node.attr in _IMPORT_PATH and not (isinstance(node.value, ast.Name)
-                                                  and alias.get(node.value.id) == "os" and node.attr == "path"):
-                return False  # sys.path (under any name), not os.path
+        elif isinstance(node, ast.Attribute) and id(node) not in allowed and not _attribute_ok(node, alias):
+            return False
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "open":
             mode = node.args[1] if len(node.args) > 1 else next((k.value for k in node.keywords if k.arg == "mode"), None)
             if len(node.args) > 2 or any(k.arg not in ("mode", "encoding", "errors") for k in node.keywords) or not (
@@ -596,12 +579,35 @@ def _contained(tree) -> bool:
                 "getattr", "setattr", "delattr", "hasattr"):
             if len(node.args) < 2 or not isinstance(node.args[1], ast.Constant):
                 return False
-            name = str(node.args[1].value)
-            if not _plain_member(ast.Attribute(value=node.args[0], attr=name, ctx=ast.Load()), alias):
-                return False  # `getattr(os, "sys")`: a module reached through another
-            if name in _DYNAMIC | _SHELLS | _IMPORT_PATH | _SPAWN | _WRITES or name.startswith(_STARTS) \
-                    or (name.startswith("_") and name != "_exit") or name.startswith(_FRAMES):
+            # an attribute by its name: checked as the attribute written out, and as read (no
+            # setattr of a private name standing in for a store)
+            if not _attribute_ok(ast.Attribute(value=node.args[0], attr=str(node.args[1].value), ctx=ast.Load()),
+                                 alias):
                 return False
+    return True
+
+
+def _attribute_ok(node, alias) -> bool:
+    """Whether `node` (an `ast.Attribute`: written out, or getattr's by its literal name) is one a
+    self-contained script may use: see `_contained`."""
+    import ast
+    attr, module = node.attr, alias.get(node.value.id) if isinstance(node.value, ast.Name) else None
+    if not _plain_member(node, alias):
+        return False  # a module reached through another (`os.sys`, `dataclasses.inspect`)
+    if attr in _DYNAMIC or attr in _SHELLS or attr.startswith(_STARTS):
+        return False
+    if attr.startswith("_") and attr != "_exit" and not isinstance(node.ctx, ast.Store):
+        return False  # `__globals__`, `os._execvpe`, `sys._getframe`...: a way back to the builtins
+    if attr in _WRITES or (attr == "open" and module == "os"):
+        return False  # a file written (`os.open` gives a descriptor to write)
+    if module == "shutil" and attr != "rmtree":
+        return False  # of shutil only rmtree: the rest copies, moves or unpacks files
+    if attr.startswith(_FRAMES):
+        return False  # a frame's globals (a traceback's, a signal handler's): the builtins again
+    if attr in _SPAWN and module == "subprocess":
+        return False  # handed on, not called here: what it starts is unknown
+    if attr in _IMPORT_PATH and not (module == "os" and attr == "path"):
+        return False  # sys.path (under any name), not os.path
     return True
 
 
