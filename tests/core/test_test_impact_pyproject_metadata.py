@@ -101,6 +101,17 @@ def test_any_other_edit_is_not_metadata_only(why, base, pairs):
     assert not test_impact.pyproject_metadata_only(base, _edit(base, *pairs))
 
 
+def test_dist_names_and_metadata_readers():
+    assert test_impact.pyproject_dist_names(PEP621) == {"pkg"}
+    assert test_impact.pyproject_dist_names('[project]\nname = "My.Pkg_x"\n') == {"My.Pkg_x", "my-pkg-x", "my_pkg_x"}
+    assert test_impact.pyproject_dist_names("not toml [") == set()
+    reads = test_impact._reads_dist_metadata
+    assert reads("import importlib.metadata as im\nim.version('my-pkg-x')", {"my-pkg-x"})
+    assert reads("import pkg_resources\npkg_resources.get_distribution('My_Pkg_X')", {"my_pkg_x"})
+    assert not reads("from importlib.metadata import version\nversion('other')", {"my-pkg-x"})
+    assert not reads("print('my-pkg-x')", {"my-pkg-x"})
+
+
 def test_a_table_nested_deeper_than_recursion_compares():
     deep = "[tool." + ".".join(f"t{i}" for i in range(990)) + "]\nx = 1\n"  # (tomllib's own cap: 1,000 parts)
     assert test_impact.pyproject_metadata_only(PEP621 + deep, _edit(PEP621, *META_ONLY[0][2]) + deep)
@@ -126,9 +137,9 @@ def test_a_document_tomllib_refuses_as_too_deep_is_unparsable(monkeypatch):
 
 
 @pytest.mark.parametrize("path", ["pyproject.toml", "pkg/pyproject.toml"])
-def test_selection_runs_nothing_for_metadata_and_everything_otherwise(graph, tmp_path, path):
+def test_selection_for_metadata_is_its_readers_and_everything_otherwise(graph, tmp_path, path):
     """End to end through select_tests, at the root and in a package's folder: a metadata-only edit
-    selects nothing; with a dependency too, or TOML that doesn't parse, the file selects as before
+    selects only what may read the metadata (from the file, or installed); with a dependency too, or TOML that doesn't parse, the file selects as before
     (every test, here)."""
     root = tmp_path / "proj"
     (root / "pkg").mkdir(parents=True)
@@ -143,6 +154,13 @@ def test_selection_runs_nothing_for_metadata_and_everything_otherwise(graph, tmp
                                           "        return tomllib.load(fh)['project']['description']\n")
     (root / "tests" / "test_helper.py").write_text("from pkg.meta import summary\n\n\ndef test_helper():\n"
                                                    "    assert summary()\n")
+    # a test reading the installed metadata, by the distribution's name, and code doing so for another
+    (root / "tests" / "test_installed.py").write_text("from importlib.metadata import metadata\n\n\n"
+                                                      "def test_installed():\n    assert metadata('pkg')['Summary']\n")
+    (root / "pkg" / "about.py").write_text("import importlib.metadata\n\n\ndef about():\n"
+                                           "    return importlib.metadata.metadata('pkg')['Summary']\n")
+    (root / "tests" / "test_about.py").write_text("from pkg.about import about\n\n\ndef test_about():\n"
+                                                  "    assert about()\n")
     (root / "tests" / "test_meta.py").write_text("import tomllib\n\n\ndef test_summary():\n"
                                                  "    with open('pyproject.toml', 'rb') as fh:\n"
                                                  "        assert len(tomllib.load(fh)['project']['description']) < 512\n")
@@ -150,7 +168,10 @@ def test_selection_runs_nothing_for_metadata_and_everything_otherwise(graph, tmp
     test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_area": {"pkg/lib.py": {2}, "tests/test_lib.py": {5}},
                                         "tests/test_meta.py::test_summary": {"tests/test_meta.py": {5}},
                                         "tests/test_helper.py::test_helper": {"pkg/meta.py": {5, 6},
-                                                                              "tests/test_helper.py": {5}}})
+                                                                              "tests/test_helper.py": {5}},
+                                        "tests/test_installed.py::test_installed": {"tests/test_installed.py": {5}},
+                                        "tests/test_about.py::test_about": {"pkg/about.py": {5},
+                                                                            "tests/test_about.py": {5}}})
     def disk(p: str):
         f = root / p
         return f.read_text() if f.is_file() else None
@@ -160,11 +181,15 @@ def test_selection_runs_nothing_for_metadata_and_everything_otherwise(graph, tmp
                                         old_root={path: old}.get)
 
     # only what may read its metadata: the tests whose files name it, and those running code naming it
-    reader = ["tests/test_helper.py::test_helper", "tests/test_meta.py::test_summary"]
+    reader = ["tests/test_about.py::test_about", "tests/test_helper.py::test_helper",
+              "tests/test_installed.py::test_installed", "tests/test_meta.py::test_summary"]
     meta = sel(PEP621, _edit(PEP621, *META_ONLY[0][2]))
     assert (sorted(meta.tests), meta.run_all) == (reader, [])
     meta = sel(POETRY, _edit(POETRY, *META_ONLY[3][2]))
     assert (sorted(meta.tests), meta.run_all) == (reader, [])
+    other = sel(PEP621.replace('name = "pkg"', 'name = "other"'),  # (another distribution's metadata)
+                _edit(PEP621, *META_ONLY[0][2]).replace('name = "pkg"', 'name = "other"'))
+    assert sorted(other.tests) == ["tests/test_helper.py::test_helper", "tests/test_meta.py::test_summary"]
     before = test_impact.select_tests(graph, {path: [(1, 1)]})  # (no sides to compare: as before this rule)
     assert before.run_all == [path]  # (pkg/ holds no test: the climb reaches the root)
     for new in (_edit(PEP621, *RUN_ALL[0][2]), _edit(PEP621, *RUN_ALL[1][2]),

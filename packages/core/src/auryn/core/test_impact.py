@@ -5196,9 +5196,10 @@ def _build_time_changes(changed, source_root, repo: str | None, sides) -> dict[s
     return out
 
 
-# A pyproject.toml's descriptive metadata: what a package index shows, never what is installed, run or
-# configured (PEP 621's `[project]` keys, and Poetry's own under `[tool.poetry]`). A change to these
-# alone changes no test's outcome, as a change to documentation doesn't.
+# A pyproject.toml's descriptive metadata: what a package index shows, not what is run or configured
+# (PEP 621's `[project]` keys, and Poetry's own under `[tool.poetry]`). A change to these alone changes
+# no test's outcome, as a change to documentation doesn't -- but for a test reading them: from the file,
+# or installed (the distribution's `Summary`, `Classifier`s...).
 _PROJECT_METADATA = frozenset({"description", "readme", "keywords", "classifiers", "authors", "maintainers",
                                "license", "license-files", "urls"})
 _POETRY_METADATA = frozenset({"description", "readme", "keywords", "classifiers", "authors", "maintainers",
@@ -5221,6 +5222,38 @@ def _without_metadata(text: str) -> dict | None:
     if isinstance(poetry, dict):
         data["tool"]["poetry"] = {k: v for k, v in poetry.items() if k not in _POETRY_METADATA}
     return data
+
+
+_METADATA_API = re.compile(r"\bimportlib[._]metadata\b|\bpkg_resources\b|\bPKG-INFO\b|\bMETADATA\b")
+
+
+def pyproject_dist_names(text: str | None) -> set[str]:
+    """The distribution names a pyproject.toml declares (`[project]`'s, Poetry's), each as written
+    and normalized (PEP 503: `-`, `_` and `.` alike); none when it doesn't parse."""
+    import tomllib
+
+    try:
+        data = tomllib.loads(text or "")
+    except (tomllib.TOMLDecodeError, ValueError, RecursionError):
+        return set()
+    tool = data.get("tool") if isinstance(data.get("tool"), dict) else {}
+    out: set[str] = set()
+    for table in (data.get("project"), tool.get("poetry")):
+        name = table.get("name") if isinstance(table, dict) else None
+        if isinstance(name, str) and name.strip():
+            norm = re.sub(r"[-_.]+", "-", name.strip()).lower()
+            out |= {name.strip(), norm, norm.replace("-", "_")}
+    return out
+
+
+def _reads_dist_metadata(text: str, dists: set[str]) -> bool:
+    """Whether Python source `text` may read a distribution of `dists`' installed metadata: an API
+    reading it (`importlib.metadata`, `pkg_resources`, a `METADATA`/`PKG-INFO` file) and one of the
+    names, in any case."""
+    if not dists or not _METADATA_API.search(text):
+        return False
+    low = text.lower()
+    return any(d.lower() in low for d in dists)
 
 
 def pyproject_metadata_only(old: str | None, new: str | None) -> bool:
@@ -5925,9 +5958,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # or in its module-level code (`TEXT = open("release.yml").read()`)
         # (another language's code by its string literals, a path it opens: not its comments, which
         # name files they describe)
-        readers = [f for f in sorted(set(spans) | set(modules)) if wanted(f) and f != path
-                   and base in text_of(f) and measured(f)
-                   and (f.endswith(".py") or names_file(literals_of(f), path))]
+        select_reading(path, [f for f in sorted(set(spans) | set(modules)) if wanted(f) and f != path
+                              and base in text_of(f) and measured(f)
+                              and (f.endswith(".py") or names_file(literals_of(f), path))], why_reader)
+
+    def select_reading(path: str, readers: list[str], why_reader: str) -> None:
+        """The tests running code of the files `readers`, which read `path`'s data, and the tests
+        that what they compute may reach: shared setup, code run once per process, the users of a
+        module reading it as it loads (or, when one runs once per process, every test: `path` is
+        added to run_all)."""
         ids = [sp.id for f in readers for sp in spans.get(f, ())] + [modules[f] for f in readers if f in modules]
         for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
                                     "RETURN DISTINCT t.test_ids", ids):
@@ -6432,6 +6471,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # and those running code that names it (a helper reading the manifest for them)
             select_naming(path, f"names {path}, whose metadata changed",
                           f"run code naming {path}, whose metadata changed", any_language=True)
+            # ...and what reads it installed (`importlib.metadata.metadata("pkg")["Summary"]`): the
+            # files naming its distribution beside an API reading installed metadata
+            dists = pyproject_dist_names(_read(old_root, path)) | pyproject_dist_names(_read(source_root, path))
+            reads = [f for f in sorted(set(spans) | set(modules) | set(test_files_of()))
+                     if f.endswith(".py") and _reads_dist_metadata(text_of(f), dists)]
+            why = f"reads the installed metadata {path} gives"
+            sel.add([r for r in dict.fromkeys(_tests_in_files(graph, spans, [f for f in reads if f in test_texts],
+                                                              listed, project)) if live(r) and _runnable(r, listed)], why)
+            select_reading(path, [f for f in reads if measured(f)], why)
             continue
         if BUILD_CONSTRAINTS in ranges:  # a Go file now compiled, or no longer: its package's tests
             pkg = os.path.dirname(path) or "."
