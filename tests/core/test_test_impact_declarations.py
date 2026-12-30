@@ -26,7 +26,7 @@ from auryn.core.graph_client import GraphWriter
 
 RUST = {
     "Cargo.toml": '[package]\nname = "proj"\nversion = "0.1.0"\nedition = "2021"\n',
-    "src/lib.rs": "pub mod error;\npub mod hot;\npub mod other;\npub mod pool;\n",
+    "src/lib.rs": "pub mod error;\npub mod hot;\npub mod other;\npub mod pool;\npub mod user;\n",
     "src/pool.rs": textwrap.dedent("""\
         use std::io::Read;
         use std::sync::Mutex;
@@ -105,6 +105,22 @@ RUST = {
             w.n.0
         }
         """),
+    # pool.rs's `Workers`, imported: a comment naming a struct of that name, or a `Workers` of a
+    # block's own, is not one of the file's
+    "src/user.rs": textwrap.dedent("""\
+        use crate::pool::Workers;
+
+        // struct Workers is pool.rs's: this file declares none
+
+        pub fn count(w: &Workers) -> usize {
+            w.count
+        }
+
+        #[cfg(test)]
+        mod tests {
+            struct Workers;
+        }
+        """),
 }
 
 # each test's report: the lines it ran, of the functions named (their bodies)
@@ -113,12 +129,13 @@ RUST_RUNS = {
     "test_spare": {"src/pool.rs": ["spare"], "src/hot.rs": ["hot"]},
     "test_err": {"src/hot.rs": ["fails"]},
     "test_other": {"src/other.rs": ["other"]},
+    "test_user": {"src/user.rs": ["count"]},
 }
 
 # (edits: path -> (old, new) or a new file's text; the tests selected; whether main ran every test)
 RUST_CASES = {
     "a struct's field: the code naming the struct": (
-        {"src/pool.rs": ("pub count: usize,", "pub count: u64,")}, {"test_start"}),
+        {"src/pool.rs": ("pub count: usize,", "pub count: u64,")}, {"test_start", "test_user"}),
     "an enum's new variant, in a file no report measured": (
         {"src/error.rs": ("    RoundHeld,\n", "    RoundHeld,\n    NotWanted,\n")}, {"test_err"}),
     "a literal in a variant's attribute, on a line of its own: the code naming it": (
@@ -130,7 +147,7 @@ RUST_CASES = {
     "the end of a trait function's signature: the code calling it": (
         {"src/pool.rs": ("    ) -> usize;", "    ) -> u64;")}, {"test_start"}),
     "an impl block's header: its functions": (
-        {"src/pool.rs": ("impl Workers {", "impl Workers where Self: Sized {")}, {"test_start"}),
+        {"src/pool.rs": ("impl Workers {", "impl Workers where Self: Sized {")}, {"test_start", "test_user"}),
     "an import nothing reads differently": (
         {"src/pool.rs": ("use std::sync::Mutex;", "use std::sync::{Mutex, RwLock};")}, set()),
     "an import rebinding a name: the functions reading it": (
@@ -138,7 +155,9 @@ RUST_CASES = {
     "an import of a trait no code names (its methods'): every function of its scope": (
         {"src/pool.rs": ("use std::io::Read;", "use std::io::BufRead;")}, {"test_start", "test_spare"}),
     "an import a declaration reads: the code naming what it declares": (
-        {"src/other.rs": ("use std::num::Wrapping;", "use core::num::Wrapping;")}, {"test_other"}),
+        # (and user.rs, whose `use` binds a `Workers`: an import's path isn't followed through
+        # re-exports, so any binding of the name may mean it)
+        {"src/other.rs": ("use std::num::Wrapping;", "use core::num::Wrapping;")}, {"test_other", "test_user"}),
     "a new file and its module declaration": (
         {"src/fresh.rs": "pub struct Fresh;\n", "src/lib.rs": ("pub mod error;\n", "pub mod error;\npub mod fresh;\n")},
         set()),

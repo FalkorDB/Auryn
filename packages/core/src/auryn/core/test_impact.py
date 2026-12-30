@@ -7091,8 +7091,13 @@ def _rust_sees(f: str, text: str, name: str, home: str, home_text: str = "") -> 
     of that name itself (another `Run`)."""
     if f == home or f.startswith(_rust_module_dir(home) + "/"):
         return True
-    if re.search(r"\b(?:struct|enum|union|trait|type|const|static|fn|mod|macro_rules!)\s*" + re.escape(name) + r"\b", text):
-        return False  # (its own item of that name, which hides any a glob brings)
+    ctx = _decl_context(text, f)
+    own = re.compile(r"\b(?:struct|enum|union|trait|type|const|static|fn|mod|macro_rules!)\s*" + re.escape(name) + r"\b")
+    if any(own.search(line) and not any(b.head < k <= b.close or (b.head == k and b.kind != "other" and b.name != name)
+                                         for b in ctx.blocks)
+           for k, line in enumerate(ctx.code, 1)):
+        return False  # (its own item of that name at the top of the file -- in its code, not a comment or
+        # a string -- which hides any a glob brings; one in a block hides it only there)
     stems = {posixpath.basename(_rust_module_dir(home)), *re.findall(r"\bmod\s+([A-Za-z_]\w*)\s*\{", home_text)}
     # the modules from `home`'s up: a glob of one may bring the name (re-exported on the way)
     chain = set(_rust_module_dir(home).split("/"))
