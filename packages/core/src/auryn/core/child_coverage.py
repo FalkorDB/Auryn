@@ -503,14 +503,14 @@ def _contained(tree) -> bool:
                 if not bind(a.asname or a.name.split(".")[0], a.name if a.asname else a.name.split(".")[0]):
                     return False
         elif isinstance(node, ast.ImportFrom):
-            mod = (node.module or "").split(".")[0]
-            if node.level or mod not in _SAFE_MODULES:
+            # only `from __future__ import ...` and `from os import path`: any other name a module
+            # exports may be a module itself (`subprocess.sys`, `dataclasses.inspect`)
+            if node.level or node.module not in ("__future__", "os"):
                 return False
             for a in node.names:
-                if (a.name == "*" or a.name.startswith("_") or a.name in _DYNAMIC or a.name in _SPAWN | _SHELLS or a.name.startswith(_STARTS)
-                        or (a.name in _IMPORT_PATH and not (mod == "os" and a.name == "path"))):
+                if node.module == "os" and (a.name != "path" or not bind(a.asname or a.name, "os.path")):
                     return False
-                if mod == "os" and a.name == "path" and not bind(a.asname or a.name, "os.path"):
+                if node.module == "__future__" and a.asname:
                     return False
     allowed: set = set()  # nodes vouched for: a start this checks; a type annotation never evaluated
     owners: set = set()   # module names used as `module.attribute`, the only use a module's name may have
@@ -558,7 +558,9 @@ def _contained(tree) -> bool:
                 return False  # what a start of "itself" names would be another file
             if node.id in alias and (not isinstance(node.ctx, ast.Load) or id(node) not in owners | allowed):
                 return False  # a module bound or handed on under another name: what it reaches is unknown
-        elif isinstance(node, ast.Attribute) and id(node) not in allowed:
+        elif isinstance(node, ast.Attribute) and not _plain_member(node, alias):
+            return False  # a module reached through another (`os.sys`, `dataclasses.inspect`)
+        if isinstance(node, ast.Attribute) and id(node) not in allowed:
             if node.attr in _DYNAMIC or node.attr in _SHELLS or node.attr.startswith(_STARTS):
                 return False
             if node.attr.startswith("_") and node.attr != "_exit" and not isinstance(node.ctx, ast.Store):
@@ -575,9 +577,37 @@ def _contained(tree) -> bool:
             if len(node.args) < 2 or not isinstance(node.args[1], ast.Constant):
                 return False
             name = str(node.args[1].value)
+            if not _plain_member(ast.Attribute(value=node.args[0], attr=name, ctx=ast.Load()), alias):
+                return False  # `getattr(os, "sys")`: a module reached through another
             if name in _DYNAMIC | _SHELLS | _IMPORT_PATH | _SPAWN or name.startswith(_STARTS) \
                     or (name.startswith("_") and name != "_exit") or name.startswith(_FRAMES):
                 return False
+    return True
+
+
+def _plain_member(node, alias) -> bool:
+    """False when an attribute chain rooted in an imported module reaches another module than
+    `os.path` (`os.sys.path`, `subprocess.os`, `dataclasses.inspect`): what that one exposes is
+    not checked. Resolved on the standard library's own modules (the allowlist's)."""
+    import ast
+    import importlib
+    import types
+    chain = []
+    while isinstance(node, ast.Attribute):
+        chain.append(node.attr)
+        node = node.value
+    if not isinstance(node, ast.Name) or node.id not in alias:
+        return True
+    try:
+        obj = importlib.import_module(alias[node.id])
+    except Exception:
+        return False
+    for attr in reversed(chain):
+        obj = getattr(obj, attr, None)
+        if not isinstance(obj, types.ModuleType):
+            return True
+        if obj is not __import__("os").path:
+            return False
     return True
 
 

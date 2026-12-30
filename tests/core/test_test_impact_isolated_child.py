@@ -235,7 +235,8 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
 
 @pytest.mark.parametrize("source, contained", [
     (WATCH, True),
-    ("from __future__ import annotations\nimport os.path, json\nfrom collections import abc\n", True),
+    ("from __future__ import annotations\nimport os.path, json\n", True),
+    ("from collections import abc\n", False),  # only `from __future__` and `from os import path`
     ("getattr(object, 'x', None)\n", True),
     (LOADER, False),                                  # sys.path
     ("import sys\nsys.meta_path.append(None)\n", False),
@@ -322,6 +323,14 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import os\nx = {'__globals__': 1}\n", False),
     ("import os\ng = getattr\ng(os, 'getpid')\n", False),
     ("import sys\ngetattr(sys, '_getframe')()\n", False),
+    ("from dataclasses import inspect\n", False),
+    ("import dataclasses\ndataclasses.inspect.get_annotations(print, eval_str=True)\n", False),
+    ("import os as s\nfrom subprocess import sys as s\ns.path.insert(0, s.argv[1])\n", False),
+    ("import os\nos.sys.path.insert(0, '/project')\n", False),
+    ("import os\ngetattr(os, 'sys')\n", False),
+    ("import subprocess\nsubprocess.os\n", False),
+    ("from __future__ import annotations as a\n", False),
+    ("from json import dumps\n", False),
     ("import sys\ngetattr(sys.exc_info()[2], 'tb_frame')\n", False),
     ("import os\nos._exit(0)\nclass C:\n    pass\nC._seen = 1\nif __name__ == '__main__':\n    pass\n", True),
     ("import os\nif hasattr(os, 'register_at_fork'):\n    os.register_at_fork(after_in_child=print)\n", True),
