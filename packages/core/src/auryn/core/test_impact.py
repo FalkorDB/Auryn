@@ -4004,6 +4004,8 @@ def _python_header_lines(text: str | None, keep_lambdas: bool = False) -> set[in
 # see it (and every rule for a changed function applies to them: code run once per process, a cache).
 _PURE_BUILTINS = {"frozenset": frozenset, "tuple": tuple, "set": set, "list": list}
 _DYNAMIC_NAMESPACE = {"globals", "vars", "locals"}
+_BUILTIN_TYPES = {"str", "bytes", "int", "float", "bool", "complex", "object", "list", "tuple", "set",
+                  "frozenset", "dict", "type"}
 
 
 def _pure_value(node, re_names: set[str], bound: set[str]):
@@ -4092,16 +4094,35 @@ class _PythonLayout:
                 bound.add(node.id)
             elif isinstance(node, ast.arg):
                 bound.add(node.arg)
+            elif isinstance(node, (ast.MatchAs, ast.MatchStar)) and node.name:  # `case frozenset:`
+                bound.add(node.name)
+            elif isinstance(node, ast.MatchMapping) and node.rest:
+                bound.add(node.rest)
+            elif isinstance(node, ast.ExceptHandler) and node.name:  # `except E as set:`
+                bound.add(node.name)
         re_names -= bound
-        if star:  # what a star import binds isn't known: no name is the builtin
+        if star:  # what a star import binds isn't known: no name is the builtin, nor `re`
             bound |= set(_PURE_BUILTINS)
+            re_names = set()
+        # (an annotation Python evaluates as the module loads -- no `from __future__ import annotations`
+        # -- may fail or run code: only a string or a builtin type the module doesn't rebind)
+        postponed = any(isinstance(st, ast.ImportFrom) and st.module == "__future__"
+                        and any(a.name == "annotations" for a in st.names) for st in tree.body)
+        per_line: dict[int, int] = {}  # (statements sharing a line: `C = 1; assert C`)
+        for st in tree.body:
+            for ln in range(st.lineno, (st.end_lineno or st.lineno) + 1):
+                per_line[ln] = per_line.get(ln, 0) + 1
         pure: dict[int, frozenset[str]] = {}
         own: set[int] = set()
         for st in tree.body:
+            if any(per_line[ln] > 1 for ln in range(st.lineno, (st.end_lineno or st.lineno) + 1)):
+                continue
             if isinstance(st, ast.Assign) and all(isinstance(t, ast.Name) for t in st.targets):
                 targets = list(st.targets)
             elif (isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None
-                  and not any(isinstance(x, (ast.Call, ast.Lambda, ast.NamedExpr)) for x in ast.walk(st.annotation))):
+                  and (postponed or (isinstance(st.annotation, ast.Constant) and isinstance(st.annotation.value, str))
+                       or (isinstance(st.annotation, ast.Name) and st.annotation.id in _BUILTIN_TYPES
+                           and st.annotation.id not in bound))):
                 targets = [st.target]
             else:
                 continue
@@ -4127,12 +4148,10 @@ class _PythonLayout:
         reached as a whole (`globals()`, `vars()`, `sys.modules`, a module `__getattr__`)."""
         import ast
 
-        bodies: list[tuple[int, int]] = []
+        in_body: set[int] = set()  # (the nodes of function bodies: not a header's, run at load)
         for node in ast.walk(self.tree):
-            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.body:
-                body = node.body[0]
-                start = min([body.lineno] + [d.lineno for d in getattr(body, "decorator_list", ())])
-                bodies.append((start, node.end_lineno or node.lineno))
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                in_body.update(id(x) for st in node.body for x in ast.walk(st))
                 if node.name in names or node.name == "__getattr__" and node in self.tree.body:
                     return None
             elif isinstance(node, ast.ClassDef) and node.name in names:
@@ -4144,16 +4163,16 @@ class _PythonLayout:
                 return None
             elif isinstance(node, ast.Name) and node.id in _DYNAMIC_NAMESPACE:
                 return None
-            elif isinstance(node, ast.Attribute) and (node.attr == "__dict__" or (
+            elif isinstance(node, ast.Attribute) and (node.attr == "__dict__" or node.attr in names or (
                     node.attr == "modules" and isinstance(node.value, ast.Name) and node.value.id == "sys")):
-                return None
+                return None  # (`lib.NAME`: the module may read its own constant through itself)
         lines: set[int] = set()
         for node in ast.walk(self.tree):
             if not isinstance(node, ast.Name) or node.id not in names:
                 continue
             if id(node) in self.own:
                 continue  # its own assignment
-            if not any(lo <= node.lineno <= hi for lo, hi in bodies):
+            if id(node) not in in_body:
                 return None
             lines.add(node.lineno)
         return sorted(lines)
@@ -6456,6 +6475,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         stem = posixpath.basename(posixpath.dirname(path) if path.endswith("/__init__.py") else path[:-3])
         return f in importers_of(path) or names_module(f, stem)
 
+    def reflects(f: str, path: str) -> bool:
+        """Whether file `f` looks names of module `path` up by a name it computes: `getattr(mod, ...)`,
+        `vars(mod)`, `mod.__dict__`, `setattr(mod, ...)`, `inspect.getmembers(mod)` -- on the module
+        under its own name, in a file that imports it or names it."""
+        stem = posixpath.basename(posixpath.dirname(path) if path.endswith("/__init__.py") else path[:-3])
+        text = text_of(f)
+        if not re.search(rf"\b{re.escape(stem)}\b", text):
+            return False
+        return re.search(rf"\b(?:getattr|setattr|hasattr|vars|getmembers)\s*\(\s*{re.escape(stem)}\b"
+                         rf"|\b{re.escape(stem)}\s*\.\s*__dict__\b", text) is not None
+
     importers_cache: dict[str, set[str]] = {}
 
     def importers_of(path: str) -> set[str]:
@@ -6516,6 +6546,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             return None
         if names and any(may_name(f, n, path) for f in python_files() if f != path for n in names):
             return None
+        if names and any(reflects(f, path) for f in python_files() if f != path):
+            return None  # (a file reaching the module by a name it computes: `getattr(lib, key)`)
         file_spans = spans.get(path, ())
         readers = {s.id: s for ln in lines for s in file_spans if s.lo <= ln <= s.hi}
         if any(not any(s.lo <= ln <= s.hi for s in file_spans) for ln in lines):
@@ -6528,24 +6560,34 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             headers_removed.add(path)
         return sorted(set(keep))
 
-    def import_time_users(s: Span, depth: int = 0, seen: set[str] | None = None) -> list[str] | None:
+    def import_time_users(s: Span) -> list[str] | None:
         """The tests that may see what a Python function did as modules were imported, when it ran
         then (`_import_time`: no test's coverage holds that run) because a test module's import ran
-        it (`AVAILABLE = tool.find()`, a `skipif` condition): the tests of that module, and those of
-        every function calling it -- its callers found by its name, as a word, in the files that may
-        reach it (may_name); a caller that ran at import too, or whose file no coverage measures, by
-        what calls it in turn. None when that can't be told: a decorated function or a hook a
-        framework calls by name, a method, a call by another name, one at the top level of a module
-        that is not a test module (a process a fixture starts may load it), or no call found that
-        explains the run."""
+        it (`AVAILABLE = tool.find()`, a `skipif` condition): the tests of that module and of the
+        modules importing it, and those of every function calling it -- its callers found by its
+        name, as a word, in the files that may reach it (may_name); a caller that ran at import too,
+        or whose file no coverage measures, or a test module's helper, by what calls it in turn.
+        None when that can't be told: a decorated function or a hook a framework calls by name, a
+        method, a call by another name, one at the top level of a module that is not a test module
+        (a process a fixture starts may load it), a file reaching the module that looks names up as
+        it loads (`getattr(tool, "fi" + "nd")()`), or no call found that explains the run."""
+        walked = walk_import_time(s, 0, set())
+        if walked is None or not walked[1]:
+            return None
+        return [r for r in dict.fromkeys(walked[0]) if live(r) and _runnable(r, listed)]
+
+    def walk_import_time(s: Span, depth: int, seen: set[str]) -> tuple[list[str], bool] | None:
+        """import_time_users for one function: (the tests, whether a call explaining an import-time
+        run was found), or None for unknown."""
         import ast
 
-        seen = set() if seen is None else seen
+        if s.id in seen:
+            return [], False  # (a call back into one being walked explains nothing)
         name = s.name.rsplit(".", 1)[-1]
-        if (s.id in seen or depth > 3 or not s.path.endswith(".py") or _nested(s, spans.get(s.path, ()))
-                or (name.startswith("__") and name.endswith("__")) or name.startswith(("pytest_", "setup", "teardown",
-                                                                                        "setUp", "tearDown"))):
-            return None if s.id not in seen else []
+        if (depth > 3 or not s.path.endswith(".py") or _nested(s, spans.get(s.path, ()))
+                or (name.startswith("__") and name.endswith("__"))
+                or name.startswith(("pytest_", "setup", "teardown", "setUp", "tearDown"))):
+            return None
         seen.add(s.id)
         own = layout(s.path)
         if own is None:
@@ -6557,35 +6599,44 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         cause = False  # what ran it as modules loaded: none found, and something did -- unknown
         for f in python_files():
             if f != s.path and not may_name(f, name, s.path):
+                if f in importers_of(s.path) and (lay := layout(f)) and dynamic_at_load(lay):
+                    return None  # (a module importing it that looks names up as it loads)
                 continue
             tree = own.tree if f == s.path else (layout(f).tree if layout(f) else None)
             if tree is None or any(isinstance(n, ast.ImportFrom) and any(a.name == name and a.asname not in (None, name)
                                                                          for a in n.names) for n in ast.walk(tree)):
                 return None  # (one that doesn't parse, or calls it by another name: `import f as g`)
-            hits = [n.lineno for n in ast.walk(tree)
+            if dynamic_at_load(layout(f)):
+                return None
+            in_body = {id(x) for b in ast.walk(tree) if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef))
+                       for st in b.body for x in ast.walk(st)}
+            hits = [n for n in ast.walk(tree)
                     if (isinstance(n, ast.Name) and n.id == name) or (isinstance(n, ast.Attribute) and n.attr == name)
                     or (isinstance(n, ast.Constant) and n.value == name)]
-            bodies = [(b.body[0].lineno, b.end_lineno or b.lineno) for b in ast.walk(tree)
-                      if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef)) and b.body]
-            for ln in hits:
+            for hit in hits:
+                ln = hit.lineno
                 inner = [g for g in spans.get(f, ()) if g.lo <= ln <= g.hi]
                 if f == s.path and any(g.id == s.id for g in inner):
                     continue  # (it calls itself)
-                in_body = any(lo <= ln <= hi for lo, hi in bodies)
                 if test_module(f):
-                    # what the module computed as it loaded: every test of it -- when the call is in its
-                    # code outside any function, or in a function that code runs (a `skipif` helper)
+                    # what the module computed as it loaded: every test of it and of the test modules
+                    # importing it -- when the call is in its code outside any function, or in a
+                    # helper that code runs (a `skipif` condition's)
                     prefixes = (f + "::",)
                     out += [t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
-                    out += _tests_in_files(graph, spans, [f], listed, project)
-                    if not in_body:
+                    out += _tests_in_files(graph, spans, [f], listed, project) + live_importers(f)
+                    if id(hit) not in in_body:
                         cause = True
-                    for g in inner:  # (one its tests call, which runs at no import, explains nothing)
-                        more = import_time_users(g, depth + 1, seen)
-                        out += more or []
-                        cause = cause or bool(more)
+                    for g in inner:
+                        if at_test_time(f, g):
+                            continue  # (a test or a fixture: it runs as a test does, under its coverage)
+                        more = walk_import_time(g, depth + 1, seen)
+                        if more is None:
+                            return None
+                        out += more[0]
+                        cause = cause or more[1]
                     continue
-                if not in_body:
+                if id(hit) not in in_body:
                     # another module's load-time code: a process a fixture starts may load it too, its
                     # import credited to no test (every test that used the fixture): not known
                     return None
@@ -6598,14 +6649,38 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                                       "WHERE n._import_time = true RETURN n.id", ids)}
                 for g in inner:
                     if g.id in flagged or not measured(f):
-                        more = import_time_users(g, depth + 1, seen)
+                        more = walk_import_time(g, depth + 1, seen)
                         if more is None:
                             return None
-                        out += more
-                        cause = cause or bool(more)  # (a call back into one being walked is none)
-        if not cause:
-            return None
-        return [r for r in dict.fromkeys(out) if live(r) and _runnable(r, listed)]
+                        out += more[0]
+                        cause = cause or more[1]
+        return out, cause
+
+    def at_test_time(f: str, g: Span) -> bool:
+        """Whether a test module's function runs only as a test does: a test, or a fixture."""
+        import ast
+
+        if g.name.rsplit(".", 1)[-1].startswith("test") or (g.receiver or "").startswith("Test"):
+            return True
+        lay = layout(f)
+        node = next((n for n in ast.walk(lay.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                     and n.lineno == g.lo), None) if lay else None
+        return node is not None and any("fixture" in ast.unparse(d) for d in node.decorator_list)
+
+    def dynamic_at_load(lay: _PythonLayout | None) -> bool:
+        """Whether a module looks a name up dynamically in code that runs as it loads (outside every
+        function body): `getattr(mod, name)`, `vars(mod)`, `mod.__dict__`."""
+        import ast
+
+        if lay is None:
+            return True
+        in_body = {id(x) for b in ast.walk(lay.tree) if isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   for st in b.body for x in ast.walk(st)}
+        return any(id(n) not in in_body and (
+            (isinstance(n, ast.Call) and isinstance(n.func, (ast.Name, ast.Attribute))
+             and (n.func.id if isinstance(n.func, ast.Name) else n.func.attr) in ("getattr", "vars", "attrgetter",
+                                                                                   "methodcaller", "__import__"))
+            or (isinstance(n, ast.Attribute) and n.attr == "__dict__")) for n in ast.walk(lay.tree))
 
     def by_folder(path: str, scope: str, builds: bool = True) -> bool:
         """The tests of the changed file's folder. A folder with none but with code the tests run

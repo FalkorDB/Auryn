@@ -166,6 +166,15 @@ def test_run():
     assert tool.run()
 """
 
+# a test module reading what test_tool.py computed as it loaded
+TESTS_USES = """\
+from tests.test_tool import AVAILABLE
+
+
+def test_uses():
+    assert AVAILABLE
+"""
+
 # ... and one calling a function by a name its code doesn't spell
 TESTS_HIDDEN = """\
 from pkg import hidden
@@ -184,7 +193,7 @@ def _project(tmp_path):
     root = tmp_path / "proj"
     for rel, text in {"pytest.ini": "[pytest]\n", "pkg/__init__.py": "", "pkg/lib.py": LIB, "pkg/shout.py": SHOUT,
                       "pkg/tool.py": TOOL, "pkg/hidden.py": HIDDEN, "tests/__init__.py": "",
-                      "tests/test_lib.py": TESTS_LIB, "tests/test_tool.py": TESTS_TOOL, "tests/test_run.py": TESTS_RUN,
+                      "tests/test_lib.py": TESTS_LIB, "tests/test_tool.py": TESTS_TOOL, "tests/test_run.py": TESTS_RUN, "tests/test_uses.py": TESTS_USES,
                       "tests/test_hidden.py": TESTS_HIDDEN}.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(textwrap.dedent(text))
@@ -297,9 +306,10 @@ def test_blank_lines_where_a_functions_body_was_are_no_load_time_code(tests_for)
 def test_a_function_run_at_import_selects_the_tests_of_its_callers(tests_for, change):
     sel = tests_for({"pkg/tool.py": change})
     assert not sel["run_all"], sel["run_all"]
-    # test_tool.py ran it as it loaded: all of its tests; test_run.py ran it in its test
+    # test_tool.py ran it as it loaded: all of its tests, and test_uses.py's, which imports what it
+    # computed; test_run.py ran it in its test
     assert set(sel["tests"]) == {"tests/test_tool.py::test_tool", "tests/test_tool.py::test_also_here",
-                                 "tests/test_run.py::test_run"}, sel["tests"]
+                                 "tests/test_run.py::test_run", "tests/test_uses.py::test_uses"}, sel["tests"]
 
 
 def test_a_function_run_at_import_by_a_name_no_code_spells_runs_every_test(tests_for):
@@ -374,10 +384,22 @@ def test_plain_data_and_who_reads_it():
     assert layout.readers({"H"}) == [20, 21]
     assert layout.readers({"A"}) is None and layout.readers({"C"}) is None
     for extra in ("x = globals()\n", "__all__ = ['B']\n", "import sys\nsys.modules[__name__]\n",
-                  "def __getattr__(n):\n    return 1\n", "from os import B\n", "def B():\n    pass\n"):
+                  "def __getattr__(n):\n    return 1\n", "from os import B\n", "def B():\n    pass\n",
+                  "def g():\n    import m\n    return m.B\n",          # read through the module itself
+                  "def h(x=B): return x\n"):                             # a one-line function's default
         assert test_impact._PythonLayout.of("B = 1\n" + extra + "def f():\n    return B\n").readers({"B"}) is None, extra
     assert 3 not in test_impact._PythonLayout.of("re = 1\nimport re\nA = re.compile('a')\n").pure  # (`re` rebound)
     assert 3 not in test_impact._PythonLayout.of("def frozenset(x):\n    return x\nC = frozenset({1})\n").pure
+    # what else binds a builtin's name, or `re`; statements sharing the line; annotations evaluated at load
+    for text in ("match 1:\n    case frozenset:\n        pass\nC = frozenset({1})\n",
+                 "try:\n    pass\nexcept Exception as frozenset:\n    pass\nC = frozenset({1})\n",
+                 "import re\nfrom pkg import *\nC = re.compile('a')\n",
+                 "import re\nC = re.compile('a'); assert C\n",
+                 "import re\nC: Missing = re.compile('a')\n", "import re\nC: T[0] = re.compile('a')\n"):
+        lay = test_impact._PythonLayout.of(text)
+        assert not any("C" in v for v in lay.pure.values()), text
+    assert test_impact._PythonLayout.of("C: str = 'a'\n").pure == {1: frozenset({"C"})}
+    assert test_impact._PythonLayout.of("from __future__ import annotations\nC: Missing = 'a'\n").pure == {2: frozenset({"C"})}
 
 
 @pytest.mark.parametrize("script, builds", [("tools/agent/run.py", False), ("tools/agent/setup.py", True)])
@@ -405,3 +427,10 @@ def test_a_scripts_function_selects_its_folders_tests_not_every_test_running_cod
         assert sel.run_all, sel.tests
     else:
         assert (sorted(sel.tests), sel.run_all) == (["tools/test_helper.py::test_helper"], [])
+
+
+def test_a_constant_another_file_reaches_by_a_computed_name_still_runs_every_test(tests_for):
+    sel = tests_for({"pkg/lib.py": ('re.compile(r"a+")', 're.compile(r"a*")'),
+                     "tests/test_reflect.py": "from pkg import lib\n\n\ndef test_reflect():\n"
+                                              "    assert getattr(lib, 'PAT' + 'TERN')\n"})
+    assert sel["run_all"], sel["tests"]
