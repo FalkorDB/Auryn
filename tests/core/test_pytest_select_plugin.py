@@ -3,6 +3,7 @@ temp project, the way a CI job runs a selection where Auryn isn't installed (#12
 
 from __future__ import annotations
 
+import importlib.util
 import os
 import subprocess
 import sys
@@ -84,11 +85,104 @@ def test_every_selected_module_skipped_here_is_a_pass_not_exit_5(tmp_path):
     assert "1 skipped" in res.stdout
 
 
-def test_everything_deselected_is_a_pass(tmp_path):
-    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": PLAIN})
+def test_a_selected_file_none_of_whose_tests_matches_runs_whole(tmp_path):
+    """A selected file is collected but no test of it matches the selection (ids written for another
+    layout): never "nothing to run", every test of it runs -- and fails the run when one fails."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": PLAIN,
+                                     "tests/test_c.py": "def test_c(): pass\ndef test_bad(): assert False\n"})
     res = _select(root, ["tests/test_b.py::test_gone"])          # listed, no longer in the file
     assert res.returncode == 0, res.stdout + res.stderr
-    assert "2 deselected" in res.stdout and "exit code 0" in res.stdout
+    assert "2 passed" in res.stdout and "every test of them runs" in res.stdout, res.stdout
+    res = _select(root, ["tests/test_b.py::test_y", "tests/test_c.py::TestOld::test_c"], "-v")
+    assert res.returncode == 1, res.stdout + res.stderr            # test_c.py whole: test_bad fails
+    assert "test_y PASSED" in res.stdout and "test_bad FAILED" in res.stdout and "test_w" not in res.stdout
+
+
+def test_a_selection_whose_paths_dont_exist_here_runs_every_test(tmp_path):
+    """The POC audit's case: the tests run in a container built from the repository's `backend/`
+    folder, with no `.git`. The ids (`backend/tests/...`) resolve to nothing here: that is never a
+    pass with nothing run (it was: exit 5 became 0). Every test runs, and a failing one fails."""
+    app = tmp_path / "app"
+    (app / "tests").mkdir(parents=True)
+    (app / "pytest.ini").write_text("[pytest]\n")
+    (app / "tests" / "test_x.py").write_text("def test_x(): assert False\n")
+    (app / "tests" / "test_y.py").write_text("def test_y(): pass\n")
+    plugin = tmp_path / "sel"
+    cli._write_pytest_plugin(str(plugin), ["backend/tests/test_x.py::test_x"])
+    res = _run(app, ["-p", "auryn_select"], {"PYTHONPATH": str(plugin)})
+    out = res.stdout + res.stderr
+    assert res.returncode == 1, out
+    assert "1 failed, 1 passed" in out and "1 selected test file(s) don't exist here" in out, out
+    # one selected file there, one not: still every test (the one there may be skipped at import)
+    (app / "tests" / "test_z.py").write_text("import pytest\npytest.importorskip('no_such_module_auryn')\n"
+                                             "def test_z(): pass\n")
+    cli._write_pytest_plugin(str(plugin), ["backend/tests/test_x.py::test_x", "tests/test_z.py::test_z"])
+    res = _run(app, ["-p", "auryn_select"], {"PYTHONPATH": str(plugin)})
+    assert res.returncode == 1 and "1 failed, 1 passed, 1 skipped" in res.stdout, res.stdout + res.stderr
+
+
+def test_a_missing_selected_folder_runs_every_test(tmp_path):
+    """A folder selection (`tests/unit`) that isn't here is a mismatch too: every test runs."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": "def test_b(): assert False\n"})
+    for folder in ("tests/unit", "tests/unit.v2"):  # (a dot in a folder's name: still a folder)
+        res = _select(root, [folder])
+        assert res.returncode == 1 and "1 failed" in res.stdout, (folder, res.stdout + res.stderr)
+
+
+def test_a_selected_file_with_no_test_left_fails(tmp_path):
+    """A selected file pytest imports, neither skipped nor erroring, that holds no test at all: a
+    stale selection, never a pass with nothing run."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_e.py": "X = 1\n",
+                                     "tests/test_a.py": SKIPPED_AT_IMPORT})
+    res = _select(root, ["tests/test_e.py::test_gone"])
+    assert res.returncode == 5 and "hold no test" in res.stdout, res.stdout + res.stderr
+    res = _select(root, ["tests/test_a.py::test_x"])  # (skipped at import: still a pass)
+    assert res.returncode == 0, res.stdout + res.stderr
+    if importlib.util.find_spec("xdist") is not None:  # (a job without the dev group has no xdist)
+        res = _select(root, ["tests/test_e.py::test_gone"], "-n", "2", "-p", "xdist")  # (collected by workers)
+        assert res.returncode == 5 and "hold no test" in res.stdout, res.stdout + res.stderr
+        # plugin autoload off, xdist loaded by its module's name
+        res = _run(root, ["-p", "auryn_select", "-p", "xdist.plugin", "-n", "2"],
+                   {"PYTHONPATH": str(root.parent / f"{root.name}-select"), "PYTEST_DISABLE_PLUGIN_AUTOLOAD": "1"})
+        assert res.returncode == 5 and "hold no test" in res.stdout, res.stdout + res.stderr
+
+
+def test_another_runners_ids_alone_still_deselect_everything(tmp_path):
+    """A selection of Rust, Go or Jest tests only (`crate::tests::t`, `pkg/dir::TestX`, `web/a.test.ts`,
+    absent from a Python job's checkout): no Python file to
+    check, nothing of pytest's selected, exit 5 a pass -- not the whole Python suite."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": PLAIN})
+    res = _select(root, ["crate::tests::it_works", "pkg/dir::TestX", "web/a.test.ts"])
+    assert res.returncode == 0 and "collected 0 items" in res.stdout, res.stdout + res.stderr
+
+
+def test_a_second_session_in_one_process_reads_its_own_selection(tmp_path):
+    """pytest.main() twice in one process: the second selection's missing file runs every test,
+    not the first one's filter."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/test_b.py": PLAIN})
+    one, two = tmp_path / "one.txt", tmp_path / "two.txt"
+    one.write_text("tests/test_b.py::test_y\n")
+    two.write_text("gone/test_q.py::test_q\n")
+    plugin = tmp_path / "sel"
+    cli._write_pytest_plugin(str(plugin), [])
+    script = (f"import os, sys, pytest\nsys.path.insert(0, {str(plugin)!r})\n"
+              f"os.environ['AURYN_TESTS_FILE'] = {str(one)!r}\n"
+              "a = pytest.main(['-p', 'auryn_select', '-p', 'no:cacheprovider', '-q'])\n"
+              f"os.environ['AURYN_TESTS_FILE'] = {str(two)!r}\n"
+              "b = pytest.main(['-p', 'no:cacheprovider', '-q'], plugins=[sys.modules['auryn_select']])\n"
+              "print('RESULT', int(a), int(b))\n")
+    res = subprocess.run([sys.executable, "-c", script], cwd=root, capture_output=True, text=True,
+                         env={k: v for k, v in os.environ.items() if not k.startswith(("PYTEST_", "AURYN_"))})
+    assert "RESULT 0 0" in res.stdout and "2 passed" in res.stdout, res.stdout + res.stderr
+
+
+def test_a_selection_outside_the_paths_pytest_is_given_still_passes(tmp_path):
+    """A job that runs part of the suite (`pytest tests/unit`) while the selection is elsewhere: the
+    files exist, nothing of them is collected here, exit 5 is still a pass."""
+    root = _project(tmp_path / "p", {"pytest.ini": "[pytest]\n", "tests/unit/test_u.py": PLAIN,
+                                     "tests/integration/test_i.py": "def test_i(): assert False\n"})
+    res = _select(root, ["tests/integration/test_i.py::test_i"], "tests/unit")
+    assert res.returncode == 0 and "exit code 0" in res.stdout, res.stdout + res.stderr
 
 
 def test_parameter_cases_classes_and_bracketed_folders(tmp_path):

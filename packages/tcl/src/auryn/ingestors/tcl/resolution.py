@@ -133,9 +133,29 @@ def _resolve(
         callers = [(func_id_by[(rf.path, fn.name)], "Function", fn.calls) for fn in rf.functions]
         callers.append((file_ids[rf.path], "File", rf.calls))  # the file's own top-level code
         own_ids = {func_id_by[(rf.path, fn.name)] for fn in rf.functions if not fn.speculative}
+        # a proc name handed on as a value binds to its own file's proc only (raw_model.RawCall.reference)
+        own_by_name: dict[str, list[str]] = defaultdict(list)
+        for fn in rf.functions:
+            own_by_name[fn.name].append(func_id_by[(rf.path, fn.name)])
         for from_id, from_label, calls in callers:
             edges = edges_by_caller.setdefault(from_id, {})
             for call in calls:
+                if call.reference:
+                    # the namespace's proc first, as for a call; one only possibly defined (in data)
+                    # keeps the global one beside it
+                    hit = own_by_name.get(f"{call.namespace}::{call.name}", []) if call.namespace and not call.rooted else []
+                    if not hit or all(h in speculative for h in hit):
+                        hit = hit + own_by_name.get(call.name, [])
+                    for target_id in sorted(set(hit)):
+                        if target_id == from_id:
+                            continue
+                        if target_id in edges:
+                            edges[target_id].properties["lines"].extend(call.lines)
+                            continue
+                        edges[target_id] = GraphEdge(
+                            "CALLS", from_label, {"id": from_id}, "Function", {"id": target_id},
+                            {"resolution": "reference", "lines": list(call.lines)})
+                    continue
                 targets = _targets(call, by_name, by_alias, speculative)
                 if targets is None:  # a Tcl built-in (or a non-identifier) no project proc defines
                     continue
@@ -152,8 +172,9 @@ def _resolve(
                     for target_id in chosen:
                         if target_id == from_id:
                             continue
-                        if target_id in edges:
+                        if target_id in edges:  # (a call makes a reference's edge a call's)
                             edges[target_id].properties["lines"].extend(call.lines)
+                            edges[target_id].properties["resolution"] = "name"
                             continue
                         edges[target_id] = GraphEdge(
                             "CALLS", from_label, {"id": from_id}, "Function", {"id": target_id},

@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "auryn",
-  "version": "1.15.3",
+  "version": "1.15.5",
   "description": "Auryn: the codegraph for GitHub Copilot and VS Code. Where is X, who calls it, what breaks if it changes, in one call instead of many searches.",
   "author": {
     "name": "FalkorDB",

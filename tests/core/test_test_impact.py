@@ -3099,13 +3099,16 @@ def test_a_non_code_file_with_no_tests_in_its_folder_widens_to_the_nearest_tests
     sel = test_impact.select_tests(graph, {"ci/scripts/gate.yml": [(1, 1)]})
     assert (sel.tests, sel.run_all) == ({}, [])
     # a folder with no code and no tests (CI, deployment): read by no test run
-    for path in ("docs/logo.png", "README.md", ".github/workflows/ci.yml", "deploy/k8s/app.yaml"):
+    for path in ("docs/logo.png", "README.md", "deploy/k8s/app.yaml"):
         sel = test_impact.select_tests(graph, {path: [(1, 1)]})
         assert (sel.tests, sel.run_all) == ({}, []), path
+    # a CI workflow is read by the service that runs the tests: it may change their environment
+    sel = test_impact.select_tests(graph, {".github/workflows/ci.yml": [(1, 1)]})
+    assert sel.run_all == [".github/workflows/ci.yml"]
 
 
 def test_a_ci_services_config_beside_code_the_tests_run_selects_the_tests_naming_it(graph, tmp_path):
-    """A workflow, Dependabot's or Codecov's config: the CI service reads it, not a test run. Code
+    """Dependabot's, Codecov's or a labeler's config: the CI service reads it, not a test run. Code
     the tests run beside it (.github/scripts) doesn't make its folder every test's: it selects the
     tests naming it (one may read it as data) and the tests running code naming it -- not every
     test. A script there the tests run is selected by its coverage, as any code."""
@@ -3139,16 +3142,16 @@ def test_a_ci_services_config_beside_code_the_tests_run_selects_the_tests_naming
                                 everywhere={"pkg/banner.py": {1}})
     def sel(path):
         return test_impact.select_tests(graph, {path: [(1, 1)]}, source_root=str(root))
-    for path in (".github/workflows/ci.yml", ".github/dependabot.yml"):
-        assert (sel(path).tests, sel(path).run_all) == ({}, []), path
+    assert (sel(".github/dependabot.yml").tests, sel(".github/dependabot.yml").run_all) == ({}, [])
+    # a workflow defines the jobs the tests run in (their Python, environment, install steps): every test
+    assert sel(".github/workflows/ci.yml").run_all == [".github/workflows/ci.yml"]
     assert (list(sel("codecov.yml").tests), sel("codecov.yml").run_all) == (["web/badge.test.js"], [])  # any language
     assert list(sel(".github/labeler.yml").tests) == [release]  # module-level code naming it ran under it
     assert list(sel(".github/banner.yml").tests) == ["pkg/tests/test_ci.py::test_show"]  # read at import: its users
     assert sel(".github/environment.yml").run_all == [".github/environment.yml"]  # a dependency spec: every test
     assert (list(sel(".github/labels.yml").tests), sel(".github/labels.yml").run_all) == ([gate], [])  # run code naming it
     (root / ".github" / "workflows" / "release.yml").write_text("on: push\n")
-    assert sorted(sel(".github/workflows/release.yml").tests) == [gate, release, "pkg/tests/test_ci.py::test_show"]
-    # (the tests of a file naming it)
+    assert sel(".github/workflows/release.yml").run_all == [".github/workflows/release.yml"]  # named or not
     assert list(sel(".github/scripts/gate.py").tests) == [gate]           # loaded: its coverage
 
 
@@ -4757,3 +4760,75 @@ def test_what_a_python_definition_runs_as_the_module_loads(text, reads):
     """A changed import's name read by a definition's header -- a default, an annotation, a decorator,
     a base -- is read as the module loads: the import is load-time code."""
     assert test_impact._header_reads("a.py", text, {"make", "Kind", "Base"}) is reads
+
+
+@pytest.mark.parametrize("path", [".github/workflows/ci.yml", ".github/workflows/nested/x.yaml",
+                                  ".github/actions/setup/action.yml", ".github/actions/setup/install.sh",
+                                  ".gitlab-ci.yml", ".gitlab/ci/test.yml", ".circleci/config.yml",
+                                  "azure-pipelines.yml", ".travis.yml", "appveyor.yml", "bitbucket-pipelines.yml",
+                                  ".buildkite/pipeline.yml", "Jenkinsfile", "ci/Jenkinsfile.nightly", ".drone.yml"])
+def test_a_ci_workflow_runs_every_test(graph, tmp_path, path):
+    """A CI pipeline's definition sets up the environment every test runs in (the Python version,
+    environment variables, install steps): a pull request changing it runs every test, with the
+    reason said (`ci_workflow`). Workflows change rarely; when unsure, run everything."""
+    root, repo = _repo(tmp_path)
+    (root / path).parent.mkdir(parents=True, exist_ok=True)
+    (root / path).write_text("on: push\n")
+    repo.git.add(A=True)
+    base = repo.index.commit("ci", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    _ingest(graph, root)
+    test_impact.ingest_coverage(graph, COVERAGE, complete=True)
+    (root / path).write_text("on: [push, pull_request]\nenv:\n  PYTHONHASHSEED: 1\n")
+    repo.git.add(A=True)
+    head = repo.index.commit("env", author=git.Actor("T", "t@example.com"), committer=git.Actor("T", "t@example.com"))
+    from click.testing import CliRunner
+
+    from auryn import cli
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base.hexsha,
+                                           "--head", head.hexsha, "--json"])
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    doc = json.loads(res.stdout[res.stdout.index("{"):])
+    assert doc["run_all"] == [path] and doc["ci_workflow"] == [path], doc
+    assert "a CI workflow" in doc["run_all_reason"], doc
+    assert doc["selected_tests"] == doc["known_tests"] > 0, doc
+    assert doc["run_all_code"] == [], doc  # (no code: a recording may keep the other tests' coverage)
+    # its mode alone (a local action's script made executable): no hunk, every test all the same
+    repo.git.update_index("--chmod=+x", path)
+    mode = repo.index.commit("mode", author=git.Actor("T", "t@example.com"),
+                             committer=git.Actor("T", "t@example.com"))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", head.hexsha,
+                                           "--head", mode.hexsha, "--json"])
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    assert json.loads(res.stdout[res.stdout.index("{"):])["ci_workflow"] == [path]
+    # renamed out of the pipeline, to a name git quotes, and with diff.noprefix: every test still
+    with repo.config_writer() as cw:
+        cw.set_value("diff", "noprefix", "true")
+    repo.git.mv(path, "archive-café.yml")
+    moved = repo.index.commit("move", author=git.Actor("T", "t@example.com"),
+                              committer=git.Actor("T", "t@example.com"))
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", mode.hexsha,
+                                           "--head", moved.hexsha, "--json"])
+    assert res.exit_code == 0, (res.output, repr(res.exception))
+    assert path in json.loads(res.stdout[res.stdout.index("{"):])["run_all"]
+
+
+@pytest.mark.parametrize("path", [".github/dependabot.yml", ".github/CODEOWNERS", ".github/ISSUE_TEMPLATE/bug.md",
+                                  "codecov.yml", ".editorconfig"])
+def test_ci_services_other_config_doesnt_run_every_test(path):
+    assert not test_impact.is_ci_workflow(path)
+
+
+@pytest.mark.parametrize("path", [".drone.yml", ".tekton/task.yml", "ci/Jenkinsfile.nightly", ".woodpecker.yml",
+                                  "appveyor.yml", ".cirrus.yml"])
+def test_a_ci_workflow_is_no_code_for_a_recording(path):
+    """`run_all_code` leaves a CI pipeline's definition out, wherever its host keeps it (a push's
+    recording under `full-recording: code` keeps the other tests' coverage)."""
+    from auryn import cli
+
+    assert test_impact.is_ci_workflow(path) and cli._environment_only(path)

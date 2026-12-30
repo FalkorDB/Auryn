@@ -62,8 +62,10 @@ from lean list results by `serialize_node_lean`).
   `unresolved_bases`, `is_abstract`, `is_protocol`, `is_dataclass`, `decorators`, `source`.
 - **Function / Method** — `name`, `qualified_name`, `signature`, `return_type`,
   `return_type_source`, `is_async`, `is_generator`, `decorators`, `unresolved_calls`,
-  `source`. Method also: `kind` (`instance|static|class|property`), `is_abstract`,
-  `overrides`.
+  `source`, `memoized` (true when a call may answer from a cache instead of running it: a
+  caching decorator such as `functools.lru_cache`/`cache`/`cached_property`, named directly or
+  through an alias import, or a cache dict of its module that stores its result). Method also:
+  `kind` (`instance|static|class|property`), `is_abstract`, `overrides`.
 - **Field** — `name`, `type`, `type_source`, `defined_in` (`class_body` | method name),
   `is_classvar`.
 - **Parameter** — `name`, `type`, `type_source`, `kind`, `position`, `has_default`.

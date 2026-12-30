@@ -41,6 +41,7 @@ from __future__ import annotations
 import bisect
 import itertools
 import json
+import ntpath
 import os
 import posixpath
 import queue
@@ -106,9 +107,34 @@ _DEPENDENCY_NAME = re.compile(
     r"|(^|[._-])(requirements|constraints)[^/]*\.(txt|in)$"  # requirements3.txt, test_requirements.txt
     r"|(^|[._-])environment[^/]*\.ya?ml$|^Pipfile(\.lock)?$",  # environment312.yml, ci_environment.yml
     re.IGNORECASE)
-# A CI service's own config, at the repository's root: read by the service that runs the jobs (a
-# workflow, a composite action, Dependabot's or Codecov's config), never by a test run -- unless a
-# test reads it as data, by its name.
+# A CI pipeline's definition: the jobs that run the tests (a workflow, a local action, a GitLab,
+# CircleCI, Azure or Jenkins pipeline). It can change the environment every test runs in (the
+# Python version, environment variables, install steps): a change to it runs every test.
+_CI_PIPELINE = re.compile(
+    r"^\.github/(workflows|actions)/"
+    r"|^\.gitlab-ci\.ya?ml$|^\.gitlab/ci/|^\.circleci/|^\.buildkite/|^\.tekton/|^\.woodpecker(/|\.ya?ml$)"
+    r"|^\.travis\.ya?ml$|^\.?appveyor\.ya?ml$|^azure-pipelines[^/]*\.ya?ml$|^\.azure-pipelines/"
+    r"|^bitbucket-pipelines\.ya?ml$|^\.drone\.ya?ml$|^\.cirrus\.ya?ml$|(^|/)Jenkinsfile[^/]*$",
+    re.IGNORECASE)
+
+
+def diff_paths(diff: str) -> set[str]:
+    """Every path a `git diff` names in a `diff --git` header, on either side: a file whose mode
+    alone changed, or renamed unchanged, too."""
+    out: set[str] = set()
+    for m in re.finditer(r"^diff --git a/(.*) b/(.*)$", diff or "", re.MULTILINE):
+        out.update(m.groups())
+    return out
+
+
+def is_ci_workflow(path: str) -> bool:
+    """A CI pipeline's definition (`.github/workflows/ci.yml`, a local action, `.gitlab-ci.yml`,
+    `Jenkinsfile`...): a change to it runs every test."""
+    return bool(_CI_PIPELINE.search(path))
+
+
+# A CI service's other config, at the repository's root: read by the service (Dependabot's,
+# Codecov's, a labeler's), never by a test run -- unless a test reads it as data, by its name.
 _CI_CONFIG = re.compile(
     r"^\.github/(workflows|actions)/.+\.ya?ml$|^\.github/[^/]+\.ya?ml$"  # dependabot.yml, labeler.yml
     r"|^\.gitlab-ci\.ya?ml$|^\.gitlab/ci/.+\.ya?ml$|^\.circleci/.+\.ya?ml$|^\.buildkite/.+\.ya?ml$"
@@ -1235,8 +1261,15 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             _write(graph, f"UNWIND $ids AS id MATCH (n:Entity {{id: id}}) WHERE n._lost_tests IS NOT NULL {unlost}",
                    {"ids": chunk})
     # ... and what a resync removed is no longer code a test's recorded run went through (`_gone_ran`),
-    # once that test's coverage is replaced (not kept for cases or runner ids this run didn't take)
-    stale = sorted(replaced)
+    # once that test's coverage is replaced (not kept for cases or runner ids this run didn't take) --
+    # or every case it had ran again, none failed nor skipped (`rebuilt`): none of them can run code
+    # no longer there, and a test whose edges only grow would keep the mark until the next full
+    # recording, selected on every change. A case from before this run lacks (a part of the cases
+    # rerun, or one whose id changes from run to run) keeps it, and so does a test whose cases weren't
+    # known before (a report imported without them, `coverage ingest`): which of them ran isn't known.
+    stale = sorted(replaced | {n for n in rebuilt if n not in failing and not ids_of[n] & skipped_ids
+                               and not skipped_now[n] and set(known.get(n) or ()) <= ids_of[n]
+                               and old_cases.get(n) and set(old_cases[n]) <= {c for c, _ in runs[n]}})
     for chunk in _chunks(stale):
         _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._gone_ran IS NOT NULL REMOVE n._gone_ran",
                {"ids": chunk})
@@ -1439,6 +1472,10 @@ def unrecorded_children(graph, project: str | None = None) -> list[str]:
 
 
 NEVER_LISTED = "never recorded (no runner lists it)"
+# why select_tests takes a test whatever changed (its last run, the graph, the list): none of them
+# says a change selects it
+UNCONDITIONAL = frozenset({"failed last run", "skipped when recorded", "no node in the graph", NEVER_LISTED,
+                           "starts processes whose coverage wasn't recorded"})
 
 
 def never_listed_tests(graph, project: str | None = None) -> list[str]:
@@ -2802,16 +2839,40 @@ def _new_lines(root: str | None, path: str, lo: int, hi: int) -> list[str] | Non
     return (text.splitlines()[lo - 1:hi] or None) if text is not None else None
 
 
+def _in_repo(path: str) -> bool:
+    """Whether `path` names a file inside the repository: a graph can hold a path that doesn't, as
+    written in the code (a Tcl `source "../../../tests/x.tcl"` resolved from the repository's root,
+    an include's `../`). git refuses to read one (and its `cat-file --batch` exits on it), and a
+    checkout's folder would read a file outside the repository: it has no text here."""
+    if not path or "\0" in path:
+        return False
+    if os.name == "nt":  # (`C:x` and a backslash are a file name's own characters elsewhere)
+        if ntpath.splitdrive(path)[0]:
+            return False
+        path = path.replace("\\", "/")
+    if path.startswith("/"):
+        return False
+    norm = posixpath.normpath(path)
+    return norm != ".." and not norm.startswith("../")
+
+
 def _read(root, path: str) -> str | None:
     """A file of the diff's new side. `root` is a checkout's folder, or a function from a
     repo-relative path to its text (None: no such file), e.g. `git show <head>:<path>` when the new
-    side is a commit rather than the files on disk; None reads nothing."""
-    if root is None:
+    side is a commit rather than the files on disk; None reads nothing, nor a path outside the
+    repository (in a checkout, through a link either)."""
+    if root is None or not _in_repo(path):
         return None
     if callable(root):
         return root(path)
+    file, real = os.path.realpath(os.path.join(root, path)), os.path.realpath(root)
     try:
-        with open(os.path.join(root, path), encoding="utf-8", errors="replace") as fh:
+        if os.path.commonpath([file, real]) != real:
+            return None
+    except ValueError:  # (on Windows, a link to another drive)
+        return None
+    try:
+        with open(file, encoding="utf-8", errors="replace") as fh:
             return fh.read()
     except OSError:
         return None
@@ -5280,6 +5341,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         return text is None or re.search(rf"\b{re.escape(stem)}\b", text) is not None
 
     import_names_of: dict[str, set[str] | None] = {}
+    diff_parsed: list = []
 
     def import_names(path: str) -> set[str] | None:
         """What the file's changed import statements bind, on either side (changed_import_names)."""
@@ -5293,8 +5355,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             old_lines: set[int] = set()
             old_path = path
             if sides is not None:  # (by the diff's own hunks: a deletion's anchor is no changed line)
-                old_path = impact._old_paths(sides.diff).get(path, path)
-                hunks = impact._hunks(sides.diff).get(path, ())
+                if not diff_parsed:  # (once: the diff's every file)
+                    diff_parsed.extend([impact._old_paths(sides.diff), impact._hunks(sides.diff)])
+                old_path = diff_parsed[0].get(path, path)
+                hunks = diff_parsed[1].get(path, ())
                 if hunks:
                     old_lines = {k for h in hunks for k in range(h.start, h.start + h.count)}
                     new_lines = {k for h in hunks for k in range(h.new_start, h.new_start + h.new_count)}
@@ -5371,6 +5435,39 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if shared is None:
             return []  # (none: every test)
         return [r for r in dict.fromkeys(out + shared) if live(r) and _runnable(r, listed)]
+
+    spans_by_id: dict[str, Span] = {}
+
+    def span_of() -> dict[str, Span]:
+        if not spans_by_id:
+            spans_by_id.update((x.id, x) for xs in spans.values() for x in xs)
+        return spans_by_id
+
+    def select_memo(anchor: str, why: str) -> None:
+        """Every test that can reach a memoized function (see _memo_reach): its coverage names only
+        the first test of each process to run it. For it, and each memoized function on the way up
+        with no caller known (an attribute's `cached_property`, a call by name), the order check's
+        fallback too: every test of the files its coverage names, the tests running the code of its
+        file and those using its module -- with none, every test."""
+        tests, unknown = _memo_reach(graph, [anchor])[anchor]
+        sel.add([r for tids, kept, only in tests for r in by_case(tids, kept, only) if live(r)], why)
+        for u in unknown:
+            if u not in span_of():
+                continue
+            path = span_of()[u].path
+            files = sorted({r.split("::", 1)[0] for (tids,) in graph.ro_query(
+                f"MATCH (t)-[:{COVERS}]->(:Entity {{id: $id}}) RETURN t.test_ids", {"id": u}).result_set
+                for r in tids or ()})
+            if files:
+                prefixes = tuple(f + "::" for f in files)
+                sel.add([t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
+                        + _tests_in_files(graph, spans, files, listed, project), why)
+            users = [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
+                                                   "RETURN DISTINCT t.test_ids", [x.id for x in spans.get(path, ())])
+                     for r in tids or ()] + users_of_module(path)
+            sel.add([r for r in users if live(r)], why)
+            if not users and path not in sel.run_all:
+                sel.run_all.append(f"{path} (its code runs once per process)")
 
     def shared_by(ids: list[str]) -> list[str] | None:
         """The tests sharing what this code computes, beyond those its coverage names: every test of
@@ -5477,14 +5574,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         selected something."""
         if path in declared:
             return True  # a test that runs itself (add_test_files), not a change to its folder
-        candidates = set(spans) | set(modules) | ({r.split("::", 1)[0] for r in listed.ids} if listed else set())
         while scope:
-            found = [r for tids in _marked(graph, project) for r in tids
-                     if r == scope or r.startswith(scope + "/") or r.startswith(scope + "::")]
-            found += _tests_in_files(graph, spans, [p for p in candidates if p.startswith(scope + "/")],
-                                     listed, project)
-            found = [r for r in dict.fromkeys(found)  # what the runner will take, of tests still there
-                     if live(r) and _runnable(r, listed)]
+            found = folder_tests(scope)
             if not found and cold_folder(path, scope):
                 return True
             if found:
@@ -5505,6 +5596,23 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             scope = up
         sel.run_all.append(path)
         return True
+
+    tests_of_folder: dict[str, list[str]] = {}
+    folder_candidates: list[set[str]] = []
+
+    def folder_tests(scope: str) -> list[str]:
+        """The tests in a folder, as the runner will take them, of tests still there: once per
+        folder (a change adding thousands of files to one folder asks for it for each)."""
+        if scope not in tests_of_folder:
+            if not folder_candidates:
+                folder_candidates.append(set(spans) | set(modules)
+                                         | ({r.split("::", 1)[0] for r in listed.ids} if listed else set()))
+            found = [r for tids in _marked(graph, project) for r in tids
+                     if r == scope or r.startswith(scope + "/") or r.startswith(scope + "::")]
+            found += _tests_in_files(graph, spans, [p for p in folder_candidates[0] if p.startswith(scope + "/")],
+                                     listed, project)
+            tests_of_folder[scope] = [r for r in dict.fromkeys(found) if live(r) and _runnable(r, listed)]
+        return tests_of_folder[scope]
 
     tests_at: set[str] | None = None
 
@@ -5668,6 +5776,13 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add(_tests_in_files(graph, spans, [p for p in spans if (os.path.dirname(p) or ".") == pkg],
                                     listed, project), f"{path}: build constraints changed")
             ranges = [r for r in ranges if r != BUILD_CONSTRAINTS]
+        if _CI_PIPELINE.search(path) and not _is_submodule(source_root, path):
+            # a CI pipeline's definition: it may change what every test runs in, whatever it holds.
+            # (The tests naming it too: one may read it as data, and a recording that keeps the
+            # others' coverage -- a CI file is no code, see run_all_code -- re-records them.)
+            sel.run_all.append(path)
+            select_naming(path, f"names {path}", f"run code naming {path}", any_language=True)
+            continue
         if _CYTHON_SOURCE.search(path) and path not in spans:
             # a compiled module's source changed inside its functions: as if the Python code running
             # it had changed (its order and setup rules apply as to any change); else as before
@@ -5775,6 +5890,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 # others read its values too)
                 for tids, _kept, _only in covering:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function")
+                # what a function of it caches may be read by tests its coverage doesn't name
+                for (fid,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n.memoized = true "
+                                           "RETURN n.id", [x.id for x in file_spans or ()]):
+                    select_memo(fid, f"{path}:{outside[0][0]} outside any function, beside {span_of()[fid].name}, "
+                                     "which caches its result")
                 if test_module(path):  # its own import ran it, once: another test module may read it too
                     sel.add(live_importers(path), f"imports {path}, whose code outside any function changed")
             if file_spans is None and (covering or at_import):  # its load-time code is all there is
@@ -5984,6 +6104,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             prefixes = tuple(f + "::" for f in files)
             sel.add([t for t in all_ids if t.startswith(prefixes)] + _tests_in_files(graph, spans, files, listed, project),
                     f"shares {affected[fid].name}'s setup with the test that ran it first")
+    # code a cache runs once per process (a memoized function, or what only one calls): like the code
+    # above, its coverage names only the first test to reach it -- every test that can reach it
+    memo = _memo_anchors(graph, list(affected))
+    for fid, anchors in sorted(memo.items()):
+        for a in sorted(anchors):
+            name = span_of()[a].name if a in span_of() else a
+            select_memo(a, f"can reach {name}, which caches its result" if a == fid
+                        else f"can reach {name}, which caches what {affected[fid].name} computes")
     covered: set[str] = set()
     for fid, tids, kept, only in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[c:{COVERS}]->(f:Entity {{id: id}}) "
                                               "RETURN f.id, t.test_ids, t._cases, c._only", ids):
@@ -6104,6 +6232,82 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if not reached:
             sel.uncovered.append(fid)
     return finish()
+
+
+_MEMO_DEPTH = 4  # CALLS hops searched up from a changed function for the memoized ones it runs under
+
+
+def _memo_anchors(graph, ids: list[str]) -> dict[str, set[str]]:
+    """The memoized functions (a node marked `memoized`, see the Python ingestor's
+    `file_parser._mark_memoized`) each of `ids` may compute for: itself when memoized, and every one
+    calling it within _MEMO_DEPTH calls, on any path -- another caller, a test's included, doesn't
+    stop a cache from keeping what it computed. A cache keeps that for the rest of the process, so
+    its coverage, and that of what runs under it, names only the first test to run it. Walked down
+    from the memoized functions (few) rather than up from `ids` (a diff's, maybe thousands); below
+    another memoized function, that one stands for them (its callers: _memo_reach)."""
+    if not ids:
+        return {}
+    memo = [i for (i,) in graph.ro_query("MATCH (n:Entity) WHERE n.memoized = true RETURN n.id").result_set]
+    if not memo:
+        return {}
+    under: dict[str, set[str]] = defaultdict(set)  # function -> the memoized functions above it
+    frontier: dict[str, set[str]] = {m: {m} for m in memo}
+    for _ in range(_MEMO_DEPTH):
+        nxt: dict[str, set[str]] = defaultdict(set)
+        for f, c, cached in _rows(graph, "UNWIND $ids AS id MATCH (f:Entity {id: id})-[:CALLS]->(c:Entity) "
+                                         "RETURN f.id, c.id, c.memoized = true", sorted(frontier)):
+            if cached:
+                continue
+            new = frontier[f] - under[c]
+            if new:
+                under[c] |= new
+                nxt[c] |= new
+        if not nxt:
+            break
+        frontier = nxt
+    marked = set(memo)
+    out = {i: ({i} if i in marked else set()) | under.get(i, set()) for i in ids}
+    return {i: a for i, a in out.items() if a}
+
+
+def _memo_reach(graph, anchors: list[str]) -> dict[str, tuple[list, list[str]]]:
+    """For each memoized function, the tests that can reach it, as (test_ids, _cases, _only) rows: the
+    tests its coverage names, those calling it, and those running code that calls it, through any
+    caller within _MEMO_DEPTH calls (a caller run only under another cache is credited to that
+    one's first test too) -- and the memoized functions on the way no caller of which is known (an
+    attribute's `cached_property`, a call by name): who reads them, coverage alone can't say."""
+    def covering(ids: list[str]) -> list:
+        return _rows(graph, f"UNWIND $ids AS id MATCH (t)-[c:{COVERS}]->(f:Entity {{id: id}}) "
+                            "RETURN t.test_ids, t._cases, c._only", ids)
+    out: dict[str, tuple[list, list[str]]] = {}
+    for a in anchors:
+        rows: list = []
+        level, seen, memo_of, unknown = [a], {a}, {a: True}, []
+        for depth in range(_MEMO_DEPTH + 1):
+            rows += covering(level)
+            if depth == _MEMO_DEPTH:
+                break
+            callers: dict[str, list] = defaultdict(list)
+            for f, c, memo, test, tids in _rows(graph, "UNWIND $ids AS id MATCH (c:Entity)-[:CALLS]->(f:Entity {id: id}) "
+                                                       "RETURN f.id, c.id, c.memoized = true, c.is_test = true, c.test_ids",
+                                                level):
+                callers[f].append((c, bool(memo), bool(test), tids))
+            up = []
+            for f in level:
+                if not callers[f] and memo_of.get(f):
+                    unknown.append(f)
+                for c, memo, test, tids in callers[f]:
+                    if test:
+                        rows.append((tids, None, None))  # a test calling it
+                    elif c not in seen:
+                        seen.add(c)
+                        memo_of[c] = memo
+                        up.append(c)  # the tests running a caller reach it, cached or not
+            level = up
+            if not level:
+                break
+        out[a] = (rows, unknown)
+    return out
 
 
 def _runs_once_under(graph, spans: dict[str, list[Span]], modules: dict[str, str], folder: str,
@@ -6868,6 +7072,46 @@ _BINDS_DYNAMICALLY = re.compile(r"\b(globals|exec|locals|vars)\s*\(|(?<!\bmonkey
                                 r"|\bMonkeyPatch\b")
 
 
+def _binds_dynamically(text: str) -> bool:
+    """Whether Python source may bind names at run time (`_BINDS_DYNAMICALLY`), read in its code, not
+    its strings or comments -- unless its code reaches a name by a string (`getattr(m, "__dict__")`,
+    `eval("globals()")`): then its strings count too."""
+    code = _code_only(text)
+    return bool(_BINDS_DYNAMICALLY.search(code) or _RUNS_CODE.search(code)
+                or (_BY_STRING.search(code) and _BINDS_DYNAMICALLY.search(text)))
+
+
+# `exec` named in code but not called (`run = exec`): whatever string it runs may define a test
+_RUNS_CODE = re.compile(r"\bexec\b")
+
+
+# code that reaches a name or runs code given as a string, called or named
+_BY_STRING = re.compile(r"\b(?:eval|getattr|attrgetter|__getattribute__|compile|__import__|import_module|__builtins__|builtins)\b")  # (an alias too: `g = getattr`)
+
+
+def _code_only(text: str) -> str:
+    """Python source with its strings and comments blanked (same lines and columns): a test file
+    holding code as data (`SRC = "...globals()[name]..."`) binds nothing by it. Source that doesn't
+    tokenize comes back whole."""
+    import io
+    import tokenize
+
+    blank = {tokenize.STRING, tokenize.COMMENT, getattr(tokenize, "FSTRING_MIDDLE", tokenize.STRING)}
+    lines = io.StringIO(text).readlines()  # the tokenizer's lines: not split at a form feed or U+2028
+    try:
+        toks = [t for t in tokenize.generate_tokens(io.StringIO(text).readline) if t.type in blank]
+    except (tokenize.TokenError, SyntaxError):
+        return text
+    for t in toks:
+        (r0, c0), (r1, c1) = t.start, t.end
+        for r in range(r0, r1 + 1):
+            line = lines[r - 1]
+            a = c0 if r == r0 else 0
+            b = c1 if r == r1 else len(line.rstrip("\r\n"))
+            lines[r - 1] = line[:a] + " " * (b - a) + line[b:]
+    return "".join(lines)
+
+
 def _is_folder(source_root, path: str) -> bool | None:
     """Whether `path` is a folder of the new side (a Go id's package): a checkout's, on disk; a
     commit's, by the files its reader lists (`files`, cli's `read`); None when it can't tell."""
@@ -6917,7 +7161,7 @@ def drop_removed_tests(sel: Selection, source_root) -> Selection:
             text = _read(source_root, path)
             # missing, and no folder either (a Go id names its package's): gone
             scopes[path] = False if text is None and _is_folder(source_root, path) is False else None
-            if text is not None and path.endswith(".py") and not _BINDS_DYNAMICALLY.search(text):
+            if text is not None and path.endswith(".py") and not _binds_dynamically(text):
                 try:
                     scopes[path] = _python_module_scope(ast.parse(text))
                 except (SyntaxError, ValueError, RecursionError):

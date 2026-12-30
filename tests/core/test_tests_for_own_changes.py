@@ -88,13 +88,15 @@ def test_the_base_branchs_lockfile_and_workflow_dont_run_every_test(history):
     assert own["coverage_commit_lag"]["kept"] == 0, own
 
 
-def test_the_base_branchs_unrelated_change_is_left_out(history):
-    """The base branch edited h (another file, which nothing of the change's reaches): tested there."""
+def test_the_base_branchs_unrelated_change_still_runs_its_tests(history):
+    """The base branch edited h (another file, which nothing static links to the change): test_h's
+    run at the base differs from its recording from h on, and nothing proves it can't reach g from
+    there (a dispatch table, a getattr): it runs."""
     _, run = history
     own, wide = run({"other.py": OTHER.replace("x - 1", "x - 1 + 0")}, {"lib.py": LIB.replace("x * 2", "x * 2 + 0")})
     assert "test_h" in _tests(wide), wide
-    assert _tests(own) == {"test_g"}, own
-    assert own["coverage_commit_lag"] == {"from": own["coverage_commit_lag"]["from"], "kept": 0, "left_out": 1}, own
+    assert _tests(own) == {"test_g", "test_h"} and not own["run_all"], own
+    assert own["coverage_commit_lag"] == {"from": own["coverage_commit_lag"]["from"], "kept": 1, "left_out": 0}, own
 
 
 def test_a_function_the_base_branch_made_call_the_change_runs_its_tests(history):
@@ -108,14 +110,16 @@ def test_a_function_the_base_branch_made_call_the_change_runs_its_tests(history)
 
 
 def test_a_test_the_base_branch_added_runs_when_it_reaches_the_change(history):
-    """A test added on the base branch after the recording, which calls g, has no coverage: the pull
-    request's edit to g selects it. One calling only h doesn't run."""
+    """Tests added on the base branch after the recording have no coverage: they never ran, so none
+    is left out by what its code seems to call -- the one calling g, which the pull request edits,
+    and the one calling only h (a by-name guess can't prove it misses g)."""
     _, run = history
     tests = TESTS + "\n\ndef test_g_again():\n    assert g(3) == 6\n\n\ndef test_h_again():\n    assert h(3) == 2\n"
     # (synced by commit: the test file's lines are the graph's, so each test's own code is read; a graph
     # that may not hold the head reads the whole file, which names lib: both run then)
     own, _ = run({"tests/test_lib.py": tests}, {"lib.py": LIB.replace("x * 2", "x * 2 + 0")}, by_commit=True)
-    assert _tests(own) == {"test_g", "test_g_again"}, own
+    assert _tests(own) == {"test_g", "test_g_again", "test_h_again"}, own
+    assert own["coverage_commit_lag"]["left_out"] == 0, own
 
 
 def test_a_test_the_base_branch_added_runs_when_the_change_renames_what_it_calls(history):
@@ -124,19 +128,18 @@ def test_a_test_the_base_branch_added_runs_when_the_change_renames_what_it_calls
     _, run = history
     tests = TESTS + "\n\ndef test_g_again():\n    assert g(3) == 6\n\n\ndef test_h_again():\n    assert h(3) == 2\n"
     own, _ = run({"tests/test_lib.py": tests}, {"lib.py": LIB.replace("def g(", "def g2(")}, by_commit=True)
-    assert "test_g_again" in _tests(own) and "test_h_again" not in _tests(own), own
+    assert "test_g_again" in _tests(own), own
 
 
-def test_code_the_base_branch_removed_doesnt_select_the_tests_that_ran_it(history):
-    """The base branch renamed h to new code (and its test with it): the sync marks test_h as having
-    run removed code. That removal was tested where it landed; the pull request's edit to g doesn't
-    select test_h for it."""
+def test_a_test_the_base_branch_changed_runs(history):
+    """The base branch renamed h to new code, and its test with it: test_h runs, as everything the
+    base's changes select does; the pull request's edit to g selects test_g."""
     _, run = history
     own, wide = run({"other.py": "def h2(x):\n    return x - 2\n",
                      "tests/test_lib.py": TESTS.replace("from other import h", "from other import h2 as h")},
                     {"lib.py": LIB.replace("x * 2", "x * 2 + 0")})
     assert "test_h" in _tests(wide), wide
-    assert "test_h" not in _tests(own) and "test_g" in _tests(own), own
+    assert {"test_h", "test_g"} <= _tests(own) and not own["run_all"], own
 
 
 def test_a_test_the_base_branch_added_runs_when_the_change_edits_it_to_call_what_the_base_removed(history):
@@ -241,16 +244,3 @@ def test_own_changes_needs_base_and_head(history):
     root, _ = history
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--json", "--own-changes"])
     assert res.exit_code == 2 and "--own-changes needs --base and --head" in res.output, res.output
-
-
-def test_definitions_found_by_name_in_any_language():
-    from auryn.core import test_impact_lag as lag
-
-    ruby = ["def k", "  g(1)", "end", "", "def other", "  1", "end"]
-    assert lag._block(ruby, "k")[:2] == ["def k", "  g(1)"]
-    java = ["  public static int k(", "      int x)", "  {", "    return g(x);", "  }", "  void other() {}"]
-    assert "    return g(x);" in lag._block(java, "k")
-    assert lag._definition_name("static int g(int x) {") == "g"
-    assert lag._definition_name("func (s *S) Run(x int) {") == "Run"
-    assert lag._definition_name("    y += g(1)") is None
-    assert lag.removed_definitions("--- a/x.c\n+++ b/x.c\n@@ -1 +1 @@\n-int g(int x) {\n+int g2(int x) {\n") == {"g"}
