@@ -3094,6 +3094,91 @@ namespace Other
     assert excused("T/A.cs::P", FromSources={"Issue#1": 3}) == set()  # a data source's skip: rows unknown
 
 
+def test_dotnet_class_level_ignore_is_read_as_static_skip(tmp_path):
+    """Class-level [Ignore] (and Skip = "...") applies to every test method in the class,
+    partial parts, and derived classes; #if-guarded or unrelated classes are not excused."""
+    _write(tmp_path, {"T/Ignored.cs": r"""
+namespace N;
+
+[Ignore("class reason")]
+public class IgnoredSuite
+{
+    [Test]
+    public void M1() { }
+
+    [Test]
+    public void M2() { }
+
+    public class Inner
+    {
+        [Test]
+        public void NotInherited() { }
+    }
+}
+
+[TestFixture, Ignore]
+public class IgnoredNoReason
+{
+    [Test]
+    public void M() { }
+}
+
+[Ignore("base reason")]
+public abstract class IgnoredBase
+{
+    [Test]
+    public void FromBase() { }
+}
+
+public class DerivedFromIgnored : IgnoredBase
+{
+    [Test]
+    public void Own() { }
+}
+
+public partial class PartialIgnored
+{
+    [Test]
+    public void M() { }
+}
+
+#if SOME_FLAG
+[Ignore("conditional")]
+public class GuardedIgnored
+{
+    [Test]
+    public void M() { }
+}
+#endif
+
+public class NormalSuite
+{
+    [Test]
+    public void M() { }
+}
+""", "T/PartialIgnored.Attr.cs": r"""
+namespace N;
+
+[Ignore("partial reason")]
+public partial class PartialIgnored { }
+"""})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+
+    def excused(rid, **reasons):
+        out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped=set(reasons), secs=0, reasons=reasons)
+        return static.excused(rid, out)
+
+    assert excused("T/Ignored.cs::IgnoredSuite", M1={"class reason": 1}, M2={"class reason": 2}) == {"M1", "M2"}
+    assert excused("T/Ignored.cs::IgnoredSuite", M1={"other reason": 1}) == set()
+    assert excused("T/Ignored.cs::IgnoredSuite::Inner", NotInherited={"class reason": 1}) == set()
+    assert excused("T/Ignored.cs::IgnoredNoReason", M={"": 1}) == {"M"}
+    assert excused("T/Ignored.cs::DerivedFromIgnored", FromBase={"base reason": 1}, Own={"base reason": 1}) == {
+        "FromBase", "Own"}
+    assert excused("T/Ignored.cs::PartialIgnored", M={"partial reason": 1}) == {"M"}
+    assert excused("T/Ignored.cs::GuardedIgnored", M={"conditional": 1}) == set()
+    assert excused("T/Ignored.cs::NormalSuite", M={"class reason": 1}) == set()
+
+
 def test_dotnet_static_skip_bases_bind_as_the_compiler_binds_them(tmp_path):
     """Another project's type of the same name, a sibling namespace's `using`, or a global base a
     namespace's own `using` hides lends no static skip; a theory's Skip covers its data sources."""
