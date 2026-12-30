@@ -276,10 +276,14 @@ Z_HELPER = FILES["tests/flow/test_z.py"].replace(
      "        from tests.flow.test_z import TestZ\n        return TestZ().zhelp()\n",
      "tests/flow/test_z.py": "from tests.flow.base import FlowBase\n\n\n" + Z_HELPER.replace(
          "class TestZ:", "class TestZ(FlowBase):")},
+    # a lookup in the class's namespace
+    {"tests/flow/test_z.py": Z_HELPER + '\n\ndef dyn():\n    return vars(TestZ)["zh" + "elp"](TestZ())\n'},
+    # a base no pass resolves (a mixin from a package outside the repository) may call it on itself
+    {"tests/flow/test_z.py": "from vendor.mixins import Hooks\n\n\n" + Z_HELPER.replace("class TestZ:", "class TestZ(Hooks):")},
     # a special method: `TestZ()()` names nothing
     {"tests/flow/test_z.py": Z_HELPER.replace("    def zhelp(self):", "    def __call__(self):")},
 ], ids=["none", "conftest-fixture", "getattr", "inherited-template-method", "alias", "mixin", "module-function-above",
-        "lambda-mixin", "importer-of-base", "same-named-base-method", "special-method"])
+        "lambda-mixin", "importer-of-base", "same-named-base-method", "vars", "unresolved-base", "special-method"])
 def test_a_method_reached_from_outside_where_no_pass_resolves_keeps_the_folder_fallback(graph, tmp_path, monkeypatch,
                                                                                          extra):
     project = _project(graph, tmp_path, monkeypatch, {**FILES, "tests/flow/test_z.py": Z_HELPER, **extra})
@@ -322,3 +326,12 @@ def test_a_subclass_with_ancestors_deeper_than_the_walk_counts_as_called_from_ou
     _project(graph, tmp_path, monkeypatch, files)
     zhelp = graph.ro_query("MATCH (:Entity {name: 'TestZ'})-[:HAS_METHOD]->(m {name: 'zhelp'}) RETURN m.id").result_set[0][0]
     assert test_impact._class_of_tests(graph, [zhelp])[zhelp].outside is True
+
+
+def test_a_standard_library_base_keeps_the_class_only_selection(graph, tmp_path, monkeypatch):
+    """`unittest.TestCase` calls only its own hooks: TestZ's tests stand for its helper."""
+    files = {**FILES, "tests/flow/test_z.py": "import unittest\n\n\n" + Z_HELPER.replace(
+        "class TestZ:", "class TestZ(unittest.TestCase):")}
+    project = _project(graph, tmp_path, monkeypatch, files)
+    sel = _select(project, "tests/flow/test_z.py", "return 5", line="x = 0")
+    assert set(sel["tests"]) == {"tests/flow/test_z.py::TestZ::test_z"}, sel

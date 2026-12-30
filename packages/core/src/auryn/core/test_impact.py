@@ -39,6 +39,7 @@ It also reports `uncovered`: changed functions no test runs, for a missing-tests
 from __future__ import annotations
 
 import bisect
+import builtins
 import itertools
 import json
 import ntpath
@@ -47,6 +48,7 @@ import posixpath
 import queue
 import re
 import subprocess
+import sys
 import threading
 from collections import defaultdict
 from collections.abc import Iterable
@@ -3244,6 +3246,9 @@ class _ClassTests:
 
 
 _CLASS_DEPTH = 8  # EXTENDS hops followed from a test class, up and down; deeper: the fallbacks stay
+# the roots of names a class may extend without a pass resolving them that call none of its methods
+# by name but their own hooks (`object`, `unittest.TestCase`, `abc.ABC`, `typing.Generic`)
+_STANDARD_NAMES = frozenset(sys.stdlib_module_names) | frozenset(dir(builtins)) | {"ABC", "Generic", "Protocol"}
 
 
 def _subtypes_of(graph, ids: list[str], depth: int) -> tuple[dict[str, set[str]], bool]:
@@ -3293,6 +3298,7 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
         return out
     owner: dict[str, str] = {}
     info: dict[str, tuple[str | None, str | None, bool, list[str]]] = {}  # id -> name, path, is_test, test_ids
+    opaque: set[str] = set()  # classes with a base no pass resolved, beyond the standard library
     for mid, kid in _rows(graph, "UNWIND $ids AS id MATCH (k:Entity)-[:HAS_METHOD]->(:Entity {id: id}) "
                                  "WHERE coalesce(k.is_test, false) <> true RETURN id, k.id", ids):
         owner[mid] = kid
@@ -3305,10 +3311,12 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
     high = {c for c, ups in _supertypes(graph, classes, _CLASS_DEPTH + 1).items() if len(ups) > len(near[c])}
     ups = near  # whose test methods each class inherits
     holders = sorted(set(classes) | {a for c in classes for a in ups.get(c, ())})
-    for cid, name, path, is_test, tids in _rows(
+    for cid, name, path, is_test, tids, unresolved in _rows(
             graph, "UNWIND $ids AS id MATCH (c:Entity {id: id}) "
-                   "RETURN id, c.name, coalesce(c.file_path, c.path), c.is_test, c.test_ids", holders):
+                   "RETURN id, c.name, coalesce(c.file_path, c.path), c.is_test, c.test_ids, c.unresolved_bases", holders):
         info[cid] = (name, path, bool(is_test), list(tids or ()))
+        if any(str(b).split(".")[0].split("[")[0] not in _STANDARD_NAMES for b in unresolved or ()):
+            opaque.add(cid)
     methods: dict[str, set[str]] = defaultdict(set)  # class id -> its methods' ids
     method_name: dict[str, str] = {}
     test_ids_of: dict[str, list[str]] = defaultdict(list)  # class id -> its test methods' runner ids
@@ -3353,7 +3361,8 @@ def _class_of_tests(graph, ids: list[str]) -> dict[str, _ClassTests]:
         bases = {a for c in cs for a in ups.get(c, ())} - set(cs)  # (of every class of them: a mixin too)
         inherited = {m: info.get(a, (None, None))[1] or "" for a in bases for m in methods.get(a, ()) if m not in members}
         above = {info.get(a, (None, None))[1] or "" for a in bases}
-        outside = outside or not all(inherited.values()) or not all(above)
+        # a base no pass resolved (a mixin from elsewhere) may call it on itself, unseen
+        outside = outside or not all(inherited.values()) or not all(above) or bool(opaque & (set(cs) | bases))
         out[mid] = _ClassTests(info.get(kid, (None,))[0] or "", rids, {(f, n) for f, n in told if f and n}, outside,
                                {method_name[m].rsplit(".", 1)[-1] for m in seen if method_name.get(m)}, members,
                                inherited, above)
@@ -6405,7 +6414,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             def body(x) -> str:
                 return "\n".join(ln for n, ln in enumerate(scan_lines[x.path][x.lo - 1:x.hi], x.lo) if n not in skips[x.path])
 
-            dynamic = re.compile(r"\b(?:getattr|methodcaller|attrgetter)\s*\(|__dict__\s*\[")
+            dynamic = re.compile(r"\b(?:getattr|methodcaller|attrgetter|vars|getmembers)\s*\(|__dict__\s*\[")
             # by name too, through the classes' own methods (in any of those files): one using it (a
             # call no pass resolved), or looking a name up, passes it on to whatever calls it. A method
             # of a class they extend passes it on when it calls it on itself (a template method);
