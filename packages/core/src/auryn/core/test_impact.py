@@ -3152,7 +3152,9 @@ def _reads_through(text: str | None, path: str, names: set[str]) -> bool:
         stem = posixpath.basename(posixpath.dirname(path)) or stem
     alt = "|".join(map(re.escape, sorted(names)))
     s = re.escape(stem)
-    return bool(re.search(rf"(?<![\w$]){s}\s*\.\s*(?:{alt})(?![\w$])", text)
+    # the module under a name of the importer's own (`import lib as m`, `from pkg import lib as m`)
+    local = "|".join([s] + [re.escape(a) for a in re.findall(rf"(?<![\w$]){s}\s+as\s+([A-Za-z_]\w*)", text)])
+    return bool(re.search(rf"(?<![\w$])(?:{local})\s*\.\s*(?:{alt})(?![\w$])", text)
                 or re.search(rf"\bfrom\s+[\w.]*\b{s}\s+import\s*(?:\([^)]*|[^\n]*?)(?<![\w$])(?:{alt})(?![\w$])", text)
                 or (re.search(rf"\bfrom\s+[\w.]*\b{s}\s+import\s*\*", text) and reads_name(text, names)))
 
@@ -5463,6 +5465,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
     spans_by_id: dict[str, Span] = {}
 
+
+    def add_module_users(path: str, why: str) -> None:
+        """The tests using `path` as a module (`users_of_module`), or every test when it can't tell
+        (a module run once per process: its empty answer)."""
+        using = users_of_module(path)
+        sel.add(using, why)
+        if not using and path in modules:
+            sel.run_all.append(path)
     def span_of() -> dict[str, Span]:
         if not spans_by_id:
             spans_by_id.update((x.id, x) for xs in spans.values() for x in xs)
@@ -6017,15 +6027,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             why = f"{path}: a changed import binds what no one knows"
             at_load(path, file_spans, why)
             # ...and a test reading a name of the module (`lib.sep`) may have read one it bound
-            using = users_of_module(path)
-            sel.add(using, why)
-            if not using and path in modules:
-                sel.run_all.append(path)
+            add_module_users(path, why)
         elif ranges and path in modules and (names := import_names(path)) and any(
                 _reads_through(_read(source_root, f), path, names) for f in importing_files({path})):
             # a name it bound (or binds) read through the module by a file importing it (`lib.sep`,
             # `from lib import sep`): the tests using the module
-            sel.add(users_of_module(path), f"{path}: a changed import binds a name its importers read")
+            add_module_users(path, f"{path}: a changed import binds a name its importers read")
         if file_changed and test_module(path):
             # a test module's function may run at its import (`LIMIT = make_limit()`), credited to
             # its own tests: a test module importing it found it loaded, so coverage can't show it

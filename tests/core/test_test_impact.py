@@ -1468,6 +1468,9 @@ def test_deleting_a_files_first_lines_is_no_build_constraint_change():
 
 @pytest.mark.parametrize("text, reads", [
     ("import lib\nlib.sep\n", True),
+    ("import pkg.lib as m\nm.sep\n", True),
+    ("from pkg import lib as backend\nbackend.sep\n", True),
+    ("import pkg.lib as m\nm.other\n", False),
     ("from pkg.lib import (\n    other,\n    sep,\n)\n", True),
     ("from lib import *\nprint(sep)\n", True),
     ("from lib import *\nprint(other)\n", False),
@@ -1475,8 +1478,9 @@ def test_deleting_a_files_first_lines_is_no_build_constraint_change():
     (None, True),
 ])
 def test_a_name_read_through_a_module(text, reads):
-    """Whether an importer of lib.py may read `sep` through lib (`lib.sep`, `from lib import sep`,
-    a star import and the word) -- not the same word bound elsewhere; a text that can't be read may."""
+    """Whether an importer of lib.py may read `sep` through lib (`lib.sep`, through an alias of the
+    module, `from lib import sep`, a star import and the word) -- not the same word bound elsewhere;
+    a text that can't be read may."""
     assert test_impact._reads_through(text, "pkg/lib.py", {"sep"}) is reads
     assert test_impact._reads_through("import pkg\npkg.sep\n" if text else None, "pkg/__init__.py", {"sep"}) is True
 
