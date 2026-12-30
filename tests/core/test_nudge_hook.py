@@ -10,6 +10,7 @@ import os
 import runpy
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -317,15 +318,21 @@ def test_only_the_first_few_searches_are_looked_up(indexed):
 
 def test_a_slow_graph_is_abandoned_within_the_budget(indexed):
     repo, provider = indexed
+    over = threading.Event()
 
     def slow(name):
-        time.sleep(3)
-        return provider(name)
+        # The abandoned lookup outlives the test: once it is over, it queries no graph, or the next
+        # test on this worker would see the query (test_delta_batched_deletes counted it, #1405).
+        over.wait(3)
+        return None if over.is_set() else provider(name)
 
     t0 = time.monotonic()
-    assert nudge_hook.pre_tool_use(
-        _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=slow, budget_s=0.3) == ""
-    assert time.monotonic() - t0 < 1.5
+    try:
+        assert nudge_hook.pre_tool_use(
+            _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=slow, budget_s=0.3) == ""
+        assert time.monotonic() - t0 < 1.5
+    finally:
+        over.set()
 
 
 def test_a_failing_graph_fails_open(indexed):

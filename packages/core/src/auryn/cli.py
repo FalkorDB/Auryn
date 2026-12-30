@@ -2132,11 +2132,15 @@ def _commit(root, ref) -> str | None:
 
 
 # Untracked files a build or a test run leaves that are no code nor configuration a run reads: the
-# metadata `pip install -e .` writes (`*.egg-info`), byte code, caches, build output, logs. Any other
-# untracked file (a module, a test, a `pytest.ini`) may change what the recording ran.
+# metadata `pip install -e .` writes (`*.egg-info`), byte code, caches, build output, logs, and what
+# a C/C++ coverage build writes beside its sources -- gcc's or clang's coverage notes and counts
+# (`*.gcno`, `*.gcda`, `*.gcov`, `*.profraw`), which a recording's own build leaves wherever the
+# project's .gitignore doesn't name them (a vendored dependency's folder). Any other untracked file
+# (a module, a test, a `pytest.ini`, an `.obj` a test may read as a 3D model) may change what the
+# recording ran.
 _ARTIFACT_DIRS = re.compile(r"(?:^|/)(?:[^/]+\.(?:egg-info|dist-info)|\.eggs|__pycache__|\.pytest_cache|\.mypy_cache|"
                             r"\.ruff_cache|\.tox|\.nox|build|dist|node_modules|target|obj)/")
-_ARTIFACT_FILES = re.compile(r"(?:\.py[cod]|\.log|(?:^|/)\.coverage(?:\.[^/]*)?)$")
+_ARTIFACT_FILES = re.compile(r"(?:\.py[cod]|\.log|\.gcno|\.gcda|\.gcov|\.profraw|(?:^|/)\.coverage(?:\.[^/]*)?)$")
 
 
 def _clean(root) -> bool:

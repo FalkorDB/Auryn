@@ -23,13 +23,16 @@ _SOURCES = {
 
 
 def _queries(monkeypatch, graph, run) -> int:
-    """How many queries `run` sends, reads and writes, but for the catalog polls while an index builds
-    (graph_client.await_indexes), whose number depends on time."""
+    """How many queries `run` sends to `graph`, reads and writes, but for the catalog polls while an
+    index builds (graph_client.await_indexes), whose number depends on time. The patch is on the class,
+    so it also sees every other graph's queries in this process: a thread an earlier test left running
+    (test_nudge_hook's abandoned slow lookup) counted one more (#1405)."""
     sent = []
     with monkeypatch.context() as m:
         for name in ("query", "ro_query"):
             real = getattr(type(graph), name)
-            m.setattr(type(graph), name, lambda self, *a, _real=real, **k: (sent.append(a), _real(self, *a, **k))[1])
+            m.setattr(type(graph), name, lambda self, *a, _real=real, **k: (
+                sent.append(a) if self.name == graph.name else None, _real(self, *a, **k))[1])
         run()
     return sum("db.indexes" not in str(a[0]) for a in sent)
 
