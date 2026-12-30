@@ -26,7 +26,8 @@ from auryn.core.graph_client import GraphWriter
 
 RUST = {
     "Cargo.toml": '[package]\nname = "proj"\nversion = "0.1.0"\nedition = "2021"\n',
-    "src/lib.rs": "pub mod error;\npub mod hot;\npub mod other;\npub mod pool;\npub mod user;\npub mod aliases;\npub mod typed;\n",
+    "src/lib.rs": "pub mod error;\npub mod hot;\npub mod other;\npub mod pool;\npub mod user;\npub mod aliases;\npub mod typed;\n"
+                 "pub mod consts;\npub mod consts2;\npub mod facade;\npub mod reader;\n",
     "src/pool.rs": textwrap.dedent("""\
         use std::io::Read;
         use std::sync::Mutex;
@@ -94,6 +95,11 @@ RUST = {
             w.count
         }
         """),
+    # a glob re-export: the code reading through it names nothing it declares
+    "src/consts.rs": "pub const LIMIT: u8 = 3;\n",
+    "src/consts2.rs": "pub const LIMIT: u8 = 4;\n",
+    "src/facade.rs": "pub use crate::consts::*;\n",
+    "src/reader.rs": "pub fn limit() -> u8 {\n    let l = crate::facade::LIMIT;\n    l + 1\n}\n",
     # a type alias over two lines: the code naming it names what it stands for
     "src/typed.rs": "pub type Wrapped =\n    crate::pool::Workers;\n",
     # a `Workers` of its own: a change to pool.rs's is not one to it
@@ -174,6 +180,7 @@ RUST_RUNS = {
     "test_path": {"src/aliases.rs": ["via_path"]},
     "test_glob": {"src/aliases.rs": ["via_glob"]},
     "test_wrapped": {"src/hot.rs": ["wrapped"]},
+    "test_limit": {"src/reader.rs": ["limit"]},
 }
 
 # (edits: path -> (old, new) or a new file's text; the tests selected; whether main ran every test)
@@ -306,3 +313,19 @@ def test_a_declaration_change_selects_the_tests_running_code_naming_it(graph, tm
     sel = json.loads(res.stdout)
     assert not sel["run_all"], sel["run_all"]
     assert {t.split("::")[0].rsplit("/", 1)[-1].removesuffix(".py") for t in sel["tests"]} == expected, sel["tests"]
+
+
+@pytest.mark.parametrize("edits", [
+    {"src/facade.rs": ("crate::consts::*", "crate::consts2::*")},  # a declaration-only file
+    {"src/reader.rs": ("pub fn limit", "pub use crate::consts2::*;\n\npub fn limit")},  # a measured one
+])
+def test_a_changed_glob_re_export_runs_every_test(graph, tmp_path, monkeypatch, edits):
+    """What a glob re-export passes on (`pub use crate::consts::*;`) no name says, nor any edge:
+    code reads it through the module (`crate::facade::LIMIT`) with no import. An existing file
+    changing one runs every test (a new file's had no reader)."""
+    root, repo, base = _setup(graph, tmp_path, monkeypatch, RUST, RUST_RUNS)
+    head = _change(root, repo, edits)
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    (path,) = edits
+    assert json.loads(res.stdout)["run_all"] == [f"{path} (a changed glob re-export passes on what no name says)"]

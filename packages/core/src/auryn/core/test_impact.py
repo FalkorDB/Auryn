@@ -5649,6 +5649,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     found[sp.id] = sp
         return list(found.values()), macro_files, outer
 
+    def glob_reexport_changed(path: str) -> bool:
+        """Whether an existing file of a declarative language changed a glob re-export (`pub use
+        a::*;`): what it passes on no name says, nor any edge (`crate::facade::LIMIT` needs no
+        import) -- every test runs. A new file's had no reader."""
+        old = _read(old_root, path) if old_root is not None else None
+        if old is None or _glob_reexports(_read(source_root, path)) == _glob_reexports(old):
+            return False
+        if not any(r.startswith(path + " ") for r in sel.run_all):
+            sel.run_all.append(f"{path} (a changed glob re-export passes on what no name says)")
+        return True
+
     def refer_declarations(path: str, parts: list[tuple[int, int]]) -> list[tuple[int, int]] | None:
         """A change to code outside any function of a declarative language's file (`_DECLARATIVE`),
         read by name: the tests running code that names what it declares, and the functions of an
@@ -5663,6 +5674,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         new_text, old_text = _read(source_root, path), _read(old_root, path)
         if new_text is None:
             return None
+        if glob_reexport_changed(path):
+            return []  # (every test: run_all, below)
         file_spans = spans.get(path, [])
         where, loose = place_functions(path)
         by_id = {sp.id: sp for sp in file_spans}
@@ -6574,8 +6587,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             changed_spans[s.id] = s
         # (a declarative language's import -- Rust's `use super::*;` -- runs nothing as the file loads,
         # and no code reads it through the module as it runs: it is read by name, refer_declarations)
-        if not ranges or _declarative(path) is not None:
+        if not ranges:
             pass
+        elif _declarative(path) is not None:
+            glob_reexport_changed(path)
         elif import_names(path) is None:
             # what a changed import binds isn't known (a star import): load-time code, wherever the
             # diff puts the change -- a deleted first line is on the function or blank line below it
@@ -7655,6 +7670,12 @@ def _decl_context(text: str, path: str) -> _DeclContext:
                               else m.group(0), text)  # (comments blanked, their lines kept: line k is line k)
     return _DeclContext(flat, flat.splitlines(), raw.splitlines(), _blocks(text, path),
                         stmts, [lo for lo, _hi, _j in stmts], attributes)
+
+
+def _glob_reexports(text: str | None) -> set[str]:
+    """A Rust file's glob re-exports (`pub use a::*;`), as written."""
+    return {re.sub(r"\s+", "", stmt) for _lo, _hi, stmt in _spans(text or "")
+            if _REEXPORT.match(stmt) and re.search(r"\*\s*}?\s*;", stmt)}
 
 
 def _use_bindings(stmt: str) -> dict[str, str]:
