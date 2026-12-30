@@ -521,8 +521,20 @@ def test_module_members_are_resolved_on_the_standard_library_only(tmp_path, monk
 def test_the_embedded_watchdog_stays_self_contained():
     # the session fixture's watchdog (open_embedded) is credited to every DB test only while it
     # qualifies: its `ps` by an absolute system path
+    import ast
+
     from auryn.core import embedded_watchdog
-    assert child_coverage._self_contained(os.path.realpath(embedded_watchdog.__file__)) is not None
+    path = os.path.realpath(embedded_watchdog.__file__)
+    with open(path, "rb") as fh:
+        tree = ast.parse(fh.read())
+    starts = [n for n in ast.walk(tree) if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
+              and n.func.attr == "run" and isinstance(n.func.value, ast.Name) and n.func.value.id == "subprocess"]
+    assert len(starts) == 2  # /bin/ps, /usr/bin/ps
+    for call in starts:  # what it starts, on any OS
+        assert child_coverage._spawns_safely(call, {"subprocess": "subprocess", "sys": "sys"}, set()), ast.unparse(call)
+    if os.name == "posix":  # where it runs (watch() starts none elsewhere), as a whole; on Windows its
+        # `select` is an extension module outside the stdlib folder, which the check can't vouch for
+        assert child_coverage._self_contained(path) is not None
 
 
 # a project folder ahead of the system's on PATH, holding a `ps` that is a Python script isolated by
