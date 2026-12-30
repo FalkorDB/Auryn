@@ -354,6 +354,8 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import os\np = getattr(os, 'path')\np.os.open('x', 1)\n", False),
     ("import sys\nsys.breakpointhook()\n", False),
     ("import sys\nopen(*[sys.argv[0], 'w'])\n", False),
+    ("import os\nF = type(os.walk)\nmatch os.walk:\n    case F(__name__=g):\n        pass\n", False),
+    ("import os\nmatch 1:\n    case int(real=r):\n        pass\n", False),
     ("import sys\nopen(sys.argv[0], **{'mode': 'w'})\n", False),
     ("import os\n[f for f in os.supports_fd]\n", False),
     ("import os\nos.path.join('a', 'b')\n", True),

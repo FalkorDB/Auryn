@@ -563,6 +563,8 @@ def _contained(tree) -> bool:
         if isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value != "__main__" \
                 and "__" in node.value and id(node) not in docs:
             return False  # a dunder name in a string: what attrgetter, a format field... reach it by
+        if isinstance(node, ast.Match):
+            return False  # a class pattern looks attributes up by name (`case F(__globals__=g)`)
         if isinstance(node, ast.Call) and (any(isinstance(x, ast.Starred) for x in node.args)
                                            or any(k.arg is None for k in node.keywords)):
             return False  # `f(*args)`, `f(**kw)`: what a call is handed, unchecked
