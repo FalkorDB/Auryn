@@ -192,11 +192,11 @@ RUST_CASES = {
     "an associated constant: the code naming its type": (
         {"src/pool.rs": ("pub const MAX: usize = 4;", "pub const MAX: usize = 8;")},
         {"test_start", "test_user", "test_mod", "test_alias", "test_path", "test_wrapped"}),
-    # (beside a changed function: the tests running the file's code -- not every test, as for a
-    # module code reads as it runs that nothing uses: a glob import is no object a test reads)
+    # (beside a changed function: that function's tests -- a glob import runs nothing as the file
+    # loads, and no test reads it through the module, so neither every test nor the folder's)
     "a test module appended, importing its parent's names by a glob": (
         {"src/hot.rs": ("    y + 1\n}\n", "    y + 2\n}\n\n#[cfg(test)]\nmod tests {\n    use super::*;\n}\n")},
-        {"test_spare", "test_err", "test_wrapped"}),
+        {"test_spare"}),
     "an attribute of an enum: the code naming it": (
         {"src/error.rs": ("#[derive(Debug)]", "#[derive(Debug, Clone)]")}, {"test_err", "test_glob"}),
     "a parameter of a trait's function, on a line of its own: the code calling it": (

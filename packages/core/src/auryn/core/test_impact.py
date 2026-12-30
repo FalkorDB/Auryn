@@ -6572,17 +6572,18 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # deleted import on a blank line, as at a file's top: then only its readers say who it reaches)
         for s in import_readers(path, file_spans):
             changed_spans[s.id] = s
-        if ranges and import_names(path) is None:
+        # (a declarative language's import -- Rust's `use super::*;` -- runs nothing as the file loads,
+        # and no code reads it through the module as it runs: it is read by name, refer_declarations)
+        if not ranges or _declarative(path) is not None:
+            pass
+        elif import_names(path) is None:
             # what a changed import binds isn't known (a star import): load-time code, wherever the
             # diff puts the change -- a deleted first line is on the function or blank line below it
             why = f"{path}: a changed import binds what no one knows"
             at_load(path, file_spans, why)
-            # ...and a test reading a name of the module (`lib.sep`) may have read one it bound --
-            # where a module is an object code reads as it runs: a declarative language's import
-            # (Rust's `use super::*;`) is read by name, by the code naming what it binds
-            if _declarative(path) is None:
-                add_module_users(path, why)
-        elif ranges and path in modules and _declarative(path) is None and (names := import_names(path)) and any(
+            # ...and a test reading a name of the module (`lib.sep`) may have read one it bound
+            add_module_users(path, why)
+        elif path in modules and (names := import_names(path)) and any(
                 _reads_through(_read(source_root, f), path, names) for f in importing_files({path})):
             # a name it bound (or binds) read through the module by a file importing it (`lib.sep`,
             # `from lib import sep`): the tests using the module
