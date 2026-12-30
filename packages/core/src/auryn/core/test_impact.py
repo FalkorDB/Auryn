@@ -5224,12 +5224,13 @@ def _without_metadata(text: str) -> dict | None:
     return data
 
 
-_METADATA_API = re.compile(r"\bimportlib[._]metadata\b|\bpkg_resources\b|\bPKG-INFO\b|\bMETADATA\b")
+_METADATA_API = re.compile(r"\bimportlib[._]metadata\b|\bfrom\s+importlib\s+import\b[^\n]*\bmetadata\b"
+                           r"|\bpkg_resources\b|\bPKG-INFO\b|\bMETADATA\b")
 
 
 def pyproject_dist_names(text: str | None) -> set[str]:
-    """The distribution names a pyproject.toml declares (`[project]`'s, Poetry's), each as written
-    and normalized (PEP 503: `-`, `_` and `.` alike); none when it doesn't parse."""
+    """The distribution names a pyproject.toml declares (`[project]`'s, Poetry's), normalized (PEP 503:
+    lower case, runs of `-`, `_` and `.` one `-`); none when it doesn't parse."""
     import tomllib
 
     try:
@@ -5241,19 +5242,23 @@ def pyproject_dist_names(text: str | None) -> set[str]:
     for table in (data.get("project"), tool.get("poetry")):
         name = table.get("name") if isinstance(table, dict) else None
         if isinstance(name, str) and name.strip():
-            norm = re.sub(r"[-_.]+", "-", name.strip()).lower()
-            out |= {name.strip(), norm, norm.replace("-", "_")}
+            out.add(_dist_key(name))
     return out
 
 
+def _dist_key(name: str) -> str:
+    return re.sub(r"[-_.]+", "-", name.strip()).lower()
+
+
 def _reads_dist_metadata(text: str, dists: set[str]) -> bool:
-    """Whether Python source `text` may read a distribution of `dists`' installed metadata: an API
-    reading it (`importlib.metadata`, `pkg_resources`, a `METADATA`/`PKG-INFO` file) and one of the
-    names, in any case."""
+    """Whether Python source `text` may read a distribution of `dists`' installed metadata (names as
+    pyproject_dist_names gives them): an API reading it (`importlib.metadata`, `from importlib import
+    metadata`, `pkg_resources`, a `METADATA`/`PKG-INFO` file) and one of the names, spelled any way
+    the same distribution is (`My.Pkg`, `my_pkg`, `my-pkg`)."""
     if not dists or not _METADATA_API.search(text):
         return False
-    low = text.lower()
-    return any(d.lower() in low for d in dists)
+    flat = _dist_key(text)
+    return any(re.search(rf"(?<![a-z0-9]){re.escape(d)}(?![a-z0-9])", flat) for d in dists)
 
 
 def pyproject_metadata_only(old: str | None, new: str | None) -> bool:
@@ -5962,6 +5967,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                               and base in text_of(f) and measured(f)
                               and (f.endswith(".py") or names_file(literals_of(f), path))], why_reader)
 
+    def py_sources() -> list[str]:
+        """Every Python file of code or tests the graph or the recording knows."""
+        return [f for f in sorted(set(spans) | set(modules) | set(test_files_of())) if f.endswith(".py")]
+
     def select_reading(path: str, readers: list[str], why_reader: str) -> None:
         """The tests running code of the files `readers`, which read `path`'s data, and the tests
         that what they compute may reach: shared setup, code run once per process, the users of a
@@ -6465,7 +6474,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     for path, ranges in changed.items():
         if (posixpath.basename(path) == "pyproject.toml" and old_root is not None
                 and not any(d.lower() in _DATA_DIRS for d in path.split("/")[:-1])  # (test data: as before)
-                and pyproject_metadata_only(_read(old_root, path), _read(source_root, path))):
+                and pyproject_metadata_only(_read(old_root, path), _read(source_root, path))
+                and all(raw_text(f) is not None for f in sorted(set(spans) | set(modules)) if f.endswith(".py"))):
+            # (a file of the graph's that can't be read may read it: as before)
             # its description, classifiers, urls...: what an index shows, as documentation -- but for
             # what may read it: the tests whose files name it (a check that each summary fits PyPI),
             # and those running code that names it (a helper reading the manifest for them)
@@ -6473,12 +6484,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                           f"run code naming {path}, whose metadata changed", any_language=True)
             # ...and what reads it installed (`importlib.metadata.metadata("pkg")["Summary"]`): the
             # files naming its distribution beside an API reading installed metadata
+            # (a conftest's fixture reading it, measured or not: every test below it), unless a file
+            # that may be one can't be read -- then as before
             dists = pyproject_dist_names(_read(old_root, path)) | pyproject_dist_names(_read(source_root, path))
-            reads = [f for f in sorted(set(spans) | set(modules) | set(test_files_of()))
-                     if f.endswith(".py") and _reads_dist_metadata(text_of(f), dists)]
+            candidates = py_sources()
+            reads = [f for f in candidates if _reads_dist_metadata(text_of(f), dists)]
             why = f"reads the installed metadata {path} gives"
-            sel.add([r for r in dict.fromkeys(_tests_in_files(graph, spans, [f for f in reads if f in test_texts],
-                                                              listed, project)) if live(r) and _runnable(r, listed)], why)
+            below = [posixpath.dirname(f) for f in reads if posixpath.basename(f) == "conftest.py"]
+            in_files = {f for f in reads if f in test_texts} | {
+                f for f in candidates if any(not d or f.startswith(d + "/") for d in below)}
+            sel.add([r for r in dict.fromkeys(_tests_in_files(graph, spans, in_files, listed, project))
+                     if live(r) and _runnable(r, listed)], why)
             select_reading(path, [f for f in reads if measured(f)], why)
             continue
         if BUILD_CONSTRAINTS in ranges:  # a Go file now compiled, or no longer: its package's tests

@@ -103,11 +103,14 @@ def test_any_other_edit_is_not_metadata_only(why, base, pairs):
 
 def test_dist_names_and_metadata_readers():
     assert test_impact.pyproject_dist_names(PEP621) == {"pkg"}
-    assert test_impact.pyproject_dist_names('[project]\nname = "My.Pkg_x"\n') == {"My.Pkg_x", "my-pkg-x", "my_pkg_x"}
+    assert test_impact.pyproject_dist_names('[project]\nname = "My.Pkg_x"\n') == {"my-pkg-x"}
     assert test_impact.pyproject_dist_names("not toml [") == set()
     reads = test_impact._reads_dist_metadata
     assert reads("import importlib.metadata as im\nim.version('my-pkg-x')", {"my-pkg-x"})
-    assert reads("import pkg_resources\npkg_resources.get_distribution('My_Pkg_X')", {"my_pkg_x"})
+    assert reads("import pkg_resources\npkg_resources.get_distribution('My_Pkg_X')", {"my-pkg-x"})
+    assert reads("from importlib import metadata as im\nim.metadata('my.pkg.x')['Summary']", {"my-pkg-x"})
+    assert reads("from importlib import abc, metadata\nmetadata.metadata('my__pkg-x')", {"my-pkg-x"})
+    assert not reads("from importlib.metadata import version\nversion('my-pkg-xy')", {"my-pkg-x"})
     assert not reads("from importlib.metadata import version\nversion('other')", {"my-pkg-x"})
     assert not reads("print('my-pkg-x')", {"my-pkg-x"})
 
@@ -196,6 +199,39 @@ def test_selection_for_metadata_is_its_readers_and_everything_otherwise(graph, t
                 PEP621.replace('version = "1.0.0"', 'version = 1.0.0"')):
         got = sel(PEP621, new)
         assert (sorted(got.tests), got.run_all) == (sorted(before.tests), before.run_all)
+
+
+def test_a_conftest_fixture_reading_installed_metadata_selects_the_tests_below_it(graph, tmp_path):
+    root = tmp_path / "proj"
+    (root / "pkg").mkdir(parents=True)
+    (root / "pkg" / "__init__.py").write_text("")
+    (root / "pkg" / "lib.py").write_text("def area(w, h):\n    return w * h\n")
+    (root / "tests" / "sub").mkdir(parents=True)
+    (root / "tests" / "sub" / "conftest.py").write_text(
+        "import pytest\nfrom importlib import metadata\n\n\n@pytest.fixture\ndef summary():\n"
+        "    return metadata.metadata('pkg')['Summary']\n")
+    (root / "tests" / "sub" / "test_s.py").write_text("def test_s(summary):\n    assert summary\n")
+    (root / "tests" / "test_lib.py").write_text("from pkg.lib import area\n\n\ndef test_area():\n"
+                                                "    assert area(2, 2) == 4\n")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    test_impact.ingest_coverage(graph, {"tests/test_lib.py::test_area": {"pkg/lib.py": {2}, "tests/test_lib.py": {5}},
+                                        "tests/sub/test_s.py::test_s": {"tests/sub/test_s.py": {2}}})
+    new = _edit(PEP621, *META_ONLY[0][2])
+
+    def disk(p: str):
+        f = root / p
+        return f.read_text() if f.is_file() else None
+
+    got = test_impact.select_tests(graph, {"pyproject.toml": [(1, 1)]},
+                                   source_root=lambda p: new if p == "pyproject.toml" else disk(p),
+                                   old_root={"pyproject.toml": PEP621}.get)
+    assert (sorted(got.tests), got.run_all) == (["tests/sub/test_s.py::test_s"], [])
+    # a file of the graph's that can't be read: as before the rule (every test, here)
+    unread = test_impact.select_tests(graph, {"pyproject.toml": [(1, 1)]},
+                                      source_root=lambda p: new if p == "pyproject.toml" else (
+                                          None if p == "tests/sub/conftest.py" else disk(p)),
+                                      old_root={"pyproject.toml": PEP621}.get)
+    assert unread.run_all == ["pyproject.toml"]
 
 
 def test_a_pyproject_in_test_data_selects_as_before(graph, tmp_path):
