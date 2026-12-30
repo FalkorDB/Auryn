@@ -214,8 +214,9 @@ _TOPLEVEL_SKIP = (ast.Import, ast.ImportFrom, ast.FunctionDef, ast.AsyncFunction
 def _toplevel_source(body: list[ast.stmt], lines: list[str]) -> str | None:
     """The source lines of a module's top-level statements other than its imports, defs, classes and
     docstring: what it runs at import and no Function/Method/Class `source` holds (a settings dict, an
-    `app = Celery()`, a `send = app.task(fn)`). Whole lines, comment-only ones dropped, statements in
-    source order, cut at a statement once over _MAX_TOPLEVEL_SOURCE. None when there are none."""
+    `app = Celery()`, a `send = app.task(fn)`). Each statement's lines verbatim (a line that looks like a
+    comment may be inside a string), in source order, cut at a statement once over _MAX_TOPLEVEL_SOURCE.
+    None when there are none."""
     out: list[str] = []
     size = 0
     for i, stmt in enumerate(body):
@@ -225,7 +226,7 @@ def _toplevel_source(body: list[ast.stmt], lines: list[str]) -> str | None:
                 and isinstance(stmt.value.value, str):
             continue  # the module docstring
         end = getattr(stmt, "end_lineno", None) or stmt.lineno
-        chunk = [ln for ln in lines[stmt.lineno - 1:end] if ln.strip() and not ln.lstrip().startswith("#")]
+        chunk = lines[stmt.lineno - 1:end]
         size += sum(len(ln) + 1 for ln in chunk)
         if size > _MAX_TOPLEVEL_SOURCE:
             break

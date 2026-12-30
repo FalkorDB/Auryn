@@ -201,5 +201,5 @@ task's sender to the task by its name (`Topic`, `PUBLISHES_TO`/`SUBSCRIBES_TO`, 
 `Module`/`Package` also carry a hidden `_toplevel_source`: the lines of the module's
 top-level statements other than its imports, defs, classes and docstring (what it runs at
 import that no `source` holds: a settings dict, `app = Celery()`, `send = app.task(fn)`),
-comment-only lines dropped, capped at 64 KB. It is for the hooks that read stored source;
+verbatim, capped at 64 KB. It is for the hooks that read stored source;
 answers never carry it.

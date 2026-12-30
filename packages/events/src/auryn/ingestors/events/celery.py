@@ -8,40 +8,51 @@ The join key is the TASK NAME -- what Celery itself routes a message by -- as a 
     sender -PUBLISHES_TO {provenance: "celery", how, resolution}-> Topic(name) <-SUBSCRIBES_TO- task body
     sender -INVOKES {via: "celery", topics}-> task body                 (derived, as for every broker)
 
+The INVOKES is `via: "celery-eager"` when the sender runs the task in its own process (`.apply()`): that
+one is a dependency, so impact_of_diff follows it, while it leaves the asynchronous `celery` hop out.
+
 A task (the subscriber) is
 
-- a module-level function decorated `@app.task`, `@app.task(...)`, `@shared_task`, `@celery.task` (any
-  Celery app's `.task`): its name is the decorator's literal `name=`, else Celery's default
-  `<module dotted path>.<function>`;
+- a module-level function decorated `@app.task`, `@app.task(...)`, `@shared_task`, `@celery.task`: its
+  name is the decorator's literal `name=`, else Celery's default `<module dotted path>.<function>`;
 - a class deriving from Celery's `Task` (directly, or from a project class that does) with a `run`
-  method: the subscriber is `run`, the name the class's literal `name = "..."`, else
-  `<module>.<Class>`;
+  method, its own or inherited: the subscriber is that `run`, the name the class's literal
+  `name = "..."` (inherited, as Python resolves it), else `<module>.<Class>`;
 - `x = app.task(fn)` / `app.task(name="n")(fn)` / `app.register_task(Cls())` in a module's top-level
   code (read from the Module's hidden `_toplevel_source`, graph_model.TOPLEVEL_SOURCE).
 
-A decorator only counts in a module that uses Celery: it imports from `celery`, it creates the `Celery()`
-app, or it imports from a module that does (or from a package re-exporting it) -- so Huey's
-`@huey.task()` or Invoke's `@task` is not a Celery task.
+A task whose name is given but isn't a literal (`name=TASK_NAME`) is left out: its name is unknown.
+
+Celery is recognised by the names a module binds to it (_Context.receivers): what it imports from
+`celery`, the app it creates (`app = Celery()`, or `app = make_app()` where its own `make_app` calls
+`Celery()`), and the names it imports from a module that does either (or from a package re-exporting
+one). `@app.task`, a `Task` base, `app.send_task(...)` and `app.signature(...)` count only on such a
+name, so Huey's `@huey.task()`, Invoke's `@task` or a `luigi.Task` is no Celery task, even in a module
+that uses Celery too.
 
 A send (the publisher) is
 
 - `t.delay()`, `t.apply_async()`, `t.apply()`, `t.s()`, `t.si()`, `t.signature()`, `t.subtask()`,
-  `t.map()`, `t.starmap()`, `t.chunks()` on a task OBJECT that resolves statically: through the Python
-  ingestor's own call resolution (the CALLS edge to the `<task>.delay` placeholder it already writes:
-  import aliases included), or through the caller module's imports or its own tasks; `self.apply_async()`
-  in a bound task or a task class re-sends that task. Inside `chain()`/`group()`/`chord()`, a `|` pipe,
-  a `link=`/`link_error=` callback or an `add_periodic_task()` the edge says so in `how`;
+  `t.map()`, `t.starmap()`, `t.chunks()` on a task OBJECT that resolves statically: the Python
+  ingestor's own resolution of that call (its CALLS edge to the `<task>.delay` placeholder on the same
+  line: import aliases included), an import written in the function, the module's own task, or a
+  module-level import; `self.apply_async()` in a bound task or a task class re-sends that task. A name
+  the function binds itself (a parameter, an assignment) is not the module's task. Inside
+  `chain()`/`group()`/`chord()`, a `|` pipe, a `link=`/`link_error=` callback or an
+  `add_periodic_task()` the edge says so in `how`;
 - `app.send_task("name")`, `current_app.send_task("name")`, `signature("name")`, `app.signature("name")`
   with a COMPLETE string-literal name;
 - a `beat_schedule` / `CELERYBEAT_SCHEDULE` / `CELERY_BEAT_SCHEDULE` entry's `"task": "name"` (the
-  module, or the function, that declares it publishes; `how: ["beat"]`).
+  module, function or settings class that declares it publishes; `how: ["beat"]`).
 
 A literal `queue=` on a send, a task decorator or a `task_routes` entry rides on the edge as `queues`.
 Only a statically clear name is linked: a name held in a variable, an f-string or a concatenation is
 not, nor is `.delay()` on anything that doesn't resolve to a task (a non-Celery `.delay()` or `.s()`).
-Comments are never read (sources are parsed with `ast`). Everything is re-derived from the graph on each
-run, so a producer in one repo meets its consumer in another by name, in whichever order they are
-ingested (the stitch owns its whole layer; see stitch.py)."""
+Comments are never read (sources are parsed with `ast`), and a nested function's body is its own
+node's. Everything is re-derived from the graph on each run, so a producer in one repo meets its
+consumer in another by name, in whichever order they are ingested (the stitch owns its whole layer; see
+stitch.py). A task object is found in the sender's own project first (two repos may both have a
+`tasks.charge`), else in any."""
 
 from __future__ import annotations
 
@@ -59,13 +70,15 @@ from auryn.core.graph_model import TOPLEVEL_SOURCE
 logger = logging.getLogger("auryn.events")
 
 PROVENANCE = "celery"
+EAGER_VIA = "celery-eager"  # the INVOKES of a sender that runs the task in its own process (`.apply()`)
 TOPIC_PREFIX = "topic://celery/"
 
 _PY = "python://"
 _CELERY_MODULE = "extern://python/celery"
-# A task object's sending methods (all of them put the task on the broker, `apply` runs it eagerly).
+# A task object's sending methods (all put the task on the broker but `apply`, which runs it eagerly).
 _OBJECT_METHODS = frozenset({"delay", "apply_async", "apply", "s", "si", "signature", "subtask",
                              "map", "starmap", "chunks"})
+EAGER_METHODS = frozenset({"apply"})
 _TASK_DECORATORS = frozenset({"task", "shared_task", "periodic_task"})
 _SIGNATURE_FUNCS = frozenset({"signature", "subtask", "Signature"})
 _CANVAS = frozenset({"chain", "group", "chord"})
@@ -75,7 +88,9 @@ _ROUTE_KEYS = ("task_routes", "CELERY_ROUTES", "CELERY_TASK_ROUTES")
 _SEND_KEYWORDS = tuple(f".{m}(" for m in sorted(_OBJECT_METHODS)) + (
     "send_task(", "signature(", "subtask(", "Signature(", "add_periodic_task(") + _BEAT_KEYS
 _TOPLEVEL_KEYWORDS = _SEND_KEYWORDS + (".task(", "shared_task(", "register_task(") + _ROUTE_KEYS
+_SCOPES = (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)
 _MAX_NAME = 200
+_DYNAMIC = object()  # a name that is given but isn't a literal
 
 
 @dataclass
@@ -105,24 +120,48 @@ class _Task:
     resolution: str               # "explicit" name= / "default" module path
     queue: str | None = None
 
+    @property
+    def project(self) -> str:
+        return _project(self.node[0])
+
+
+class _Tasks:
+    """Task objects by qualified name -- a list, as two projects may hold the same qualified name -- and
+    every registration, which subscribes."""
+
+    def __init__(self):
+        self.by_qname: dict[str, list[_Task]] = defaultdict(list)
+        self.registered: list[_Task] = []
+
+    def add(self, qname: str | None, task: _Task) -> None:
+        if task not in self.registered:
+            self.registered.append(task)
+        if qname and task not in self.by_qname[qname]:
+            self.by_qname[qname].append(task)
+
+    def __contains__(self, qname: str) -> bool:
+        return qname in self.by_qname
+
+    def get(self, qname: str, project: str | None = None) -> list[_Task]:
+        found = self.by_qname.get(qname, [])
+        return [t for t in found if t.project == project] or found
+
+
+def _project(nid: str) -> str:
+    """`python://proj` of `python://proj/module/...`."""
+    cut = nid.find("/", len(_PY))
+    return nid[:cut] if cut != -1 else nid
+
 
 def _valid_name(name: str) -> bool:
     return bool(name) and len(name) <= _MAX_NAME and not any(c.isspace() for c in name) and "/" not in name
 
 
-# -- reading the graph --------------------------------------------------------------------------
+# -- reading sources ----------------------------------------------------------------------------
 
 
 def _rows(writer: GraphWriter, cypher: str, params: dict | None = None) -> list:
     return writer.ro_query(cypher, params or {}).result_set
-
-
-def _celery_modules(writer: GraphWriter) -> list[str]:
-    """The `extern://python/celery[.x]` module placeholders: the graph imports Celery somewhere. None --
-    the common case -- ends the pass after this one query."""
-    return [str(mid) for (mid,) in _rows(
-        writer, "MATCH (m:Module) WHERE m.id STARTS WITH $p RETURN m.id", {"p": _CELERY_MODULE})
-        if str(mid) == _CELERY_MODULE or str(mid).startswith(_CELERY_MODULE + ".")]
 
 
 def _parse(src: str) -> ast.Module | None:
@@ -144,6 +183,11 @@ def _dotted(node: ast.expr) -> str | None:
     return ".".join(reversed(parts))
 
 
+def _head(node: ast.expr) -> str | None:
+    d = _dotted(node)
+    return d.split(".", 1)[0] if d else None
+
+
 def _literal(node: ast.expr | None) -> str | None:
     return node.value if isinstance(node, ast.Constant) and isinstance(node.value, str) else None
 
@@ -152,9 +196,45 @@ def _kwarg(call: ast.Call, name: str) -> ast.expr | None:
     return next((kw.value for kw in call.keywords if kw.arg == name), None)
 
 
+def _given_name(node: ast.expr | None):
+    """A literal name, None when absent, _DYNAMIC when given but not a literal."""
+    if node is None:
+        return None
+    return _literal(node) or _DYNAMIC
+
+
+def _scope(tree: ast.Module) -> tuple[ast.AST, list[ast.AST]]:
+    """(the scope's root, every node of its own code): a function source's body, or a module's
+    statements, never entering a nested def or class (its own node holds its code)."""
+    root = tree.body[0] if len(tree.body) == 1 and isinstance(tree.body[0], _SCOPES[:2]) else tree
+    out, stack = [], [c for c in root.body if not isinstance(c, _SCOPES)]
+    while stack:
+        n = stack.pop()
+        out.append(n)
+        stack.extend(c for c in ast.iter_child_nodes(n) if not isinstance(c, _SCOPES))
+    return root, [n for n in out if not isinstance(n, _SCOPES)]
+
+
+def _bound_names(root: ast.AST, nodes: list[ast.AST]) -> set[str]:
+    """The names the scope binds itself, not by an import: its parameters and assignment targets."""
+    out: set[str] = set()
+    if isinstance(root, _SCOPES[:2]):
+        a = root.args
+        out.update(x.arg for x in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg) if x)
+    for n in nodes:
+        if isinstance(n, ast.Name) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            out.add(n.id)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            out.add(n.name)
+    return out
+
+
+# -- who uses Celery ----------------------------------------------------------------------------
+
+
 class _Context:
-    """Who uses Celery: the module ids that import it (with the names they import), create the app, or
-    import from a module that does."""
+    """The names each module binds to Celery: imported from `celery`, the app it creates, or imported
+    from a module that does either (or from a package re-exporting one)."""
 
     def __init__(self, writer: GraphWriter, celery_ids: list[str], modules: dict[str, str]):
         self.imported: dict[str, set[str]] = defaultdict(set)  # module id -> names imported from celery
@@ -162,45 +242,78 @@ class _Context:
                 writer, f"MATCH (x:{E}) WHERE x.id IN $ids MATCH (m)-[r:IMPORTS]->(x) RETURN m.id, r.names",
                 {"ids": celery_ids}, "ids"):
             self.imported[str(mid)].update(str(n) for n in names or ())
-        # `app = Celery(...)`, at module scope or in a factory function of the module
-        apps = {_module_of(str(cid), modules) for label in ("Function", "Class") for (cid,) in _rows(
-            writer, f"MATCH (f:{label} {{name: 'Celery'}}) WHERE f.id STARTS WITH $p "
-            "MATCH (c)-[:CALLS]->(f) RETURN DISTINCT c.id", {"p": _CELERY_MODULE})} - {None}
-        exporters = set(apps)
-        if apps:  # a package re-exporting the app (`from .celery import app as celery_app`) shares it
-            exporters.update(str(mid) for (mid,) in ro_rows_chunked(
-                writer, f"MATCH (a:{E}) WHERE a.id IN $ids MATCH (p)-[:IMPORTS]->(a) RETURN DISTINCT p.id", {"ids": sorted(apps)},
-                "ids"))
-        self.aware = set(self.imported) | exporters
-        if exporters:
-            self.aware.update(str(mid) for (mid,) in ro_rows_chunked(
-                writer, f"MATCH (e:{E}) WHERE e.id IN $ids MATCH (m)-[:IMPORTS]->(e) RETURN DISTINCT m.id",
+        self.receivers: dict[str, set[str]] = defaultdict(set)
+        for mid, names in self.imported.items():
+            self.receivers[mid].update(names)
+        apps = self._apps(writer, modules)
+        for mid, names in apps.items():
+            self.receivers[mid].update(names)
+        exporters = set(apps) | set(self.imported)
+        if exporters:  # a package re-exporting the app (`from .celery import app as celery_app`) shares it
+            exporters.update(str(pid) for (pid,) in ro_rows_chunked(
+                writer, f"MATCH (a:{E}) WHERE a.id IN $ids MATCH (p:Package)-[:IMPORTS]->(a) RETURN DISTINCT p.id",
                 {"ids": sorted(exporters)}, "ids"))
+            for mid, names in ro_rows_chunked(
+                    writer, f"MATCH (e:{E}) WHERE e.id IN $ids MATCH (m)-[r:IMPORTS]->(e) RETURN m.id, r.names",
+                    {"ids": sorted(exporters)}, "ids"):
+                self.receivers[str(mid)].update(str(n) for n in names or ())
+
+    @staticmethod
+    def _apps(writer: GraphWriter, modules: dict[str, str]) -> dict[str, set[str]]:
+        """module id -> the names its top-level code binds to a Celery app: `app = Celery(...)`, or
+        `app = make_app()` where `make_app` is one of its functions that calls `Celery()`."""
+        factories: dict[str, set[str]] = defaultdict(set)
+        for label in ("Function", "Class"):
+            for cid, cname in _rows(
+                    writer, f"MATCH (f:{label} {{name: 'Celery'}}) WHERE f.id STARTS WITH $p "
+                    "MATCH (c)-[:CALLS]->(f) RETURN DISTINCT c.id, c.name", {"p": _CELERY_MODULE}):
+                mid = _module_of(str(cid), modules)
+                if mid is not None:
+                    factories[mid].add("Celery")
+                    if str(cid) != mid and cname:
+                        factories[mid].add(str(cname))
+        if not factories:
+            return {}
+        out: dict[str, set[str]] = {}
+        for mid, src in ro_rows_chunked(
+                writer, f"MATCH (m:{E}) WHERE m.id IN $ids RETURN m.id, m.{TOPLEVEL_SOURCE}",
+                {"ids": sorted(factories)}, "ids"):
+            names = set()
+            tree = _parse(str(src)) if src else None
+            for stmt in tree.body if tree else ():
+                value = stmt.value if isinstance(stmt, (ast.Assign, ast.AnnAssign)) else None
+                if isinstance(value, ast.Call) and (_dotted(value.func) or "").rsplit(".", 1)[-1] \
+                        in factories[str(mid)]:
+                    targets = stmt.targets if isinstance(stmt, ast.Assign) else [stmt.target]
+                    names.update(t.id for t in targets if isinstance(t, ast.Name))
+            out[str(mid)] = names
+        return out
+
+    def is_receiver(self, mid: str | None, expr: ast.expr) -> bool:
+        """`expr` (`app`, `celery`, `self.app`...) starts with a name the module binds to Celery."""
+        head = _head(expr)
+        return bool(mid and head and head in self.receivers.get(mid, ()))
 
 
-def _is_task_decorator(expr: ast.expr, names: set[str], aware: bool) -> bool:
-    """`@shared_task` / `@task` (imported from celery), or any `@<app>.task` / `@celery.shared_task` in a
-    module that uses Celery."""
+def _is_task_decorator(expr: ast.expr, mid: str | None, ctx: _Context) -> bool:
+    """`@shared_task` / `@task` imported from celery, or `@<celery name>.task` / `.shared_task`."""
     if isinstance(expr, ast.Name):
-        return expr.id in _TASK_DECORATORS and expr.id in names
-    return isinstance(expr, ast.Attribute) and expr.attr in _TASK_DECORATORS and aware \
-        and _dotted(expr) is not None
+        return expr.id in _TASK_DECORATORS and expr.id in ctx.imported.get(mid or "", ())
+    return isinstance(expr, ast.Attribute) and expr.attr in _TASK_DECORATORS and ctx.is_receiver(mid, expr.value)
 
 
-def _decorator_task(text: str, names: set[str], aware: bool) -> tuple[bool, str | None, str | None, bool]:
-    """(is a task decorator, literal name=, literal queue=, name= given but not a literal)."""
+def _decorator_task(text: str, mid: str, ctx: _Context):
+    """(is a Celery task decorator, name (literal / None / _DYNAMIC), literal queue=)."""
     try:
         expr = ast.parse(text, mode="eval").body
     except SyntaxError:
-        return False, None, None, False
+        return False, None, None
     call = expr if isinstance(expr, ast.Call) else None
-    if not _is_task_decorator(call.func if call else expr, names, aware):
-        return False, None, None, False
+    if not _is_task_decorator(call.func if call else expr, mid, ctx):
+        return False, None, None
     if call is None:
-        return True, None, None, False
-    name_node = _kwarg(call, "name")
-    return True, _literal(name_node), _literal(_kwarg(call, "queue")), name_node is not None \
-        and _literal(name_node) is None
+        return True, None, None
+    return True, _given_name(_kwarg(call, "name")), _literal(_kwarg(call, "queue"))
 
 
 # -- the pass -----------------------------------------------------------------------------------
@@ -208,52 +321,50 @@ def _decorator_task(text: str, names: set[str], aware: bool) -> tuple[bool, str 
 
 def extract(writer: GraphWriter) -> CeleryLayer | None:
     """The Celery layer of the whole graph, or None when nothing imports Celery."""
-    celery_ids = _celery_modules(writer)
-    if not celery_ids:
+    celery_ids = [str(mid) for (mid,) in _rows(
+        writer, "MATCH (m:Module) WHERE m.id STARTS WITH $p RETURN m.id", {"p": _CELERY_MODULE})
+        if str(mid) == _CELERY_MODULE or str(mid).startswith(_CELERY_MODULE + ".")]
+    if not celery_ids:  # the common case: one query and done
         return None
     modules = {str(mid): str(dotted or "") for mid, dotted in _rows(
         writer, "MATCH (m) WHERE (m:Module OR m:Package) AND m.id STARTS WITH $p RETURN m.id, m.dotted_path",
         {"p": _PY})}
     ctx = _Context(writer, celery_ids, modules)
     layer = CeleryLayer()
-    tasks: dict[str, _Task] = {}   # task object's qualified name -> task
-    bound: dict[str, str] = {}     # subscriber id of a bound task / a task class's method owner -> object qname
+    tasks = _Tasks()
+    bound: dict[str, str] = {}  # a bound task's id / a task class's method id -> the task object's qname
 
     _function_tasks(writer, ctx, tasks, bound)
-    _class_tasks(writer, ctx, modules, tasks, bound)
+    _class_tasks(writer, ctx, tasks, bound)
     toplevel = _toplevel_sources(writer)
     for mid, src in toplevel.items():
-        if mid in ctx.aware:
+        if ctx.receivers.get(mid):
             _toplevel_tasks(mid, modules.get(mid, ""), src, ctx, writer, tasks)
     settings = _settings_classes(writer)  # django-configurations style: settings as class attributes
     routes = _routes([*toplevel.values(), *(src for src, _ in settings.values())])
-    for task in tasks.values():
-        queue = task.queue or _route_queue(routes, task.name)
-        layer.add("subscribes", task.node, task.name, task.how, task.resolution, queue)
+    for task in tasks.registered:
+        layer.add("subscribes", task.node, task.name, task.how, task.resolution,
+                  task.queue or _route_queue(routes, task.name))
 
     senders = _senders(writer)
     for mid, label in _module_labels(writer, toplevel):  # module-scope code sends too (a beat schedule)
-        if _sends(toplevel[mid]):
-            senders[(mid, label)] = toplevel[mid]
+        if any(k in toplevel[mid] for k in _SEND_KEYWORDS):
+            senders[(mid, label)] = (toplevel[mid], None)
     placeholders = _placeholder_targets(writer, tasks)
     imports = _imports(writer, {_module_of(cid, modules) for cid, _ in senders} - {None})
-    for (cid, label), src in senders.items():
+    for (cid, label), (src, line_start) in senders.items():
         tree = _parse(src)
         if tree is None:
             continue
         mid = _module_of(cid, modules)
-        _scan(tree, (cid, label), mid, modules.get(mid, "") if mid else "", ctx, tasks, bound,
-              imports.get(mid, []), placeholders.get((cid, label), {}), layer)
+        _Scan(tree, (cid, label), mid, modules.get(mid, "") if mid else "", line_start, ctx, tasks, bound,
+              imports.get(mid, []), placeholders.get((cid, label), {}), layer).run()
     for node, (_, body) in settings.items():
-        _beat(body, node, layer)
-    for (cid, label), by_method in placeholders.items():  # resolved calls no parsed source accounted for
-        for method, qnames in by_method.items():
-            for q in qnames:
-                layer.add("publishes", (cid, label), tasks[q].name, method, "object")
+        _beat(_scope(body)[1], node, layer)
     return layer
 
 
-def _function_tasks(writer: GraphWriter, ctx: _Context, tasks: dict[str, _Task], bound: dict[str, str]) -> None:
+def _function_tasks(writer: GraphWriter, ctx: _Context, tasks: _Tasks, bound: dict[str, str]) -> None:
     for mid, fid, label, qname, decorators in _rows(
             writer,
             "MATCH (m)-[:HAS_FUNCTION]->(f:Function) WHERE f.id STARTS WITH $p AND f.decorators IS NOT NULL "
@@ -261,20 +372,20 @@ def _function_tasks(writer: GraphWriter, ctx: _Context, tasks: dict[str, _Task],
             f"RETURN m.id, f.id, {semantic_label('f')}, f.qualified_name, f.decorators", {"p": _PY}):
         mid, qname = str(mid), str(qname or "")
         for text in decorators or ():
-            is_task, name, queue, dynamic = _decorator_task(str(text), ctx.imported.get(mid, set()), mid in ctx.aware)
-            if not is_task or dynamic or not qname:
+            is_task, name, queue = _decorator_task(str(text), mid, ctx)
+            if not is_task:
                 continue
-            tasks[qname] = _Task(name or qname, (str(fid), str(label)), "decorator",
-                                 "explicit" if name else "default", queue)
-            if "bind=True" in str(text).replace(" ", ""):
-                bound[str(fid)] = qname
+            if name is not _DYNAMIC and qname:  # a name we can't read is no name to link by
+                tasks.add(qname, _Task(name or qname, (str(fid), str(label)), "decorator",
+                                       "explicit" if name else "default", queue))
+                if "bind=True" in str(text).replace(" ", ""):
+                    bound[str(fid)] = qname
             break
 
 
-def _class_tasks(writer: GraphWriter, ctx: _Context, modules: dict[str, str], tasks: dict[str, _Task],
-                 bound: dict[str, str]) -> None:
-    """Classes deriving from Celery's Task, directly (`Task`, `celery.Task`, `app.Task` in a module using
-    Celery) or through project classes (EXTENDS), with a `run` -- their own or inherited."""
+def _class_tasks(writer: GraphWriter, ctx: _Context, tasks: _Tasks, bound: dict[str, str]) -> None:
+    """Classes deriving from Celery's Task, directly (`Task` imported from celery, `celery.Task`,
+    `app.Task`) or through project classes (EXTENDS), with a `run` -- their own or inherited."""
     roots = {}
     for mid, cid, qname, bases, src in _rows(
             writer,
@@ -282,10 +393,11 @@ def _class_tasks(writer: GraphWriter, ctx: _Context, modules: dict[str, str], ta
             "AND any(b IN c.bases WHERE b ENDS WITH 'Task') RETURN m.id, c.id, c.qualified_name, c.bases, c.source",
             {"p": _PY}):
         mid = str(mid)
-        names = ctx.imported.get(mid, set())
-        if any((b == "Task" and "Task" in names) or (str(b).endswith(".Task") and mid in ctx.aware)
-               for b in map(str, bases or ())):
-            roots[str(cid)] = (mid, str(qname or ""), src)
+        for base in map(str, bases or ()):
+            expr = _parse_expr(base)
+            if expr is not None and _is_task_base(expr, mid, ctx):
+                roots[str(cid)] = (str(qname or ""), src)
+                break
     if not roots:
         return
     classes = dict(roots)
@@ -293,44 +405,68 @@ def _class_tasks(writer: GraphWriter, ctx: _Context, modules: dict[str, str], ta
     frontier = set(roots)
     for _ in range(8):  # project subclasses of a task class, a few levels down
         rows = ro_rows_chunked(
-            writer, f"MATCH (c:{E}) WHERE c.id IN $ids MATCH (m)-[:HAS_TYPE]->(s:Class)-[:EXTENDS]->(c:Class) "
-            "RETURN s.id, c.id, m.id, s.qualified_name, s.source", {"ids": sorted(frontier)}, "ids")
+            writer, f"MATCH (c:{E}) WHERE c.id IN $ids MATCH (s:Class)-[:EXTENDS]->(c:Class) "
+            "RETURN s.id, c.id, s.qualified_name, s.source", {"ids": sorted(frontier)}, "ids")
         frontier = set()
-        for sid, cid, mid, qname, src in rows:
+        for sid, cid, qname, src in rows:
             sid = str(sid)
             if sid not in classes:
-                classes[sid] = (str(mid), str(qname or ""), src)
+                classes[sid] = (str(qname or ""), src)
                 parent[sid] = str(cid)
                 frontier.add(sid)
         if not frontier:
             break
-    runs = {str(cid): (str(rid), str(lbl)) for cid, rid, lbl in ro_rows_chunked(
-        writer, f"MATCH (c:{E}) WHERE c.id IN $ids MATCH (c:Class)-[:HAS_METHOD]->(r:Method {{name: 'run'}}) "
-        f"RETURN c.id, r.id, {semantic_label('r')}", {"ids": sorted(classes)}, "ids")}
-    methods = defaultdict(list)
-    for cid, rid in ro_rows_chunked(
-            writer, f"MATCH (c:{E}) WHERE c.id IN $ids MATCH (c:Class)-[:HAS_METHOD]->(r:Method) RETURN c.id, r.id",
-            {"ids": sorted(classes)}, "ids"):
-        methods[str(cid)].append(str(rid))
-    for cid, (mid, qname, src) in classes.items():
-        run, cur = runs.get(cid), cid
-        while run is None and cur in parent:
-            cur = parent[cur]
-            run = runs.get(cur)
+    methods: dict[str, list[tuple[str, str, str]]] = defaultdict(list)
+    for cid, rid, rname, lbl in ro_rows_chunked(
+            writer, f"MATCH (c:{E}) WHERE c.id IN $ids MATCH (c:Class)-[:HAS_METHOD]->(r:Method) "
+            f"RETURN c.id, r.id, r.name, {semantic_label('r')}", {"ids": sorted(classes)}, "ids"):
+        methods[str(cid)].append((str(rid), str(rname), str(lbl)))
+
+    def inherited(cid: str, find):
+        cur = cid
+        while cur is not None:
+            got = find(cur)
+            if got is not None:
+                return got
+            cur = parent.get(cur)
+        return None
+
+    for cid, (qname, _) in classes.items():
+        run = inherited(cid, lambda c: next(((r, lbl) for r, n, lbl in methods.get(c, ()) if n == "run"), None))
         if run is None or not qname:
             continue  # an abstract base: no body to run
-        name = _class_name(src)
-        tasks[qname] = _Task(name or qname, run, "class", "explicit" if name else "default")
-        for rid in methods.get(cid, ()):
+        name = inherited(cid, lambda c: _class_name(classes[c][1]))
+        if name is _DYNAMIC:
+            continue
+        task = _Task(name or qname, run, "class", "explicit" if name else "default")
+        tasks.add(qname, task)
+        for rid, _, _ in methods.get(cid, ()):
             bound[rid] = qname
 
 
-def _class_name(src) -> str | None:
+def _parse_expr(text: str) -> ast.expr | None:
+    try:
+        return ast.parse(text, mode="eval").body
+    except SyntaxError:
+        return None
+
+
+def _is_task_base(expr: ast.expr, mid: str, ctx: _Context) -> bool:
+    if isinstance(expr, ast.Name):
+        return expr.id == "Task" and "Task" in ctx.imported.get(mid, ())
+    return isinstance(expr, ast.Attribute) and expr.attr == "Task" and ctx.is_receiver(mid, expr.value)
+
+
+def _class_name(src):
+    """The class body's own `name = ...`: the literal, _DYNAMIC when not a literal, None when absent."""
     tree = _parse(str(src or ""))
     cls = tree.body[0] if tree and tree.body and isinstance(tree.body[0], ast.ClassDef) else None
-    for stmt in cls.body if cls else ():
+    for stmt in reversed(cls.body) if cls else ():  # the last binding wins
         if isinstance(stmt, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "name" for t in stmt.targets):
-            return _literal(stmt.value)
+            return _given_name(stmt.value)
+        if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name) and stmt.target.id == "name" \
+                and stmt.value is not None:
+            return _given_name(stmt.value)
     return None
 
 
@@ -352,8 +488,7 @@ def _settings_classes(writer: GraphWriter) -> dict[tuple[str, str], tuple[str, a
         cls = tree.body[0] if tree and tree.body and isinstance(tree.body[0], ast.ClassDef) else None
         if cls is None:
             continue
-        body = ast.Module(body=[s for s in cls.body if not isinstance(s, (ast.FunctionDef, ast.AsyncFunctionDef,
-                                                                             ast.ClassDef))], type_ignores=[])
+        body = ast.Module(body=[s for s in cls.body if not isinstance(s, _SCOPES)], type_ignores=[])
         out[(str(cid), str(lbl))] = (ast.unparse(body), body)
     return out
 
@@ -366,14 +501,13 @@ def _module_labels(writer: GraphWriter, toplevel: dict[str, str]) -> list[tuple[
         if lbl in ("Module", "Package")]
 
 
-def _toplevel_tasks(mid: str, dotted: str, src: str, ctx: _Context, writer: GraphWriter,
-                    tasks: dict[str, _Task]) -> None:
-    """`x = app.task(fn)`, `x = app.task(name="n")(fn)`, `app.register_task(Cls())` at module scope."""
+def _toplevel_tasks(mid: str, dotted: str, src: str, ctx: _Context, writer: GraphWriter, tasks: _Tasks) -> None:
+    """`x = app.task(fn)`, `x = app.task(name="n")(fn)`, `app.register_task(Cls())` at module scope. Each
+    registration is a task of its own (one function may be registered under two names)."""
     tree = _parse(src)
     if tree is None:
         return
-    names = ctx.imported.get(mid, set())
-    found: list[tuple[str | None, str, str | None, str | None, str]] = []  # (alias, target, name, queue, how)
+    found: list[tuple[str | None, str, object, str | None, str]] = []  # (alias, target, name, queue, how)
     for stmt in tree.body:
         value = stmt.value if isinstance(stmt, (ast.Assign, ast.Expr)) else None
         alias = stmt.targets[0].id if isinstance(stmt, ast.Assign) and len(stmt.targets) == 1 \
@@ -381,37 +515,35 @@ def _toplevel_tasks(mid: str, dotted: str, src: str, ctx: _Context, writer: Grap
         if not isinstance(value, ast.Call):
             continue
         func = value.func
-        if isinstance(func, ast.Attribute) and func.attr == "register_task" and value.args \
-                and isinstance(value.args[0], ast.Call) and isinstance(value.args[0].func, ast.Name):
+        if isinstance(func, ast.Attribute) and func.attr == "register_task" and ctx.is_receiver(mid, func.value) \
+                and value.args and isinstance(value.args[0], ast.Call) and isinstance(value.args[0].func, ast.Name):
             found.append((alias, value.args[0].func.id, None, None, "register_task"))
-        elif isinstance(func, ast.Call) and _is_task_decorator(func.func, names, True) and value.args \
-                and isinstance(value.args[0], ast.Name):       # app.task(name="n")(fn)
-            if _kwarg(func, "name") is None or _literal(_kwarg(func, "name")):
-                found.append((alias, value.args[0].id, _literal(_kwarg(func, "name")),
-                              _literal(_kwarg(func, "queue")), "app.task()"))
-        elif _is_task_decorator(func, names, True) and value.args and isinstance(value.args[0], ast.Name):
-            if _kwarg(value, "name") is None or _literal(_kwarg(value, "name")):
-                found.append((alias, value.args[0].id, _literal(_kwarg(value, "name")),
-                              _literal(_kwarg(value, "queue")), "app.task()"))
+            continue
+        decorator = func.func if isinstance(func, ast.Call) else func   # app.task(name="n")(fn) / app.task(fn)
+        options = func if isinstance(func, ast.Call) else value
+        if _is_task_decorator(decorator, mid, ctx) and value.args and isinstance(value.args[0], ast.Name):
+            found.append((alias, value.args[0].id, _given_name(_kwarg(options, "name")),
+                          _literal(_kwarg(options, "queue")), "app.task()"))
     if not found:
         return
-    qnames = [f"{dotted}.{target}" if dotted else target for _, target, _, _, _ in found]
+
+    def qname_of(name: str) -> str:
+        return f"{dotted}.{name}" if dotted else name
+
     nodes = {str(q): (str(i), str(lbl)) for q, i, lbl in ro_rows_chunked(
         writer, f"MATCH (m:{E} {{id: $mid}})-[:HAS_FUNCTION]->(f:Function) WHERE f.qualified_name IN $q "
-        f"RETURN f.qualified_name, f.id, {semantic_label('f')}", {"mid": mid, "q": qnames}, "q")}
-    for (alias, target, name, queue, how), q in zip(found, qnames):
-        if how == "register_task":
-            task = tasks.get(q)  # the class is a task already (it derives from Task)
-            if task and alias:
-                tasks[f"{dotted}.{alias}" if dotted else alias] = task
+        f"RETURN f.qualified_name, f.id, {semantic_label('f')}", {"mid": mid, "q": [qname_of(t) for _, t, *_ in found]},
+        "q")}
+    for alias, target, name, queue, how in found:
+        q = qname_of(target)
+        if how == "register_task":  # the class is a task already (it derives from Task)
+            for task in tasks.get(q, _project(mid)) if alias else ():
+                tasks.add(qname_of(alias), task)
             continue
-        node = nodes.get(q)
-        if node is None:
+        if q not in nodes or name is _DYNAMIC:
             continue
-        task = tasks.get(q) or _Task(name or q, node, how, "explicit" if name else "default", queue)
-        tasks[q] = task
-        if alias:
-            tasks[f"{dotted}.{alias}" if dotted else alias] = task
+        task = _Task(name or q, nodes[q], how, "explicit" if name else "default", queue)
+        tasks.add(qname_of(alias) if alias else None, task)
 
 
 def _routes(sources) -> list[tuple[str, str]]:
@@ -423,14 +555,12 @@ def _routes(sources) -> list[tuple[str, str]]:
             continue
         tree = _parse(src)
         for node in ast.walk(tree) if tree else ():
-            target = None
             if isinstance(node, ast.Assign) and len(node.targets) == 1:
-                target, value = node.targets[0], node.value
-            elif isinstance(node, ast.keyword) and node.arg in _ROUTE_KEYS:
-                target, value = node, node.value
+                key, value = (_dotted(node.targets[0]) or "").rsplit(".", 1)[-1], node.value
+            elif isinstance(node, ast.keyword):
+                key, value = node.arg, node.value
             else:
                 continue
-            key = target.arg if isinstance(target, ast.keyword) else (_dotted(target) or "").rsplit(".", 1)[-1]
             if key not in _ROUTE_KEYS or not isinstance(value, ast.Dict):
                 continue
             for k, v in zip(value.keys, value.values):
@@ -452,29 +582,29 @@ def _route_queue(routes: list[tuple[str, str]], name: str) -> str | None:
     return None
 
 
-def _sends(src: str) -> bool:
-    return any(k in src for k in _SEND_KEYWORDS)
-
-
-def _senders(writer: GraphWriter) -> dict[tuple[str, str], str]:
+def _senders(writer: GraphWriter) -> dict[tuple[str, str], tuple[str, int | None]]:
     conds = " OR ".join(f"c.source CONTAINS '{k}'" for k in _SEND_KEYWORDS)
-    return {(str(cid), str(lbl)): str(src) for cid, lbl, src in _rows(
-        writer, "MATCH (c) WHERE (c:Function OR c:Method) AND c.id STARTS WITH $p AND c.source IS NOT NULL "
-        f"AND ({conds}) RETURN c.id, {semantic_label('c')}, c.source", {"p": _PY}) if src}
+    return {(str(cid), str(lbl)): (str(src), line if isinstance(line, int) else None)
+            for cid, lbl, src, line in _rows(
+                writer, "MATCH (c) WHERE (c:Function OR c:Method) AND c.id STARTS WITH $p AND c.source IS NOT NULL "
+                f"AND ({conds}) RETURN c.id, {semantic_label('c')}, c.source, c.line_start", {"p": _PY}) if src}
 
 
-def _placeholder_targets(writer: GraphWriter, tasks: dict[str, _Task]) -> dict[tuple[str, str], dict[str, set[str]]]:
-    """caller -> method -> task object qnames, from the Python ingestor's own CALLS to a `<task>.<method>`
-    placeholder (it resolved the receiver, through import aliases too)."""
-    if not tasks:
+def _placeholder_targets(writer: GraphWriter, tasks: _Tasks) -> dict[tuple[str, str], dict]:
+    """caller -> {(line, method) or method: task object qnames}, from the Python ingestor's own CALLS to
+    a `<task>.<method>` placeholder (it resolved the receiver, through import aliases too)."""
+    if not tasks.by_qname:
         return {}
-    out: dict[tuple[str, str], dict[str, set[str]]] = defaultdict(lambda: defaultdict(set))
-    for cid, lbl, method, qname in _rows(
-            writer, "MATCH (c)-[:CALLS]->(p:Function) WHERE p.name IN $m AND p.id STARTS WITH 'extern://python/' "
-            f"RETURN c.id, {semantic_label('c')}, p.name, p.qualified_name", {"m": sorted(_OBJECT_METHODS)}):
+    out: dict[tuple[str, str], dict] = defaultdict(lambda: defaultdict(set))
+    for cid, lbl, method, qname, lines in _rows(
+            writer, "MATCH (c)-[r:CALLS]->(p:Function) WHERE p.name IN $m AND p.id STARTS WITH 'extern://python/' "
+            f"RETURN c.id, {semantic_label('c')}, p.name, p.qualified_name, r.lines", {"m": sorted(_OBJECT_METHODS)}):
         q = str(qname or "").removesuffix(f".{method}")
         if q in tasks:
-            out[(str(cid), str(lbl))][str(method)].add(q)
+            sites = out[(str(cid), str(lbl))]
+            sites[str(method)].add(q)
+            for line in lines or ():
+                sites[(int(line), str(method))].add(q)
     return out
 
 
@@ -503,45 +633,12 @@ def _imports(writer: GraphWriter, mids: set[str]) -> dict[str, list[tuple[str, s
     return out
 
 
-def _resolve(recv: str, dotted: str, imports: list[tuple[str, str]], local: dict[str, str],
-             tasks: dict[str, _Task]) -> set[str]:
-    """The task objects a receiver expression names: through an import in the function itself (`local`:
-    name -> what it binds, exact), the module's own (`send` -> `<module>.send`), or through a module-level
-    import (`imports`, whose names are the LOCAL ones -- the Module's IMPORTS edges): `from a.b import x`
-    (`x` -> `a.b.x`), `import a.b` (`a.b.x`), `import a.b as m` (`m.x` -> `a.b.x`), `from a import b`
-    (`b.x` -> `a.b.x`). `from a import b as m` keeps only `m`: `m.x` links when exactly one module right
-    under `a` has a task `x`."""
-    head, _, rest = recv.partition(".")
-    if head in local:  # a function-level import shadows the module's names
-        q = f"{local[head]}.{rest}" if rest else local[head]
-        return {q} if q in tasks else set()
-    found = set()
-    own = f"{dotted}.{recv}" if dotted else recv
-    if own in tasks:
-        found.add(own)
-    for name, target in imports:
-        if name != head:
-            continue
-        cands = {f"{target}.{recv}"}
-        if target == name or target.startswith(name + "."):
-            cands.add(recv)                      # `import a.b`: the receiver is the full path
-        if rest:
-            cands.add(f"{target}.{rest}")        # `import a.b as m`: m.x
-        hits = {c for c in cands if c in tasks}
-        if not hits and rest and "." not in rest:  # `from a import b as m`: m.x is a.<one module>.x
-            under = [q for q in tasks if q.startswith(f"{target}.") and q.endswith(f".{rest}")
-                     and "." not in q[len(target) + 1:-len(rest) - 1]]
-            hits = set(under) if len(under) == 1 else set()
-        found.update(hits)
-    return found
-
-
-def _local_imports(tree: ast.Module, dotted: str, is_package: bool) -> dict[str, str]:
-    """name -> the dotted path it binds, for the imports written inside a function (`from a.b import x
+def _local_imports(nodes: list[ast.AST], dotted: str, is_package: bool) -> dict[str, str]:
+    """name -> the dotted path it binds, for the imports written in the scope itself (`from a.b import x
     as y` -> y: a.b.x; `import a.b as m` -> m: a.b; `import a.b` -> a: a; relative ones against the
     caller's module)."""
     out: dict[str, str] = {}
-    for n in ast.walk(tree):
+    for n in nodes:
         if isinstance(n, ast.Import):
             for a in n.names:
                 out[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
@@ -559,28 +656,90 @@ def _local_imports(tree: ast.Module, dotted: str, is_package: bool) -> dict[str,
     return out
 
 
-def _scan(tree: ast.Module, node: tuple[str, str], mid: str | None, dotted: str, ctx: _Context,
-          tasks: dict[str, _Task], bound: dict[str, str], imports: list[tuple[str, str]],
-          resolved: dict[str, set[str]], layer: CeleryLayer) -> None:
-    names = ctx.imported.get(mid, set()) if mid else set()
-    aware = mid in ctx.aware if mid else False
-    local = _local_imports(tree, dotted, "/package/" in (mid or ""))
-    parents: dict[int, ast.AST] = {}
-    for parent in ast.walk(tree):
-        for child in ast.iter_child_nodes(parent):
-            parents[id(child)] = parent
+class _Scan:
+    """One sender's source: its task sends, string sends and beat entries."""
 
-    def contexts(n: ast.AST) -> list[str]:
+    def __init__(self, tree, node, mid, dotted, line_start, ctx, tasks, bound, imports, placeholders, layer):
+        self.node, self.mid, self.dotted, self.ctx, self.tasks = node, mid, dotted, ctx, tasks
+        self.bound, self.imports, self.placeholders, self.layer = bound, imports, placeholders, layer
+        self.root, self.nodes = _scope(tree)
+        # the source's first line is the def's (its decorators are not in it): `line_start`
+        self.offset = line_start - self.root.lineno if line_start is not None and self.root is not tree else None
+        self.local = _local_imports(self.nodes, dotted, "/package/" in (mid or ""))
+        self.shadowed = _bound_names(self.root, self.nodes) - set(self.local)
+        self.parents = {id(c): p for p in [self.root, *self.nodes] for c in ast.iter_child_nodes(p)}
+
+    def run(self) -> None:
+        for call in (n for n in self.nodes if isinstance(n, ast.Call)):
+            func = call.func
+            if isinstance(func, ast.Attribute) and func.attr in _OBJECT_METHODS:
+                targets = self._targets(call, func)
+                if targets:
+                    self._object_send(call, func.attr, targets)
+                    continue
+            if isinstance(func, ast.Attribute) and func.attr == "send_task":
+                if self.ctx.is_receiver(self.mid, func.value) or (_head(func.value) == "self" and self.node[0] in self.bound):
+                    self._string_send(call, "send_task", _literal(call.args[0]) if call.args else
+                                      _literal(_kwarg(call, "name")))
+            elif (isinstance(func, ast.Name) and func.id in _SIGNATURE_FUNCS
+                  and func.id in self.ctx.imported.get(self.mid or "", ())) or \
+                    (isinstance(func, ast.Attribute) and func.attr in _SIGNATURE_FUNCS
+                     and self.ctx.is_receiver(self.mid, func.value)):
+                self._string_send(call, "signature", _literal(call.args[0]) if call.args else None)
+        _beat(self.nodes, self.node, self.layer)
+
+    def _targets(self, call: ast.Call, func: ast.Attribute) -> list[_Task]:
+        recv = _dotted(func.value)
+        if recv is None:
+            return []
+        project = _project(self.node[0])
+        if recv == "self" and self.node[0] in self.bound:
+            return self.tasks.get(self.bound[self.node[0]], project)
+        head, _, rest = recv.partition(".")
+        if head in self.local:  # an import in the function itself
+            q = f"{self.local[head]}.{rest}" if rest else self.local[head]
+            return self.tasks.get(q, project)
+        if head in self.shadowed:  # a parameter or a local: not the module's task
+            return []
+        if self.offset is not None:  # the ingestor's own resolution of this very call (import aliases)
+            line = getattr(func, "end_lineno", None) or call.lineno
+            hit = self.placeholders.get((line + self.offset, func.attr))
+            if hit:
+                return [t for q in sorted(hit) for t in self.tasks.get(q, project)]
+        found = [t for q in sorted(self._module_names(recv, head, rest)) for t in self.tasks.get(q, project)]
+        if found or self.offset is not None:
+            return found
+        # module-scope code (its lines aren't the file's): the ingestor's resolution, by method and name
+        last = recv.rsplit(".", 1)[-1]
+        return [t for q in sorted(self.placeholders.get(func.attr, ())) if q.rsplit(".", 1)[-1] == last
+                for t in self.tasks.get(q, project)]
+
+    def _module_names(self, recv: str, head: str, rest: str) -> set[str]:
+        """The module's own task (`send` -> `<module>.send`), or one through a module-level import --
+        whose names are the LOCAL ones (the IMPORTS edge): `from a.b import x` (`x` -> `a.b.x`),
+        `import a.b` (`a.b.x`), `import a.b as m` (`m.x` -> `a.b.x`), `from a import b` (`b.x` ->
+        `a.b.x`)."""
+        cands = {f"{self.dotted}.{recv}" if self.dotted else recv}
+        for name, target in self.imports:
+            if name != head:
+                continue
+            cands.add(f"{target}.{recv}")
+            if target == name or target.startswith(name + "."):
+                cands.add(recv)                      # `import a.b`: the receiver is the full path
+            if rest:
+                cands.add(f"{target}.{rest}")        # `import a.b as m`: m.x
+        return {c for c in cands if c in self.tasks}
+
+    def _contexts(self, n: ast.AST) -> list[str]:
         out, cur = [], n
-        while id(cur) in parents:
-            par = parents[id(cur)]
+        while id(cur) in self.parents:
+            par = self.parents[id(cur)]
             if isinstance(par, ast.keyword) and par.arg in ("link", "link_error"):
                 out.append(par.arg)
             elif isinstance(par, ast.BinOp) and isinstance(par.op, ast.BitOr):
                 out.append("chain")
             elif isinstance(par, ast.Call) and cur is not par.func:
-                fname = _dotted(par.func) or ""
-                last = fname.rsplit(".", 1)[-1]
+                last = (_dotted(par.func) or "").rsplit(".", 1)[-1]
                 if last in _CANVAS:
                     out.append(last)
                 elif last == "add_periodic_task":
@@ -588,54 +747,23 @@ def _scan(tree: ast.Module, node: tuple[str, str], mid: str | None, dotted: str,
             cur = par
         return out
 
-    for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call)):
-        func = call.func
-        queue = _literal(_kwarg(call, "queue"))
-        if isinstance(func, ast.Attribute) and func.attr in _OBJECT_METHODS:
-            recv = _dotted(func.value)
-            targets: set[str] = set()
-            if recv == "self" and node[0] in bound:
-                targets.add(bound[node[0]])
-            elif recv:
-                targets = _resolve(recv, dotted, imports, local, tasks)
-                if not targets:  # the ingestor's own resolution (an import alias), matched by method name
-                    cands = resolved.get(func.attr, set())
-                    targets = {q for q in cands if q.rsplit(".", 1)[-1] == recv.rsplit(".", 1)[-1]} or \
-                        (set(cands) if len(cands) == 1 else set())
-            if func.attr in ("signature", "subtask") and not targets:
-                _string_send(call, node, "signature", names, aware, layer, contexts(call))
-                continue
-            for q in targets:
-                opts = _kwarg(call, "options")
-                q_queue = queue or (_literal(_dict_get(opts, "queue")) if isinstance(opts, ast.Dict) else None)
-                for how in [func.attr, *contexts(call)]:
-                    layer.add("publishes", node, tasks[q].name, how, "object", q_queue)
-                resolved.get(func.attr, set()).discard(q)
-        elif isinstance(func, ast.Attribute) and func.attr == "send_task":
-            name = _literal(call.args[0]) if call.args else _literal(_kwarg(call, "name"))
-            if name:
-                for how in ["send_task", *contexts(call)]:
-                    layer.add("publishes", node, name, how, "name", queue)
-        elif (isinstance(func, ast.Name) and func.id in _SIGNATURE_FUNCS) or \
-                (isinstance(func, ast.Attribute) and func.attr in _SIGNATURE_FUNCS):
-            _string_send(call, node, "signature", names, aware, layer, contexts(call))
-    _beat(tree, node, layer)
+    def _object_send(self, call: ast.Call, method: str, targets: list[_Task]) -> None:
+        opts = _kwarg(call, "options")
+        queue = _literal(_kwarg(call, "queue")) or \
+            (_literal(_dict_get(opts, "queue")) if isinstance(opts, ast.Dict) else None)
+        for task in targets:
+            for how in [method, *self._contexts(call)]:
+                self.layer.add("publishes", self.node, task.name, how, "object", queue)
+
+    def _string_send(self, call: ast.Call, how: str, name: str | None) -> None:
+        if name:
+            for h in [how, *self._contexts(call)]:
+                self.layer.add("publishes", self.node, name, h, "name", _literal(_kwarg(call, "queue")))
 
 
-def _string_send(call: ast.Call, node: tuple[str, str], how: str, names: set[str], aware: bool,
-                 layer: CeleryLayer, contexts: list[str] | None = None) -> None:
-    """`signature("name")` (imported from celery) / `app.signature("name")` (a module using Celery)."""
-    func = call.func
-    ok = (isinstance(func, ast.Name) and func.id in names) or (isinstance(func, ast.Attribute) and aware)
-    name = _literal(call.args[0]) if call.args else None
-    if ok and name:
-        for h in [how, *(contexts or [])]:
-            layer.add("publishes", node, name, h, "name", _literal(_kwarg(call, "queue")))
-
-
-def _beat(tree: ast.Module, node: tuple[str, str], layer: CeleryLayer) -> None:
+def _beat(nodes: list[ast.AST], node: tuple[str, str], layer: CeleryLayer) -> None:
     """`"task": "name"` in every dict a beat-schedule assignment, update or keyword holds."""
-    for n in ast.walk(tree):
+    for n in nodes:
         value = None
         if isinstance(n, (ast.Assign, ast.AnnAssign, ast.AugAssign)):
             targets = n.targets if isinstance(n, ast.Assign) else [n.target]
@@ -673,3 +801,4 @@ def _beat_entries(value: ast.AST, node: tuple[str, str], layer: CeleryLayer) -> 
             name = _literal(_kwarg(call, "task"))
             if name:
                 layer.add("publishes", node, name, "beat", "name")
+

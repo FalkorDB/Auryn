@@ -142,7 +142,8 @@ def test_class_based_tasks(graph, tmp_path):
     subs = _subs(graph)
     assert ("proj.tasks.Resize.run", "images.resize") in subs
     assert ("proj.tasks.Thumb.run", "proj.tasks.Thumb") in subs
-    assert ("proj.tasks.Resize.run", "proj.tasks.Crop") in subs  # Crop inherits run
+    assert not any(t == "proj.tasks.Crop" for _, t in subs)      # Crop inherits run AND name
+    assert ("proj.tasks.Resize.run", "images.resize") in subs
     assert not any(t == "proj.tasks.Base" for _, t in subs)       # no run: an abstract base
     assert ("proj.tasks.go", "images.resize") in _pubs(graph)    # through the register_task alias
 
@@ -306,20 +307,26 @@ def test_cross_module_imports_and_aliases(graph, tmp_path):
             plus.delay(3, 4)
 
         def aliased_package():
-            pt.mul.delay(1, 2)  # `from a import b as m`: m.x is the one task x right under a
+            pt.mul.delay(1, 2)  # `from a import b as m`: the edge doesn't say m is a.b, so no guess
 
         def local_imports():
             from proj.tasks import add as total
             from .tasks import on_error
             total.s(1, 2)
             on_error.delay()
+        """, "proj/alias.py": """\
+        from proj.tasks import mul as add
+
+        def go():
+            add.delay(1, 2)   # the ingestor's resolution of this call: mul, not the task named add
         """})
     pubs = _pubs(graph)
     assert {(a, t) for a, t in pubs if a == "proj.views.go"} == {
         ("proj.views.go", "proj.tasks.add"), ("proj.views.go", "proj.tasks.mul"),
         ("proj.views.go", "proj.tasks.on_error")}
-    assert {t for a, t in pubs if a == "proj.views.aliased_package"} == {"proj.tasks.mul"}
+    assert {t for a, t in pubs if a == "proj.views.aliased_package"} == set()
     assert {t for a, t in pubs if a == "proj.views.local_imports"} == {"proj.tasks.add", "proj.tasks.on_error"}
+    assert {t for a, t in pubs if a == "proj.alias.go"} == {"proj.tasks.mul"}
 
 
 def test_periodic_tasks(graph, tmp_path):
@@ -513,3 +520,196 @@ def test_incremental_resync_equals_a_full_ingest(graph, tmp_path):
     _ingest(graph, repo)
     assert _layer(graph) == incremental
     assert ("proj.tasks.add", "SUBSCRIBES_TO", "math.add", ("decorator",)) in incremental[0]
+
+
+def test_eager_apply_is_a_dependency(graph, tmp_path):
+    """`.apply()` runs the task in the sender's process: its INVOKES is `celery-eager`, which
+    impact_of_diff follows, while it leaves an asynchronous `.delay()` out."""
+    _ingest(graph, tmp_path, {**TASKS, "proj/views.py": """\
+        from proj.tasks import add, mul
+
+        def eager():
+            return add.apply((1, 2)).get()
+
+        def later():
+            mul.delay(1, 2)
+        """})
+    vias = dict(((a, b), v) for a, b, v in graph.query(
+        "MATCH (a)-[r:INVOKES]->(b) WHERE r.provenance = 'celery' RETURN a.name, b.name, r.via").result_set)
+    assert vias[("eager", "add")] == "celery-eager" and vias[("later", "mul")] == "celery"
+    lines = dict(graph.query("MATCH (f:Function) WHERE f.name IN ['add', 'mul'] RETURN f.name, f.line_start"
+                             ).result_set)
+    affected = {a["name"] for a in impact_of_diff(graph, {"proj/tasks.py": [(lines["add"] + 1, lines["add"] + 1)]}
+                                                  )["impact"]["affected"]}
+    assert "eager" in affected
+    affected = {a["name"] for a in impact_of_diff(graph, {"proj/tasks.py": [(lines["mul"] + 1, lines["mul"] + 1)]}
+                                                  )["impact"]["affected"]}
+    assert "later" not in affected
+
+
+def test_names_the_sender_binds_itself_and_nested_functions(graph, tmp_path):
+    _ingest(graph, tmp_path, {**TASKS, "proj/views.py": """\
+        from proj.tasks import add, mul
+
+        class Throttle:
+            def delay(self, *a):
+                return a
+
+        def param(add):
+            add.delay(1, 2)          # the parameter, not the task
+
+        def local():
+            mul = Throttle()
+            mul.delay(1, 2)          # a local, not the task
+
+        def outer():
+            def inner():
+                add.delay(1, 2)      # inner's send, not outer's
+            return inner
+        """})
+    pubs = _pubs(graph)
+    assert not {p for p in pubs if p[0] in ("proj.views.param", "proj.views.local", "proj.views.outer")}
+    assert ("proj.views.outer.inner", "proj.tasks.add") in pubs
+
+
+def test_a_name_that_is_not_a_literal_is_no_task(graph, tmp_path):
+    _ingest(graph, tmp_path, {
+        "proj/__init__.py": "",
+        "proj/celery.py": CELERY_APP,
+        "proj/tasks.py": """\
+            from celery import Task, shared_task
+            from proj.celery import app
+
+            NAME = "ops.dynamic"
+
+            @shared_task(name=NAME)
+            def dynamic():
+                pass
+
+            class Dyn(Task):
+                name = NAME
+                def run(self):
+                    pass
+
+            class Typed(Task):
+                name: str = "ops.typed"
+                def run(self):
+                    pass
+            """,
+    })
+    assert _subs(graph) == {("proj.tasks.Typed.run", "ops.typed")}
+
+
+def test_one_function_registered_under_two_names(graph, tmp_path):
+    _ingest(graph, tmp_path, {
+        "proj/__init__.py": "",
+        "proj/celery.py": CELERY_APP,
+        "proj/tasks.py": """\
+            from proj.celery import app
+
+            def _fn():
+                pass
+
+            first = app.task(name="first")(_fn)
+            second = app.task(name="second")(_fn)
+
+            def go():
+                second.delay()
+            """,
+    })
+    assert _subs(graph) == {("proj.tasks._fn", "first"), ("proj.tasks._fn", "second")}
+    assert {t for a, t in _pubs(graph) if a == "proj.tasks.go"} == {"second"}
+
+
+def test_only_names_bound_to_celery_count_in_a_module_using_another_framework_too(graph, tmp_path):
+    _ingest(graph, tmp_path, {**TASKS, "proj/mixed.py": """\
+        import luigi
+        from celery import shared_task
+        from huey import RedisHuey
+        from proj.client import client
+
+        huey = RedisHuey()
+
+        @huey.task()
+        def ping():
+            pass
+
+        class Load(luigi.Task):
+            def run(self):
+                pass
+
+        @shared_task
+        def real():
+            pass
+
+        def go():
+            client.send_task("proj.tasks.add")      # someone else's send_task
+            client.signature("proj.tasks.mul")
+        """, "proj/client.py": "client = object()\n"})
+    subs = {t for _, t in _subs(graph)}
+    assert "proj.mixed.real" in subs and not {"proj.mixed.ping", "proj.mixed.Load"} & subs
+    assert not [p for p in _pubs(graph) if p[0] == "proj.mixed.go"]
+
+
+def test_an_app_re_exported_from_celery_counts(graph, tmp_path):
+    _ingest(graph, tmp_path, {
+        "proj/__init__.py": "",
+        "proj/celery.py": "from celery import current_app as app\n",
+        "proj/tasks.py": """\
+            from proj.celery import app
+
+            @app.task
+            def work():
+                pass
+
+            def go():
+                app.send_task("proj.tasks.work")
+            """,
+    })
+    assert _subs(graph) == {("proj.tasks.work", "proj.tasks.work")}
+    assert ("proj.tasks.go", "proj.tasks.work") in _hops(graph)
+
+
+def test_two_projects_with_one_qualified_name_keep_both_tasks(graph, tmp_path):
+    for name, task in (("billing", "billing.charge"), ("shipping", "shipping.charge")):
+        _ingest(graph, tmp_path / name, {"tasks.py": f"""\
+            from celery import shared_task
+
+            @shared_task(name="{task}")
+            def charge():
+                pass
+
+            def go():
+                charge.delay()
+            """}, name=name)
+    assert {t for _, t in _subs(graph)} == {"billing.charge", "shipping.charge"}
+    rows = graph.query("MATCH (a)-[r:PUBLISHES_TO]->(t:Topic) RETURN a.id, t.name").result_set
+    assert {(a.split("/")[2], t) for a, t in rows} == {("billing", "billing.charge"), ("shipping", "shipping.charge")}
+
+
+def test_module_code_with_a_string_holding_a_comment_line(graph, tmp_path):
+    _ingest(graph, tmp_path, {**TASKS, "settings.py": '''\
+        BANNER = """
+        # not a comment
+        """
+        CELERY_BEAT_SCHEDULE = {"a": {"task": "proj.tasks.add"}}
+        '''})
+    assert ("settings", "proj.tasks.add") in _pubs(graph)
+
+
+def test_a_failing_celery_pass_keeps_the_broker_layer_and_reports_the_error(graph, monkeypatch):
+    from auryn.core.graph_model import GraphNode
+    from auryn.ingestors.events import celery, stitch
+
+    w = GraphWriter(graph)
+    w.merge_node(GraphNode("Function", {"id": "py://a/ship"}, {"name": "ship",
+                                                                "source": "def ship(p):\n    p.send('orders', x)\n"}))
+
+    def boom(_writer):
+        raise RuntimeError("down")
+
+    monkeypatch.setattr(celery, "extract", boom)
+    report = stitch.stitch(w)
+    assert report["error"] == "Celery pass: RuntimeError: down" and report["publishes_edges"] == 1
+    w.query("MATCH (n) DETACH DELETE n")
+    assert stitch.stitch(w) == {"error": "Celery pass: RuntimeError: down"}

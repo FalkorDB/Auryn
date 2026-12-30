@@ -67,6 +67,7 @@ DEFAULT_QUERY_TIMEOUT_MS = 15000
 DEFAULT_IMPACT_EDGE_TYPES = ("CALLS", "INVOKES", "DEPENDS_ON", "READS", "WRITES", "REFERENCES")
 DEFAULT_CLOSURE_CALL_EDGE_TYPES = ("CALLS", "INVOKES")
 ASYNC_VIA = ("message-bus", "celery")  # INVOKES `via` values that are not a dependency (fire-and-forget)
+# (a Celery `.apply()` runs the task in-process: its `via: "celery-eager"` is a dependency, so not here)
 DEFAULT_CLOSURE_DATA_EDGE_TYPES = ("READS", "WRITES")
 
 _SAFE_REL_TYPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")

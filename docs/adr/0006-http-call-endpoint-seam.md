@@ -97,7 +97,7 @@ the caller-side unresolved endpoint is a placeholder `APIEndpoint`, not a bespok
   the task, across a `Topic` keyed by the task name). Each stitch clears only its own (by `provenance`).
   The reachability walks follow every `INVOKES`. A message-bus hop is fire-and-forget, so the publisher
   does not depend on its subscribers: `impact_of_diff`, a dependency walk, leaves out the `via` values in
-  `graph_queries.ASYNC_VIA` (`message-bus`, `celery`).
+  `graph_queries.ASYNC_VIA` (`message-bus`, `celery`); a Celery `.apply()` runs the task in the sender's process, so its edge is `via: "celery-eager"`, outside ASYNC_VIA.
 - **Shared-node lifecycle.** Because the endpoint id is route-keyed, it sits *outside* any single
   project's id-prefix, so a project's own resync can't reclaim it (the same property caller placeholders
   already had). The hook GCs an endpoint once it has no caller, no declared handler and no Ingress

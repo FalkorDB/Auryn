@@ -340,14 +340,15 @@ def stitch(writer: GraphWriter) -> dict | None:
     nodes = [GraphNode("Topic", {"id": f"topic://{t}"}, {"name": t, "provenance": "message-bus"})
              for t in sorted(topics)]
 
+    failed = None
     try:
         layer = celery.extract(writer)
-    except Exception:  # the broker layer above still gets written: one pass can't take down the other
+    except Exception as e:  # the broker layer still gets written: one pass can't take down the other
         logger.exception("message-bus stitch: the Celery pass failed")
-        layer = None
+        layer, failed = None, {"error": f"Celery pass: {type(e).__name__}: {e}"}  # the next run retries
     report_celery = _celery_edges(layer, nodes, edges, invokes) if layer else None
     if not edges:
-        return None
+        return failed
 
     invokes = _without_other_stitches_pairs(writer, invokes)
     writer.setup_schema(_SCHEMA)
@@ -357,7 +358,9 @@ def stitch(writer: GraphWriter) -> dict | None:
               "invokes_edges": sum(e.properties["via"] == "message-bus" for e in invokes)}
     if report_celery:
         report["celery"] = {**report_celery,
-                            "invokes_edges": sum(e.properties["via"] == celery.PROVENANCE for e in invokes)}
+                            "invokes_edges": sum(e.properties["provenance"] == celery.PROVENANCE for e in invokes)}
+    if failed:
+        report.update(failed)
     logger.info("message-bus stitch: %s", report)
     return report
 
@@ -367,7 +370,9 @@ def _celery_edges(layer: celery.CeleryLayer, nodes: list[GraphNode], edges: list
     """Add the Celery pass's Topic nodes, PUBLISHES_TO/SUBSCRIBES_TO edges and its `celery` INVOKES to the
     lists the stitch writes. A Celery topic is keyed by the task name under its own `topic://celery/`
     prefix, so a task and a Kafka topic of the same name stay apart. A pair the broker pass already
-    links keeps that edge (one INVOKES per pair)."""
+    links keeps that edge (one INVOKES per pair). The pair's INVOKES is `via: "celery"`, an
+    asynchronous hop impact_of_diff leaves out, unless the sender runs the task eagerly (`.apply()`):
+    `via: "celery-eager"` is a dependency."""
     ends = {"PUBLISHES_TO": defaultdict(set), "SUBSCRIBES_TO": defaultdict(set)}
     names: set[str] = set()
     counts = {"PUBLISHES_TO": 0, "SUBSCRIBES_TO": 0}
@@ -389,6 +394,10 @@ def _celery_edges(layer: celery.CeleryLayer, nodes: list[GraphNode], edges: list
     taken = {(e.from_label, e.from_key["id"], e.to_label, e.to_key["id"]) for e in invokes}
     own = [e for e in _invokes_edges(ends["PUBLISHES_TO"], ends["SUBSCRIBES_TO"], via=celery.PROVENANCE)
            if (e.from_label, e.from_key["id"], e.to_label, e.to_key["id"]) not in taken]
+    for e in own:  # a sender that runs the task in its own process (`.apply()`) depends on it
+        sent = layer.publishes[(e.from_key["id"], e.from_label)]
+        if any(sent[t]["how"] & celery.EAGER_METHODS for t in e.properties["topics"]):
+            e.properties["via"] = celery.EAGER_VIA
     invokes.extend(own)
     return {"tasks": len({n for n in ends["SUBSCRIBES_TO"]}), "topics": len(names),
             "publishes_edges": counts["PUBLISHES_TO"], "subscribes_edges": counts["SUBSCRIBES_TO"]}
