@@ -348,6 +348,7 @@ def test_a_relative_script_is_found_from_the_childs_folder(tmp_path):
     ("import os\nos.fdopen(3, 'w')\n", False),
     ("import os\np = os.path\np.os.open('x', 1)\n", False),
     ("import os\nf(os.path)\n", False),
+    ("import os\np = getattr(os, 'path')\np.os.open('x', 1)\n", False),
     ("import os\nos.path.join('a', 'b')\n", True),
     ("import sys\nf = open\nf(sys.argv[0], 'w')\n", False),
     ("import shutil, sys\nshutil.rmtree(sys.argv[1], ignore_errors=True)\n", True),

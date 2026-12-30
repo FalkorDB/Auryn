@@ -587,9 +587,9 @@ def _contained(tree) -> bool:
                 return False
             # an attribute by its name: checked as the attribute written out, and as read (no
             # setattr of a private name standing in for a store)
-            if not _attribute_ok(ast.Attribute(value=node.args[0], attr=str(node.args[1].value), ctx=ast.Load()),
-                                 alias):
-                return False
+            looked_up = ast.Attribute(value=node.args[0], attr=str(node.args[1].value), ctx=ast.Load())
+            if not _attribute_ok(looked_up, alias) or _module_valued(looked_up, alias):
+                return False  # (`getattr(os, "path")`: a module as a value, as `p = os.path`)
     return True
 
 
