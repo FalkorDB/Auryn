@@ -217,3 +217,15 @@ def test_another_function_changed_in_the_file_keeps_its_own_fallback(project):
     assert res.exit_code == 0, res.output
     sel = json.loads(res.stdout)
     assert set(sel["tests"]) >= set(TESTS), sel
+
+
+def test_a_method_whose_file_cant_be_read_keeps_the_folder_fallback(project):
+    """No source to scan for a call no pass resolved: as if called from outside, nothing dropped
+    (test_z.py: nothing imports it, so its folder is what runs the change)."""
+    root, repo, base = project
+    graph = cli._repo_graph()[1]
+    n = next(i for i, ln in enumerate((root / "tests/flow/test_z.py").read_text().splitlines(), 1) if "self.z = 1" in ln)
+    read = test_impact.select_tests(graph, {"tests/flow/test_z.py": [(n, n)]}, str(root))
+    unread = test_impact.select_tests(graph, {"tests/flow/test_z.py": [(n, n)]}, None)
+    assert set(read.tests) == {"tests/flow/test_z.py::TestZ::test_z"}, read.tests
+    assert set(unread.tests) >= set(TESTS), unread.tests

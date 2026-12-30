@@ -6299,8 +6299,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add([r for r in dict.fromkeys(rids) if live(r)], why)
             # a call the fast pass didn't resolve, in its file outside those classes' methods (a
             # module's function), to it or to a method of theirs calling it: nothing need import the
-            # file to call it there (comments and docstrings aside)
-            text = _read(source_root, s.path) or ""
+            # file to call it there (comments and docstrings aside). Its source unread: unknown, so
+            # as if called from outside
+            source = _read(source_root, s.path)
+            text = source or ""
             skip = set(inert_lines(s.path, text) or ())
             lines = text.splitlines()
             mine = [x for x in spans.get(s.path, ()) if x.id in ct.members]
@@ -6322,7 +6324,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                         grew = True
             rest = "\n".join(ln for n, ln in enumerate(lines, 1)
                               if n not in skip and not any(lo <= n <= hi for lo, hi in inside))
-            outside = ct.outside or says(rest, names)
+            outside = ct.outside or source is None or says(rest, names)
             # what reaches it otherwise still selects (its callers, its file's importers: a call the
             # fast pass didn't resolve); called from outside, the folder fallback too
             if outside:
