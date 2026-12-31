@@ -24,7 +24,7 @@ from auryn.core import scip_runner
 _SCIP_TIMEOUT_SECONDS = int(os.environ.get("AURYN_SCIP_GO_TIMEOUT", "900"))
 
 _INSTALL_HINT = (
-    "scip-go not found on PATH. Install it with "
+    "scip-go not found on PATH or in Go's own bin folder. Install it with "
     "`go install github.com/scip-code/scip-go/cmd/scip-go@latest` (needs Go >=1.26, or GOTOOLCHAIN=auto), "
     "or set AURYN_SCIP_GO to its path."
 )
@@ -36,10 +36,12 @@ class ScipGoUnavailable(scip_runner.ScipIndexerUnavailable):
 
 
 def _tool_command() -> list[str]:
-    """Locate a usable scip-go from a TRUSTED location: `AURYN_SCIP_GO` override, else `scip-go` on PATH
-    (a user-controlled `go install`). See scip_runner.resolve_trusted_tool for the trust model."""
+    """Locate a usable scip-go from a TRUSTED location: `AURYN_SCIP_GO` override, else `scip-go` on PATH or
+    where `go install` puts it (the user's own folder, often not on PATH). See
+    scip_runner.resolve_trusted_tool for the trust model."""
     return scip_runner.resolve_trusted_tool(
-        env_var="AURYN_SCIP_GO", which="scip-go", unavailable=ScipGoUnavailable, hint=_INSTALL_HINT)
+        env_var="AURYN_SCIP_GO", which="scip-go", unavailable=ScipGoUnavailable, hint=_INSTALL_HINT,
+        folders=scip_runner.go_bin_folders())
 
 
 def ensure_tool() -> None:

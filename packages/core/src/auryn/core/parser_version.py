@@ -36,6 +36,8 @@ from collections.abc import Callable, Iterable
 from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 
+from auryn.core.scip_runner import find_on_path
+
 log = logging.getLogger(__name__)
 
 PARSE_VERSION = "_parse_version"
@@ -98,16 +100,17 @@ def python_tag() -> str:
     return f"py{platform.python_version()}"
 
 
-def tool_stamp(env_var: str, which: str | None = None, bare_on_path: bool = False) -> str:
+def tool_stamp(env_var: str, which: str | None = None, bare_on_path: bool = False,
+               folders: tuple[str, ...] = ()) -> str:
     """A deep engine's binary, found as its runner finds it but without running anything: `env_var`'s
     path (a bare name looked up on PATH with `bare_on_path`, else taken from the working directory),
-    else `which` on PATH. Its name, size and modification time: an upgrade replaces the file. Not its
+    else `which` on PATH or in `folders`. Its name, size and modification time: an upgrade replaces the file. Not its
     `--version`: a subprocess on every no-op sync costs more than this check is worth."""
     candidate = os.environ.get(env_var) or ""
     if candidate and bare_on_path and os.sep not in candidate and not (os.altsep and os.altsep in candidate):
         candidate = shutil.which(candidate) or candidate
     if not candidate and which:
-        candidate = shutil.which(which) or ""
+        candidate = find_on_path(which, folders) or ""
     name = os.path.basename(candidate) or which or env_var
     try:
         st = os.stat(candidate)

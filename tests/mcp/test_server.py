@@ -795,6 +795,18 @@ def test_index_into_a_new_graph_name_creates_it(falkordb_connection, graph, tmp_
         falkordb_connection.select_graph(new_name).delete()
 
 
+def test_index_tells_the_agent_about_missing_deep_tools(falkordb_connection, graph, tmp_path, monkeypatch):
+    # Only the agent can put the question to the user, so the answer to its index call carries it.
+    monkeypatch.setattr("auryn.core.deep_tools.for_agent", lambda root: {"ask_user": f"about {root}"})
+    root = tmp_path / "Shop"
+    _make_mixed_dir(root)
+    server = create_server(falkordb_connection, graph.name)
+
+    told = _call_tool(server, "index_repository", {"path": str(root)}).structured_content
+    assert told["missing_tools"] == {"ask_user": f"about {root.resolve()}"}
+    assert "missing_tools" not in _call_tool(server, "index_repository", {"path": str(root), "deep": "off"}).structured_content
+
+
 def _make_mixed_repo(root):
     repo = git.Repo.init(str(root), initial_branch="main")
     with repo.config_writer() as cw:

@@ -299,8 +299,8 @@ def recorded(tmp_path_factory):
 
 
 @pytest.fixture
-def tests_for(monkeypatch, graph, recorded):
-    """`tests_for({path: (old, new), a list of them, or a new file's text})`: what `tests-for --json` says
+def selection_for(monkeypatch, graph, recorded):
+    """`selection_for({path: (old, new), a list of them, or a new file's text})`: what `tests-for --json` says
     of that change."""
     root, repo, base, out = recorded
     ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
@@ -332,10 +332,10 @@ def tests_for(monkeypatch, graph, recorded):
     return run
 
 
-def test_the_recording_shows_what_the_rules_read(tests_for):
+def test_the_recording_shows_what_the_rules_read(selection_for):
     # the module runs a function of its own at import, and test_tool.py runs find() at its own: the
     # rules below are about code no test's coverage holds
-    sel = tests_for({"pkg/lib.py": ("    return 1\n\n\nDEFAULT", "    return 2\n\n\nDEFAULT")})
+    sel = selection_for({"pkg/lib.py": ("    return 1\n\n\nDEFAULT", "    return 2\n\n\nDEFAULT")})
     assert sel["run_all"], sel  # (a function run at import by its own module: every test may see it)
 
 
@@ -344,8 +344,8 @@ def test_the_recording_shows_what_the_rules_read(tests_for):
     ('re.compile(r"a+")', 're.compile(r"a+", re.I | re.M)', {"test_match"}),
     ('"hello "\n            "world")', '"hello "\n            "there")', {"test_greet"}),
 ])
-def test_a_constant_only_its_modules_functions_read_selects_their_tests(tests_for, old, new, selected):
-    sel = tests_for({"pkg/lib.py": (old, new)})
+def test_a_constant_only_its_modules_functions_read_selects_their_tests(selection_for, old, new, selected):
+    sel = selection_for({"pkg/lib.py": (old, new)})
     assert not sel["run_all"], sel["run_all"]
     assert set(sel["tests"]) == {T_LIB + t for t in selected}, sel["tests"]
 
@@ -360,18 +360,18 @@ def test_a_constant_only_its_modules_functions_read_selects_their_tests(tests_fo
     ('GREETING = ("hello "', 'GREETING: str = ("hello "'),  # annotated: `__annotations__` changes too
     ('GREETING = ("hello "', 'UNREAD = 1\nGREETING = ("hello "'),  # no function reads it (a load by name may)
 ])
-def test_a_constant_something_else_may_read_still_runs_every_test(tests_for, old, new):
-    assert tests_for({"pkg/lib.py": (old, new)})["run_all"]
+def test_a_constant_something_else_may_read_still_runs_every_test(selection_for, old, new):
+    assert selection_for({"pkg/lib.py": (old, new)})["run_all"]
 
 
-def test_a_decorator_removed_beside_a_constant_is_still_load_time_code(tests_for):
-    sel = tests_for({"pkg/lib.py": [('re.compile(r"a+")', 're.compile(r"a*")'),
+def test_a_decorator_removed_beside_a_constant_is_still_load_time_code(selection_for):
+    sel = selection_for({"pkg/lib.py": [('re.compile(r"a+")', 're.compile(r"a*")'),
                                     ("@functools.lru_cache(maxsize=None)\ndef cached", "def cached")]})
     assert sel["run_all"] or {T_LIB + "test_cached", T_LIB + "test_greet"} <= set(sel["tests"]), sel["tests"]
 
 
-def test_blank_lines_where_a_functions_body_was_are_no_load_time_code(tests_for):
-    sel = tests_for({"pkg/lib.py": ("    x = 1\n    return x\n", "    return 1\n\n\ndef extra():\n    return 2\n")})
+def test_blank_lines_where_a_functions_body_was_are_no_load_time_code(selection_for):
+    sel = selection_for({"pkg/lib.py": ("    x = 1\n    return x\n", "    return 1\n\n\ndef extra():\n    return 2\n")})
     assert not sel["run_all"], sel["run_all"]
     assert T_LIB + "test_other" in sel["tests"]
 
@@ -380,8 +380,8 @@ def test_blank_lines_where_a_functions_body_was_are_no_load_time_code(tests_for)
     ("    return HINT", "    return HINT.strip()"),
     ('HINT = "install it"', 'HINT = "install it from the web"'),  # the constant find() reads: find() changed
 ])
-def test_a_function_run_at_import_selects_the_tests_of_its_callers(tests_for, change):
-    sel = tests_for({"pkg/tool.py": change})
+def test_a_function_run_at_import_selects_the_tests_of_its_callers(selection_for, change):
+    sel = selection_for({"pkg/tool.py": change})
     assert not sel["run_all"], sel["run_all"]
     # test_tool.py ran it as it loaded: all of its tests, and test_uses.py's, which imports what it
     # computed; test_run.py ran it in its test
@@ -389,12 +389,12 @@ def test_a_function_run_at_import_selects_the_tests_of_its_callers(tests_for, ch
                                  "tests/test_run.py::test_run", "tests/test_uses.py::test_uses"}, sel["tests"]
 
 
-def test_a_function_run_at_import_by_a_name_no_code_spells_runs_every_test(tests_for):
-    assert tests_for({"pkg/hidden.py": ("    return True", "    return 1")})["run_all"]
+def test_a_function_run_at_import_by_a_name_no_code_spells_runs_every_test(selection_for):
+    assert selection_for({"pkg/hidden.py": ("    return True", "    return 1")})["run_all"]
 
 
-def test_an_existing_files_star_import_still_binds_what_isnt_known(tests_for):
-    sel = tests_for({"pkg/shout.py": ("from pkg import lib\n", "from pkg import lib\nfrom os.path import *  # noqa: F403\n")})
+def test_an_existing_files_star_import_still_binds_what_isnt_known(selection_for):
+    sel = selection_for({"pkg/shout.py": ("from pkg import lib\n", "from pkg import lib\nfrom os.path import *  # noqa: F403\n")})
     assert sel["run_all"] or {T_LIB + "test_shout"} <= set(sel["tests"]), sel
 
 
@@ -513,8 +513,8 @@ def test_a_scripts_function_selects_its_folders_tests_not_every_test_running_cod
         assert (sorted(sel.tests), sel.run_all) == (["tools/test_helper.py::test_helper"], [])
 
 
-def test_a_constant_another_file_reaches_by_a_computed_name_still_runs_every_test(tests_for):
-    sel = tests_for({"pkg/lib.py": ('re.compile(r"a+")', 're.compile(r"a*")'),
+def test_a_constant_another_file_reaches_by_a_computed_name_still_runs_every_test(selection_for):
+    sel = selection_for({"pkg/lib.py": ('re.compile(r"a+")', 're.compile(r"a*")'),
                      "tests/test_reflect.py": "from pkg import lib\n\n\ndef test_reflect():\n"
                                               "    assert getattr(lib, 'PAT' + 'TERN')\n"})
     assert sel["run_all"], sel["tests"]
@@ -528,8 +528,8 @@ def test_a_constant_another_file_reaches_by_a_computed_name_still_runs_every_tes
     ('def value():\n    return 1', 'def value():\n    return 2'),      # what its caller stores
     ('os.chdir(os.getcwd())', 'os.chdir(os.getcwd() + "/")'),           # a library call that changes state
 ], ids=["writes", "calls-a-writer", "write-removed", "local-alias", "caller-stores", "library-call"])
-def test_a_function_run_at_import_that_changes_state_still_runs_every_test(tests_for, change):
-    assert tests_for({"pkg/mark.py": change})["run_all"]
+def test_a_function_run_at_import_that_changes_state_still_runs_every_test(selection_for, change):
+    assert selection_for({"pkg/mark.py": change})["run_all"]
 
 
 @pytest.mark.parametrize("reader", [
@@ -537,8 +537,8 @@ def test_a_function_run_at_import_that_changes_state_still_runs_every_test(tests
     "from pkg import lib\n\n\ndef test_reflect():\n    assert getattr(lib, 'PAT' 'TERN')\n",
     "from pkg import lib\n\nsubject = lib\n\n\ndef test_reflect():\n    assert getattr(subject, 'PAT' + 'TERN')\n",
 ], ids=["alias", "joined-literal", "assigned"])
-def test_a_constant_reached_by_an_alias_or_a_joined_name_still_runs_every_test(tests_for, reader):
-    sel = tests_for({"pkg/lib.py": ('re.compile(r"a+")', 're.compile(r"a*")'), "tests/test_reflect.py": reader})
+def test_a_constant_reached_by_an_alias_or_a_joined_name_still_runs_every_test(selection_for, reader):
+    sel = selection_for({"pkg/lib.py": ('re.compile(r"a+")', 're.compile(r"a*")'), "tests/test_reflect.py": reader})
     assert sel["run_all"], sel["tests"]
 
 

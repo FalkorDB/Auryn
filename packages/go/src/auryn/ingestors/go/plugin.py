@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from auryn.core.parser_version import parser_version, tool_stamp
 from auryn.core.registry import GitLanguage, register_git_language
+from auryn.core.scip_runner import go_bin_folders
 
 LANGUAGE = "go"
 FILE_SUFFIXES = (".go",)
@@ -49,6 +50,6 @@ register_git_language(
         sync=_sync,
         deep_sync=_deep_sync,
         parser_version=parser_version("auryn-go", "tree-sitter", "tree-sitter-go"),
-        deep_parser_version=parser_version("auryn-go", tag=lambda: tool_stamp("AURYN_SCIP_GO", "scip-go")),
+        deep_parser_version=parser_version("auryn-go", tag=lambda: tool_stamp("AURYN_SCIP_GO", "scip-go", folders=go_bin_folders())),
     )
 )

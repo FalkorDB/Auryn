@@ -186,6 +186,10 @@ class Config:
     # version, the graphs holding a changed language are schema-incompatible, and the next ingest/sync
     # warns about them once (see schema_migration).
     schema_version: int = 0
+    # (repo folder, tool) pairs: the deep-pass indexers (core/deep_tools.py) the user said no to installing
+    # for that repo, so its next ingest doesn't ask again. Not on the repo's registration, which an
+    # ingest writes at its end: the question comes before it.
+    declined_tools: tuple[tuple[str, str], ...] = ()
 
 
 def _parse_endpoint(section: object) -> EmbedEndpoint | None:
@@ -278,6 +282,11 @@ def load_config() -> Config:
     git_info_enabled = isinstance(gi, dict) and gi.get("enabled") is True
     ing = data.get("ingest", {})  # require a real TOML boolean `true` in a table, like git_info above
     ingest_deps = isinstance(ing, dict) and ing.get("deps") is True
+    declined = data.get("declined_tools", {})
+    declined_tools = tuple(
+        (folder, tool) for folder, tools in (declined.items() if isinstance(declined, dict) else ())
+        if isinstance(tools, list) for tool in tools if isinstance(tool, str)
+    )
     try:
         schema_version = int(data.get("schema_version", 0))
     except (TypeError, ValueError, OverflowError):
@@ -285,7 +294,7 @@ def load_config() -> Config:
     return Config(backend=backend, agents=agents, resync_trigger=trigger, repos=repos,
                   disabled_hooks=disabled_hooks, embed_mode=embed_mode, embed_endpoint=embed_endpoint,
                   git_info_enabled=git_info_enabled, ingest_deps=ingest_deps,
-                  schema_version=schema_version)
+                  schema_version=schema_version, declined_tools=declined_tools)
 
 
 def load_backend() -> Backend:
@@ -349,6 +358,9 @@ def save_config(config: Config) -> None:
         doc["ingest"] = {"deps": True}  # only persist the non-default (opt-in)
     if config.schema_version:
         doc["schema_version"] = config.schema_version
+    if config.declined_tools:
+        doc["declined_tools"] = {folder: [t for f, t in config.declined_tools if f == folder]
+                                 for folder, _ in config.declined_tools}
     if config.repos:
         doc["repo"] = [
             {k: v for k, v in {
@@ -428,15 +440,27 @@ def register_repo(reg: RepoRegistration) -> None:
         save_config(replace(cfg, repos=kept + (reg,)))
 
 
-def unregister_repo(local_dir: str) -> RepoRegistration | None:
-    """Remove and return a repo registration by local_dir (None if it wasn't registered). Locked
-    read-modify-write so a concurrent config update isn't clobbered."""
+def unregister_repo(local_dir: str, keep_declined: bool = False) -> RepoRegistration | None:
+    """Remove and return a repo registration by local_dir (None if it wasn't registered). The tools declined
+    for it go in both cases, as the no comes before the ingest that registers the repo, which can fail;
+    `keep_declined` keeps them, for a caller that isn't the user's own `forget`. Locked read-modify-write so
+    a concurrent config update isn't clobbered."""
     with _config_lock():
         cfg = load_config()
         match = next((r for r in cfg.repos if r.local_dir == local_dir), None)
-        if match is not None:
-            save_config(replace(cfg, repos=tuple(r for r in cfg.repos if r.local_dir != local_dir)))
+        left = replace(cfg, repos=tuple(r for r in cfg.repos if r.local_dir != local_dir),
+                       declined_tools=tuple(d for d in cfg.declined_tools if keep_declined or d[0] != local_dir))
+        if left != cfg:
+            save_config(left)
     return match
+
+
+def decline_tool(local_dir: str, tool: str) -> None:
+    """Remember that the user doesn't want `tool` installed for the repo at `local_dir`."""
+    with _config_lock():
+        cfg = load_config()
+        if (local_dir, tool) not in cfg.declined_tools:
+            save_config(replace(cfg, declined_tools=(*cfg.declined_tools, (local_dir, tool))))
 
 
 def get_repo(local_dir: str) -> RepoRegistration | None:
