@@ -4369,44 +4369,64 @@ def _python_definitions(text: str | None) -> dict[str, list[tuple[tuple, list[in
     return out
 
 
-# the standard library's decorators that only wrap the function they are given: they register nothing and don't
+# the standard library's decorators that only wrap the function they are given: they register nothing, and don't
 # read its signature
 _PLAIN_DECORATORS = {"staticmethod", "classmethod", "property", "contextlib.contextmanager", "contextlib.asynccontextmanager",
                      "functools.lru_cache", "functools.cache", "functools.cached_property"}
 
 
-def _evaluates_harmlessly(what: tuple, line: int, text: str, old: dict) -> bool:
-    """Whether the defaults and annotations (`what`, of _python_definitions) of a function, new or deleted, under
-    no decorator but _PLAIN_DECORATORS, at `line` of `text` can neither fail nor reach other code: names bound above it, and of the rest (an attribute, a
-    generic of a class, a `|`) only what headers of the file evaluated before the change (`old`)."""
+def _evaluates_harmlessly(fn, text: str, old_text: str) -> bool:
+    """Whether defining the function `fn` (its node in `text`: new, or deleted since) can neither fail nor
+    reach other code. Its defaults and annotations are made of names bound once in the file, above it, of
+    built-in types and generics of these, and of expressions a header in `old_text` evaluated already, before
+    the change (reading an attribute again is taken to do nothing); its one decorator, if any, is a
+    _PLAIN_DECORATORS. Any doubt is a no."""
     import ast
     import builtins
 
-    bound, classes, full = set(), set(), {}  # full: an imported name -> what it is, dotted
-    for n in ast.parse(text).body:
-        if isinstance(n, (ast.Import, ast.ImportFrom)) and n.lineno < line:
-            bound |= {(a.asname or a.name).split(".")[0] for a in n.names}
-            full |= {a.asname or a.name: f"{n.module}.{a.name}" if isinstance(n, ast.ImportFrom) else a.name for a in n.names}
-        elif isinstance(n, ast.ClassDef) and n.end_lineno < line:
-            bound.add(n.name)
-            if not n.keywords and not n.decorator_list:
-                classes.add(n.name)
-        elif isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None and n.end_lineno < line:
-            bound |= {t.id for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)}
-    deleted = {n.id for n in ast.walk(ast.parse(text)) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del)}
-    types = {n for n, v in vars(builtins).items() if isinstance(v, type)} - bound
-    known, joined = set(), set()  # expressions evaluated before, and those a `|` joined
-    for defs in old.values():
-        for roles, _ in defs:
-            for n in (n for role, e in roles if role in ("default", "annotation", "returns") for n in ast.walk(ast.parse(e, mode="eval"))):
-                if isinstance(n, ast.expr):
-                    known.add(ast.unparse(n))
-                if isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr):
-                    joined |= {ast.unparse(n.left), ast.unparse(n.right)}
+    def imports(tree) -> dict[str, tuple[int, str]]:  # name -> the line of its top-level import, what it is
+        return {a.asname or a.name: (n.lineno, "." * (getattr(n, "level", 0) or 0) + (f"{n.module}." if isinstance(n, ast.ImportFrom) else "") + a.name)
+                for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
 
-    def joins(e) -> bool:  # an operand no `|` refuses, whatever the other
-        return (isinstance(e, ast.Name) and e.id in types | classes or ast.unparse(e) in joined | {"None"}
-                or isinstance(e, ast.BinOp) or isinstance(e, ast.Subscript) and getattr(e.value, "id", None) in types)
+    def header(f, evaluated=True) -> list:
+        a = f.args
+        params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
+        notes = [*(p.annotation for p in params if p), f.returns] if evaluated else []
+        return [e for e in (*a.defaults, *a.kw_defaults, *notes) if e is not None]
+    tree, old = ast.parse(text), ast.parse(old_text)
+    times: dict[str, int] = defaultdict(int)  # how often the file binds (or deletes) a name, in any scope
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.Import, ast.ImportFrom)):
+            for a in n.names:
+                times[(a.asname or a.name).split(".")[0]] += 1
+        elif isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) or (
+                isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)):
+            times[getattr(n, "name", None) or n.id] += 1
+    if "*" in times:
+        return False
+    first = min([fn.lineno, *(d.lineno for d in fn.decorator_list)])
+    imported, before = imports(tree), imports(old)
+    above = {name.split(".")[0] for name, (at, _) in imported.items() if at < first}
+    for n in tree.body:
+        if n.end_lineno < first and isinstance(n, (ast.ClassDef, ast.Assign, ast.AnnAssign)):
+            targets = n.targets if isinstance(n, ast.Assign) else [getattr(n, "target", n)] if getattr(n, "value", n) else []
+            above |= {getattr(t, "name", None) or getattr(t, "id", "") for t in targets}
+    bound = {n for n in above if times[n] == 1}
+    types = {n for n, v in vars(builtins).items() if isinstance(v, type) and not times[n]}
+    lazy = any(isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
+               for n in tree.body)
+    known = {ast.unparse(e) for n in old.body for f in (n.body if isinstance(n, ast.ClassDef) else [n])
+             if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) for e in header(f, not lazy)}
+
+    def is_type(e) -> bool:  # an operand `|` takes
+        if isinstance(e, ast.BinOp):
+            return isinstance(e.op, ast.BitOr) and is_type(e.left) and is_type(e.right)
+        return isinstance(e, ast.Name) and e.id in types or isinstance(e, ast.Subscript) and generic(e.value) and harmless(e)
+
+    def generic(e) -> bool:  # one that takes any parameters
+        name = getattr(e, "id", "")
+        return name in types & {"dict", "frozenset", "list", "set", "tuple", "type"} or name in bound and (
+            imported.get(name, (0, ""))[1].startswith("collections.abc.") and not imported[name][1].endswith(".Callable"))
 
     def harmless(e) -> bool:
         if isinstance(e, ast.Constant):
@@ -4415,35 +4435,38 @@ def _evaluates_harmlessly(what: tuple, line: int, text: str, old: dict) -> bool:
             return e.id in types | bound
         if isinstance(e, (ast.Tuple, ast.List)):
             return all(map(harmless, e.elts))
-        if isinstance(e, ast.Subscript) and getattr(e.value, "id", None) in {"dict", "frozenset", "list", "set", "tuple", "type"} & types:
+        if isinstance(e, ast.Subscript) and generic(e.value):
             return harmless(e.slice)
-        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.BitOr):
-            return all(harmless(x) and joins(x) for x in (e.left, e.right)) and ast.unparse(e) != "None | None"
-        return isinstance(e, (ast.Attribute, ast.Subscript)) and ast.unparse(e) in known
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.BitOr) and not is_type(e):
+            none = [isinstance(x, ast.Constant) and x.value is None for x in (e.left, e.right)]
+            if any(none) and is_type(e.left if none[1] else e.right):
+                return True
+        elif isinstance(e, ast.BinOp):
+            return is_type(e)
+        # evaluated before: the same names, from the same imports
+        names = {n.id for n in ast.walk(e) if isinstance(n, ast.Name)}
+        root = e.value if isinstance(e, ast.Subscript) else None
+        return (ast.unparse(e) in known and names <= types | bound
+                and all(imported.get(n, (0, n))[1] == before.get(n, (0, n))[1] for n in names)
+                and not any(isinstance(n, (ast.Call, ast.Lambda)) for n in ast.walk(e))
+                and (root is None or imported.get(getattr(root, "id", ""), (0, ""))[1].startswith(("typing.", "collections.abc."))))
 
-    def plain(e) -> bool:  # `@lru_cache(maxsize=8)` too
-        if isinstance(e, ast.Call):
-            if any(not isinstance(a, ast.Constant) for a in (*e.args, *(k.value for k in e.keywords))):
+    def plain(e) -> bool:
+        if isinstance(e, ast.Call):  # `@lru_cache(maxsize=8)`
+            given = [*e.args, *(k.value for k in e.keywords if k.arg == "maxsize")]
+            if len(e.args) + len(e.keywords) != len(given) or len(given) > 1 or not all(
+                    isinstance(a, ast.Constant) and (a.value is None or type(a.value) is int) for a in given):
                 return False
-            e = e.func
+            return named(e.func) == "functools.lru_cache"
+        return named(e) in _PLAIN_DECORATORS
+
+    def named(e) -> str:
         module, _, name = ast.unparse(e).rpartition(".")
-        named = f"{full.get(module, module)}.{name}" if module else full.get(name, name if name not in bound else "")
-        return named in _PLAIN_DECORATORS
-
-    trees = []
-    for role, e in what:
-        if role == "decorator":
-            if not plain(ast.parse(e, mode="eval").body):
-                return False
-        elif role == "signature":
-            a = ast.parse(f"def f({e}): pass").body[0].args
-            params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
-            trees += [d for d in (*a.defaults, *a.kw_defaults, *(p.annotation for p in params if p)) if d is not None]
-        else:
-            trees.append(ast.parse(e, mode="eval").body)
-    named = {n.id for t in trees for n in ast.walk(t) if isinstance(n, ast.Name)}
-    return named <= (types | bound) - deleted and not any(isinstance(n, ast.Call) for t in trees for n in ast.walk(t)) \
-        and all(map(harmless, trees))
+        root = module or name
+        if root in bound and root in imported:
+            return f"{imported[root][1]}.{name}" if module else imported[root][1]
+        return name if not module and name in types else ""
+    return (len(fn.decorator_list) < 2 and all(map(plain, fn.decorator_list)) and all(map(harmless, header(fn, not lazy))))
 
 
 def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, old_root,
@@ -4462,6 +4485,12 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
         return None
     old = _python_definitions(old_text := _read(old_root, path)) if old_root is not None else None
     found: list[int] = []
+
+    def _harmless(lines: list[int], text: str, before: str) -> bool:
+        import ast
+        fn = next((n for n in ast.walk(ast.parse(text)) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and min([n.lineno, *(d.lineno for d in n.decorator_list)]) == lines[0]), None)
+        return fn is not None and _evaluates_harmlessly(fn, text, before)
     for qualname, defs in new.items():
         before = (old or {}).get(qualname)
         for k, (what, lines) in enumerate(defs):
@@ -4469,7 +4498,7 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
             if not touched:
                 continue
             if before is None:  # nothing to compare with: all it evaluates is new
-                changed = bool(what) and not (old is not None and _evaluates_harmlessly(what, lines[0], new_text, old))
+                changed = bool(what) and not (old is not None and _harmless(lines, new_text, old_text))
             elif len(before) != len(defs):  # no sure match: what it evaluates now, or did before
                 changed = bool(what) or any(w for w, _ in before)
             else:
@@ -4478,7 +4507,7 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
                 found.append(touched[0])
     # a function gone (deleted or renamed) whose header evaluated code: a registration it made at
     # import is gone too. Its range is where it was (code_changes: the line before a deletion).
-    if ranges and old and any(w and not _evaluates_harmlessly(w, lines[0], old_text, old)
+    if ranges and old and any(w and not _harmless(lines, old_text, old_text)
                               for qn, defs in old.items() if qn not in new for w, lines in defs):
         found.append(min(lo for lo, _ in ranges))
     return min(found) if found else None

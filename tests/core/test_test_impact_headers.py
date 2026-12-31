@@ -253,16 +253,31 @@ from typing import Callable, Optional
 from other import WriteBack
 
 
+FLAGS = 1
+
+
 class Line:
     pass
+
+
+class Twice:
+    pass
+
+
+Twice = 1
 
 
 def used(node: ast.AST, back=WriteBack.NO, after: Callable[[int], str] = None) -> "Line | None":
     return node
 
 
-def joined(line: Line | None):
+def joined(line: Line | None, later=lambda: ast.ATS, flags=FLAGS | 2):
     return line
+
+
+class Repo:
+    def set(self):
+        return 1
 
 
 """
@@ -281,6 +296,11 @@ def joined(line: Line | None):
     ('x: "Line" | None', True),
     ("x=print()", True),
     ("x: list[make()]", True),
+    ("x: Line | int", True),                                  # its metaclass may say how
+    ("x: FLAGS | None", True),
+    ("x: Twice", True),                                       # bound twice
+    ("x: set[int]", True),                                    # a method's name, in its class
+    ("w: WriteBack[int]", True),
 ])
 def test_a_new_functions_hints_count_unless_they_can_do_nothing(tmp_path, header, counts):
     after = "class Later:\n    pass\n"
@@ -301,6 +321,9 @@ def test_a_new_functions_hints_count_unless_they_can_do_nothing(tmp_path, header
     ("functools.lru_cache(maxsize=size())", "x", True),
     ("functools.singledispatch", "x", True),
     ("register", "x", True),
+    ("functools.lru_cache(maxsize='8')", "x", True),
+    ("contextmanager()", "x", True),
+    ("functools.lru_cache\n@property", "self", True),          # one that takes no property
     ("cache", "x", True),                                      # not the one of functools: nothing binds it
 ])
 def test_so_do_those_of_one_a_plain_decorator_wraps(tmp_path, decorator, header, counts):
