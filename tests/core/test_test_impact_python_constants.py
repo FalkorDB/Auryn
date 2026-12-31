@@ -646,3 +646,14 @@ def test_what_a_probe_may_run():
                 "subprocess.run([*cmd, '--version'], capture_output=True, **kw)"):
         assert not test_impact._probe_run(call(src), {"subprocess"}), src
     assert test_impact._std_roots(ast.parse("import os\nimport shutil\nshutil = 1\nimport sys as s\n")) == {"os"}
+
+
+def test_a_load_time_change_selects_the_tests_that_ran_its_readers_at_import(selection_for):
+    """A change outside any function that isn't plain data (`.strip()` runs code) falls back to the
+    tests covering the file's functions: `find()` reads it, and test_tool.py ran `find()` as it loaded,
+    a run no coverage holds -- its tests, and those of test_uses.py which imports what it computed, are
+    selected too (on main only test_run.py's were)."""
+    sel = selection_for({"pkg/tool.py": ('HINT = "install it"', 'HINT = "install it ".strip()')})
+    wanted = {"tests/test_tool.py::test_tool", "tests/test_tool.py::test_also_here", "tests/test_uses.py::test_uses",
+              "tests/test_run.py::test_run"}
+    assert sel["run_all"] or wanted <= set(sel["tests"]), sel
