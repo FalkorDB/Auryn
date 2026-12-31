@@ -1129,7 +1129,9 @@ def _coverage_report(py: list[str], cwd: str, env: dict, data: str, dest: str, t
     rep = _sh(py + [script, data, dest, str(jobs)], cwd, env, timeout)
     if rep.returncode == 0 and os.path.exists(dest):
         return rep
-    return _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "-o", dest], cwd, env, timeout)
+    # (every measured file, as the reader: these replace the project's [report] include and omit)
+    return _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "--include=*", "--omit=auryn-omits-none", "-o", dest],
+               cwd, env, timeout)
 
 
 def _contexts_filtered(py: list[str], cwd: str, env: dict) -> bool:
