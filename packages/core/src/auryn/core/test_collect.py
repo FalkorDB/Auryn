@@ -877,6 +877,7 @@ def pytest_runtest_teardown(item):  # before any fixture tears down: those of th
 def pytest_runtest_logfinish(nodeid, location):
     yield
     _s["item"] = _s["phase"] = None
+    auryn_childcov.between()
 def _defs(item):  # the fixtures the test got (a test skipped by a mark got none), else its closure
     used = None if _s.get("partial") else getattr(getattr(item, "_request", None), "_fixture_defs", None)
     by_name = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", None) or {}

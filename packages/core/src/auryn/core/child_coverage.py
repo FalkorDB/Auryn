@@ -76,6 +76,7 @@ def under(ctx):
     raw = os.environ.get(PATCHED)
     if not raw or not ctx:
         return
+    _st.setdefault("patched", raw)
     try:
         import base64
         conf = json.loads(base64.b64decode(raw))
@@ -83,6 +84,12 @@ def under(ctx):
         os.environ[PATCHED] = base64.b64encode(json.dumps(conf).encode()).decode()
     except (ValueError, TypeError, AttributeError):  # another format: it stays as coverage wrote it
         pass
+
+
+def between():
+    """No test is running: a child only coverage.py measures (a session's end starts one) is no test's again."""
+    if "patched" in _st:
+        os.environ[PATCHED] = _st["patched"]
 
 
 # -- in a child --------------------------------------------------------------------------------
