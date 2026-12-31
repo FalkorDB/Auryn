@@ -212,6 +212,34 @@ def test_code_like_document_uses_the_token_budget():
     assert doc.startswith("f\nd\n")
 
 
+def test_token_truncation_does_not_assume_prefix_monotonicity():
+    """#882 review: a merging tokenizer makes token counts non-monotonic in character-prefix length
+    (`abc` is one token while `ab` is two). An over-budget prefix must not discard the longer head
+    that fits, and the result must not depend on how long the rejected source tail is."""
+    def merging_counter(text: str) -> int:
+        vocab = ("abc", "a", "b", "c", "x")
+        i = tokens = 0
+        while i < len(text):
+            for token in vocab:
+                if text.startswith(token, i):
+                    i += len(token)
+                    tokens += 1
+                    break
+            else:
+                i += 1
+                tokens += 1
+        return tokens
+
+    assert merging_counter("abc") == 1
+    assert merging_counter("ab") == 2  # the intermediate prefix is over budget while "abc" fits
+    for source in ("x x", "x x x"):
+        doc = build_document(
+            "Function", {"name": "abc", "source": source},
+            count_tokens=merging_counter, max_tokens=1,
+        )
+        assert doc == "abc"
+
+
 def test_long_head_is_capped_by_tokens_even_with_a_body():
     counter = len
     doc = build_document(

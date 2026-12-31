@@ -111,26 +111,50 @@ def _assemble(name: str, doc: str, body: str, budget: int = MAX_CHARS) -> str:
     return _join(head, body[:remaining]).strip()
 
 
+def _fit_tokens(text: str, count_tokens: Callable[[str], int], max_tokens: int) -> str:
+    """A prefix of `text` whose measured token count is <= `max_tokens`, or "" when none is found.
+    Shrinks proportionally and re-measures every candidate: token counts are NOT monotonic in
+    character-prefix length (a tokenizer can merge `a` + `b` + `c` into one `abc` token), so
+    binary-searching on an over-budget prefix can discard a longer prefix that actually fits."""
+    if not text:
+        return ""
+    tokens = count_tokens(text)
+    n = len(text)
+    while tokens > max_tokens and n > 0:
+        n = min(n - 1, max(1, (n * max_tokens) // max(tokens, 1)))
+        if n <= 0:
+            return ""
+        tokens = count_tokens(text[:n])
+    return text[:n].strip() if n > 0 else ""
+
+
 def _assemble_tokens(name: str, doc: str, body: str, count_tokens: Callable[[str], int],
                      max_tokens: int) -> str:
     """The token-exact counterpart of `_assemble` (#882). `name` leads, then `doc`, then `body`,
     and the result never exceeds `max_tokens` real tokens for the embedder's tokenizer. The
-    whole-document prefix is binary-searched so `name` + `doc` stay intact whenever they fit and
-    only as much of the body as the budget allows is kept; a head that alone exceeds the budget is
-    itself trimmed so no document can bypass the per-document attention-memory ceiling."""
+    complete head (`name` + `doc`) is preserved whenever it fits; only the body is trimmed. A head
+    that alone exceeds the budget is itself trimmed so no document can bypass the per-document
+    attention-memory ceiling. Every returned candidate is measured -- no prefix-monotonicity
+    assumption (see `_fit_tokens`)."""
     full = _join(name, doc, body)
     if not full or count_tokens(full) <= max_tokens:
         return full.strip()
-    # Token count is monotonic in a prefix, so binary search the longest prefix that fits. This
-    # preserves the head first (it leads the text) and trims only as much of the tail as needed.
-    lo, hi = 0, len(full)
-    while lo < hi:
-        mid = (lo + hi + 1) // 2
-        if count_tokens(full[:mid]) <= max_tokens:
-            lo = mid
-        else:
-            hi = mid - 1
-    return full[:lo].strip()
+    head = _join(name, doc)
+    if not head:
+        return _fit_tokens(full, count_tokens, max_tokens)
+    if count_tokens(head) > max_tokens:
+        return _fit_tokens(head, count_tokens, max_tokens)
+    if not body:
+        return head.strip()
+    prefix = head + "\n"
+    n = len(body)
+    while n > 0:
+        candidate = prefix + body[:n]
+        tokens = count_tokens(candidate)
+        if tokens <= max_tokens:
+            return candidate.strip()
+        n = min(n - 1, max(1, (n * max_tokens) // max(tokens, 1)))
+    return head.strip()
 
 
 def _declaration_header(source: str, *, lean: bool = False) -> str:

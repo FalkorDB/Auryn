@@ -34,6 +34,7 @@ from dataclasses import dataclass
 from auryn.core.embeddings.documents import (
     CALLABLE_LABELS,
     CONTAINER_LABELS,
+    MAX_CHARS,
     MAX_TOKENS,
     TYPE_LABELS,
     TYPE_MEMBER_RELATIONS,
@@ -69,6 +70,13 @@ def _token_counter(embedder: "Embedder"):
     return count
 
 
+def _env_budget(name: str) -> int:
+    try:
+        return max(0, int(os.environ.get(name, "") or 0))
+    except ValueError:
+        return 0
+
+
 def _batch_token_budget() -> int:
     """Ceiling on `len(batch) * longest_doc_tokens**2` per model call. fastembed pads a batch to its
     longest encoding and transformer attention is quadratic in the padded length, so one token-dense
@@ -78,16 +86,23 @@ def _batch_token_budget() -> int:
     The measured cost is ~300 bytes/token^2 for jina-v2-base-code via fastembed (#855). The DEFAULT is
     MAX_TOKENS**2, so a whole batch never costs more memory than a single longest document (~2.8 GB =
     ~1.3 GB baseline + ~1.5 GB attention at MAX_TOKENS=2,200) -- short documents still batch together
-    up to that same ceiling. Override with AURYN_EMBED_BATCH_BUDGET (in token^2 units) to trade
-    memory for throughput on a bigger machine; an override below one document's window is clamped up
-    (a single longest document is a batch's unavoidable minimum)."""
-    try:
-        override = int(os.environ.get("AURYN_EMBED_BATCH_BUDGET", "") or 0)
-    except ValueError:
-        override = 0
-    # Default == floor == MAX_TOKENS**2: one longest document is the minimum window, and the default
-    # keeps a batch no costlier than that so peak memory tracks a single document, not the batch size.
-    return max(override, MAX_TOKENS * MAX_TOKENS)
+    up to that same ceiling. Overrides:
+    - AURYN_EMBED_BATCH_BUDGET keeps its historical chars^2 units (clamped up to >= MAX_CHARS**2) and
+      is converted to token^2 at the MAX_CHARS -> MAX_TOKENS ratio, so existing configured values
+      retain their prior batch ceiling.
+    - AURYN_EMBED_BATCH_TOKEN_BUDGET sets token^2 directly (clamped up to >= MAX_TOKENS**2); it wins
+      when both are set."""
+    floor = MAX_TOKENS * MAX_TOKENS
+    token_override = _env_budget("AURYN_EMBED_BATCH_TOKEN_BUDGET")
+    if token_override:
+        return max(token_override, floor)
+    legacy = _env_budget("AURYN_EMBED_BATCH_BUDGET")
+    if legacy:
+        # Legacy override was chars^2 with a MAX_CHARS**2 floor; translate at the same scale so a
+        # value tuned for the character budget keeps its batch shape under the token budget.
+        legacy_floor = MAX_CHARS * MAX_CHARS
+        return max(legacy, legacy_floor) * floor // legacy_floor
+    return floor
 
 
 def _doc_tokens(item: tuple) -> int:

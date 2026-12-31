@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from auryn.core.embeddings import worker
-from auryn.core.embeddings.documents import MAX_TOKENS, estimate_tokens
+from auryn.core.embeddings.documents import MAX_CHARS, MAX_TOKENS, estimate_tokens
 
 
 def _docs(specs):
@@ -65,13 +65,31 @@ def test_batch_token_budget_tracks_one_longest_document(monkeypatch):
     """#855/#882: the default budget is MAX_TOKENS**2, so a whole batch never costs more memory than
     one longest document (peak ~= baseline + single-document attention) rather than ~6x it."""
     monkeypatch.delenv("AURYN_EMBED_BATCH_BUDGET", raising=False)
+    monkeypatch.delenv("AURYN_EMBED_BATCH_TOKEN_BUDGET", raising=False)
     assert worker._batch_token_budget() == MAX_TOKENS * MAX_TOKENS
-    # an override below one document's window is clamped up -- a single longest doc is the minimum
+    # a legacy char^2 override below the old MAX_CHARS**2 floor clamps to the token floor
     monkeypatch.setenv("AURYN_EMBED_BATCH_BUDGET", "1000")
     assert worker._batch_token_budget() == MAX_TOKENS * MAX_TOKENS
-    # a larger override is honored (trade memory for throughput on a bigger machine)
-    monkeypatch.setenv("AURYN_EMBED_BATCH_BUDGET", str(4 * MAX_TOKENS * MAX_TOKENS))
+    # a larger legacy override is converted from char^2 to token^2 at the MAX_CHARS/MAX_TOKENS scale
+    monkeypatch.setenv("AURYN_EMBED_BATCH_BUDGET", str(4 * MAX_CHARS * MAX_CHARS))
     assert worker._batch_token_budget() == 4 * MAX_TOKENS * MAX_TOKENS
+    # an explicit token^2 override is honored directly and takes precedence over the legacy variable
+    monkeypatch.setenv("AURYN_EMBED_BATCH_TOKEN_BUDGET", str(2 * MAX_TOKENS * MAX_TOKENS))
+    assert worker._batch_token_budget() == 2 * MAX_TOKENS * MAX_TOKENS
+    # a token^2 override below one document's window clamps up to the floor
+    monkeypatch.setenv("AURYN_EMBED_BATCH_TOKEN_BUDGET", "1000")
+    assert worker._batch_token_budget() == MAX_TOKENS * MAX_TOKENS
+
+
+def test_legacy_char_budget_override_keeps_the_prior_batch_ceiling(monkeypatch):
+    """A configured AURYN_EMBED_BATCH_BUDGET=MAX_CHARS**2 still bounds a batch like one longest
+    legacy char document: 4,000-char / 1,100-token docs batch 4 at a time, not 52."""
+    monkeypatch.delenv("AURYN_EMBED_BATCH_TOKEN_BUDGET", raising=False)
+    monkeypatch.setenv("AURYN_EMBED_BATCH_BUDGET", str(MAX_CHARS * MAX_CHARS))
+    docs = [("Function", str(i), "x" * 4_000, None, 1_100) for i in range(10)]
+    batches = list(worker._memory_aware_batches(
+        docs, token_budget=worker._batch_token_budget(), max_count=128))
+    assert [len(b) for b in batches] == [4, 4, 2]
 
 
 def test_token_counter_uses_the_embedder_tokenizer():
