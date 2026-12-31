@@ -8148,7 +8148,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # moved with no edit: no changed line shows what it breaks (an import of its old path, a config
         # naming it, a tool finding it by its place), so every test -- but for documentation, none, and for
         # a test file no other file imports, its own tests
-        if only_docs([old, path]):
+        if only_docs([old, path]) or path in declared:  # (a declared test file runs itself: add_test_files)
             continue
         own: list[str] = []
         if (all(_TEST_FILE_NAME.search(p) or looks_like_test_file(p) for p in (old, path))
