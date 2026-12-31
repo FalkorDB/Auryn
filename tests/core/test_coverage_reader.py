@@ -134,11 +134,25 @@ def test_the_reader_reads_inline_and_in_a_pool_alike(tmp_path):
 
 
 def test_the_reader_says_when_there_is_nothing_to_report(tmp_path):
-    data = _record(tmp_path)
-    (tmp_path / ".coveragerc").write_text("[report]\nomit = *\n")
+    import coverage
+
+    data = tmp_path / ".coverage"
+    coverage.CoverageData(basename=str(data)).write()
     res = subprocess.run([sys.executable, coverage_reader.__file__, str(data), str(tmp_path / "o.json"), "2"],
                          cwd=tmp_path, env=_env(), capture_output=True, text=True)
     assert res.returncode == 2 and not (tmp_path / "o.json").exists()
+
+
+@pytest.mark.parametrize("setting", ["omit = pkg/*", "include = tests/*", "omit = pkg/*\nfail_under = 100"])
+@pytest.mark.parametrize("by", ["the reader", "coverage json"])
+def test_what_the_report_leaves_out_is_read_all_the_same(tmp_path, monkeypatch, setting, by):
+    """[report] include/omit choose what people are shown: the file was measured, and a change to it
+    would otherwise select every test, as code no test is known to run."""
+    _write(tmp_path, {**PROJECT, ".coveragerc": f"[report]\n{setting}\n"})
+    broken = tmp_path / "broken.py"
+    broken.write_text("import sys\nsys.exit(3)\n")
+    out, _ = _collect(tmp_path, monkeypatch, None if by == "the reader" else broken)
+    assert "pkg/lib.py" in out.coverage["tests/test_b.py::TestB::test_b"]
 
 
 def test_the_reader_leaves_paths_remapping_to_coverage_json(tmp_path):
