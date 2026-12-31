@@ -1038,13 +1038,15 @@ def test_pytest_fail_fast_in_addopts_still_runs_every_test(tmp_path, monkeypatch
     assert out.failed == ["tests/test_a.py::test_1"]
 
 
-def test_pytest_coverages_own_warning_does_not_stop_a_recording(tmp_path, monkeypatch):
+@pytest.mark.parametrize("addopts", ["", "--cov=."])
+def test_pytest_coverages_own_warning_does_not_stop_a_recording(tmp_path, monkeypatch, addopts):
     # httpx: warnings are errors, and its coverage `include` beside our --cov makes coverage.py warn at start-up
     pytest.importorskip("pytest_cov")
     monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
     _write(tmp_path, {
-        "pyproject.toml": """\
+        "pyproject.toml": f"""\
             [tool.pytest.ini_options]
+            addopts = "{addopts}"
             filterwarnings = ["error"]
             [tool.coverage.run]
             include = ["lib/*", "tests/*"]

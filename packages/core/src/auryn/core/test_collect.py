@@ -1220,7 +1220,8 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         # Python one where coverage.py was installed without its C extension
         has_ctracer = _sh(py + ["-c", "import coverage.tracer"], cwd, env, 60).returncode == 0
         env["COVERAGE_CORE"] = "ctrace" if has_ctracer else "pytrace"
-        run = run + _quiet_coverage(py, cwd, env)
+        quiet = _quiet_coverage(py, cwd, env)
+        run, listing = run + quiet, listing + quiet   # the listing too: a project's addopts may hold --cov
         lst = _sh(listing, cwd, env, r.timeout)
         if lst.returncode not in (0, 5):  # 5: no tests; else collection broke (an import error): the list is partial
             raise ValueError(f"pytest --collect-only exited with code {lst.returncode}: {_tail(lst.stdout + lst.stderr)}")
