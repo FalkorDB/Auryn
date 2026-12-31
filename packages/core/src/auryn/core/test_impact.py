@@ -8242,9 +8242,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # A new Python module, though a test imports it or runs its code: that test, its own, doesn't show what
         # else loads it (what lists its folder, an import of it that failed until now). Those not looked at yet.
         for path in sorted(changed):
-            if (path.endswith(".py") and path in modules and path not in new_module_done and path not in folded and is_new(path)
-                    and not test_code(path) and not untested(path) and _new_module_scope(path, raw_text) and not new_module(path)):
+            if not path.endswith(".py") or path not in modules or path in new_module_done or path in folded or (
+                    not is_new(path) or test_code(path) or untested(path)):
+                continue
+            if _new_module_scope(path, raw_text):
+                if not new_module(path):
+                    by_folder(path, _non_code_scope(path))
+            # (a file kept out of that rule, `models.py`: what imports it is selected already, not what lists its folder)
+            elif (loading := loaders_up(posixpath.dirname(path), path)) is None:
                 by_folder(path, _non_code_scope(path))
+            else:
+                sel.add([r for r in loading if live(r) and _runnable(r, listed)], f"runs what loads the folder of {path}, which is new, by name")
         return _drop_unlisted(_settle_cases(_drop_gone(sel, gone), case_lists, listed), listed)
 
     def at_load(path: str, file_spans: list[Span], why: str) -> None:

@@ -127,6 +127,14 @@ def test_a_new_plugin_of_any_kind_with_its_own_test_selects_the_loaders_tests(gr
     assert {"tests/test_p2.py::test_new", "tests/test_plugins.py::test_load"} <= set(sel.tests)
 
 
+@pytest.mark.parametrize("path, module, more", [
+    ("pkg/plugins/models.py", "plugins.models", ["tests/test_plugins.py::test_load"]), ("pkg/helpers/models.py", "helpers.models", [])])
+def test_a_new_module_of_a_name_a_framework_loads_with_its_own_test_selects_the_loaders_tests(graph, tmp_path, path, module, more):
+    sel = _select(graph, tmp_path, {path: NEW_MODULE, "tests/test_new.py": OWN_TEST.format(module)})
+    assert sel.run_all == []
+    assert sorted(sel.tests) == ["tests/test_new.py::test_new", *more]
+
+
 def test_a_new_module_with_its_own_test_selects_what_already_tried_to_import_it(graph, tmp_path, monkeypatch):
     """`other()` imports it when it is there: it is now, and test_other runs another branch."""
     other = "def other():\n    try:\n        from pkg.helpers.extra import f\n    except ImportError:\n        return 7\n    return f(8)\n"
