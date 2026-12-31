@@ -173,7 +173,7 @@ _JS_IMPORT = re.compile(r"""^\s*import\s+(?:type\s+)?(.+?)\s+from\s+['"]([^'"]+)
 # The start of a JS import whose `{ ... }` list may run over several lines (`import {`, `import X, {`).
 _JS_IMPORT_OPEN = re.compile(r"^\s*import\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{")
 # A string, kept, or a comment: `// ...` or `/* ... */`, which may go on in the next line.
-_JS_COMMENT = re.compile(r"""("[^"]*"|'[^']*')|//.*|/\*.*?(\*/|$)""")
+_JS_COMMENT = re.compile(r"""("[^"]*"|'[^']*'|`[^`]*`)|//.*|/\*.*?(\*/|$)""")
 _IDENT = re.compile(r"^[A-Za-z_$][\w$]*$")
 # A JS import from one of these is the project's own code: a relative path, or a path alias (`@/lib`,
 # `~/lib`), which no npm package name can start with.
@@ -205,8 +205,8 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
     `import { A, B as C } from "./mod"` -> `./mod::A`, `./mod::B`, its list on one line or several. The module
     is kept as written, since a JS module path is a file (resolved against the document, by the stitch).
     A JS import from a package (`from "react"`, not `./`, `../` or an alias like `@/`) names that package's
-    code, not this project's, and is skipped. A block with no info string is read as either. Relative
-    (`from . import x`) and star imports name nothing resolvable."""
+    code, not this project's, and is skipped, and so is one inside a comment. A block with no info string is
+    read as either. Relative (`from . import x`) and star imports name nothing resolvable."""
     out: dict[str, None] = {}
     for _fence_line, info, code in on_lines(blocks, first, nxt):
         python = info in _PY_INFO or not info
@@ -215,8 +215,11 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
             continue
         body = [line[4:] if line.startswith((">>> ", "... ")) else line for line in code]
         k = 0
+        inside = False  # an open `/* ... */`; one no later line closes is a glob (`rm build/*`), not a comment
+        last_close = max((i for i, text in enumerate(body) if "*/" in text), default=-1) if script else -1
         while k < len(body):
-            line = body[k].split("#", 1)[0] if python else body[k]
+            written = body[k]
+            line = written.split("#", 1)[0] if python else written
             k += 1
             m = _PY_FROM.match(line) if python else None
             if m:
@@ -239,9 +242,8 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
                     if "." in module:
                         out.setdefault(module, None)
                 continue
-            inside = False
             if script:  # one space between words: the import patterns backtrack over a long run of them
-                line, inside = _uncommented(line, False)
+                line, inside = _uncommented(written, inside and k - 1 <= last_close)
                 line = " ".join(line.split())
             if script and _JS_IMPORT_OPEN.match(line) and "}" not in line:  # a list over several lines
                 listed = [line]
@@ -251,7 +253,8 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
                     k += 1
                 line = " ".join(listed)
                 if k < len(body) and "from" not in line.rsplit("}", 1)[1]:  # `} from "./x"` on the next line
-                    line += " " + _uncommented(body[k], inside)[0]
+                    text, inside = _uncommented(body[k], inside)
+                    line += " " + text
                     k += 1
             m = _JS_IMPORT.match(" ".join(line.split())) if script else None
             if m:
