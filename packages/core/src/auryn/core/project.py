@@ -54,6 +54,19 @@ def enter_editor_workspace() -> None:
             return
 
 
+def started_in_plugin_folder() -> bool:
+    """Whether the client started this MCP server in its plugin's own folder, as Google Antigravity
+    does (it names that folder in ``PLUGIN_ROOT``). The cwd then says nothing about the user's project,
+    and one server may serve several: each call asks the client which folder is open (mcp/server.py)."""
+    plugin = os.environ.get("PLUGIN_ROOT")
+    if not plugin or os.environ.get(_CLAUDE_PROJECT_DIR):
+        return False
+    try:
+        return Path.cwd().samefile(plugin)
+    except OSError:
+        return False
+
+
 def _stable_name(base: str, seed: str) -> str:
     base = re.sub(r"[^A-Za-z0-9_-]", "_", base) or "graph"
     return f"{base}-{hashlib.sha256(seed.encode()).hexdigest()[:8]}"
