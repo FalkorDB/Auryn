@@ -54,24 +54,23 @@ _BANNER_RE = re.compile(
 def _in_python_string(text: str, at: int) -> bool:
     """Whether offset `at` of a Python file is inside a string that is not its docstring (a sample of a
     generated file, which makes this one no more generated). False when it can't be told."""
-    row, col = text.count("\n", 0, at) + 1, at - text.rfind("\n", 0, at) - 1
-    docstring = True  # the first statement so far is strings alone
+    pos = (text.count("\n", 0, at) + 1, at - text.rfind("\n", 0, at) - 1)
+    inside, docstring = False, True  # (docstring: the first statement so far is strings alone)
     try:
         for t in tokenize.generate_tokens(io.StringIO(text).readline):
-            if t.type == tokenize.COMMENT:
-                if t.start[0] == row and t.start[1] <= col:
+            inside = inside or t.type in (tokenize.STRING, tokenize.FSTRING_MIDDLE) and t.start < pos < t.end
+            if docstring and (t.type == tokenize.NEWLINE or t.string == ";"):
+                if inside:
                     return False
-            elif not docstring:
-                if t.start[0] > row:
-                    break
-            elif t.type == tokenize.NEWLINE and t.start[0] >= row:
-                return False
-            elif t.type != tokenize.NL and t.string not in ("(", ")") and (
+                docstring = False
+            elif t.type not in (tokenize.COMMENT, tokenize.NL) and t.string not in ("(", ")") and (
                     t.type != tokenize.STRING or "b" in re.split("[\"']", t.string)[0].lower()):
                 docstring = False
+            if t.start > pos and not docstring:
+                break
     except (tokenize.TokenError, SyntaxError) as e:  # (the file goes on past its head: in a string, maybe)
-        return not docstring and bool(re.search("multi-line string|triple-quoted", str(e)))
-    return True
+        return not docstring and (inside or bool(re.search("multi-line string|triple-quoted", str(e))))
+    return inside and not docstring
 
 
 def _banner(head: bytes, python: bool = False) -> str | None:
