@@ -5898,6 +5898,16 @@ def _moved_away(diff: str) -> tuple[list[str], list[str]]:
     return list(dict.fromkeys(p for p in gone if p)), list(dict.fromkeys(p for p in came if p))
 
 
+def _only_moved(diff: str) -> list[tuple[str, str]]:
+    """(old path, new path) of each file a diff renames with no edit."""
+    from auryn.core.impact import diff_header_path
+
+    def path(raw: str) -> str:  # no a/ b/ prefix here; quoted as a header path is
+        return (diff_header_path('"a/' + raw[1:]) if raw.startswith('"') else None) or raw.rstrip("\r")
+    return [(path(old), path(new)) for old, new in re.findall(
+        r"^similarity index 100%\r?\nrename from (.+)\nrename to (.+)$", diff, re.M)]
+
+
 def _git_reader(repo: str, rev: str):
     def read(path: str) -> str | None:
         try:
@@ -8274,6 +8284,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
     for path, why in _build_time_changes(changed, source_root, repo, sides).items():
         sel.run_all.append(f"{path} ({why})")
+
+    for old, path in _only_moved(sides.diff) if sides is not None else ():
+        # moved with no edit: no changed line shows what it breaks (an import of its old path, a config
+        # naming it, a tool finding it by its place), so every test -- but for documentation, none
+        if not only_docs([old, path]):
+            sel.run_all.append(f"{path} (moved from {old})")
 
     for path, ranges in changed.items():
         if (posixpath.basename(path) == "pyproject.toml" and old_root is not None
