@@ -104,13 +104,13 @@ class Unread:
     def never(self):
         return len("m")
 
-    @functools.lru_cache
-    def nor(self):
-        return len("n")
-
     @property
     def plain(self):
         return len("oo")
+
+    @property
+    def beneath(self):
+        return len("ss")
 
 
 class Asked:  # a property is asked on every read: who read the shared object's value is known
@@ -143,10 +143,43 @@ def total():
     return Under().eight + 1
 
 
+@functools.cache
+def fill():
+    return Unread().beneath
+
+
 class Imported:
     @cached_property
     def nine(self):
         return len("iiiiiiiii")
+
+
+class cached_through(functools.cached_property):  # copies a value kept for the process to each object
+    def __get__(self, obj, owner=None):
+        value = KEPT.get("through")
+        if value is None:
+            value = KEPT["through"] = self.func(obj)
+        obj.__dict__[self.attrname] = value
+        return value
+
+
+class Through:
+    @cached_through
+    def copied(self):
+        return len("ppppppppppppp")
+
+
+class Hidden:
+    @cached_property
+    def tardy(self):
+        return len("qqqqqqqqqqqqqq")
+
+    @cached_property
+    def half(self):
+        return len("rrrrrrrrrrrrrrr")
+
+
+HIDDEN = Hidden()
 
 
 class Aside:
@@ -157,11 +190,14 @@ class Aside:
 READS = {"one": "Fresh().one == 1", "two": "Fresh().two == 2", "three": "Slotted().three == 3",
          "four": "NoWeak().four == 4", "five": "Cyclic().five == 5", "six": "MODULE.six == 6",
          "eight": "total() == 9", "ten": "Aside().ten == 10",
-         "often": "ASKED.often == 12"}
-TESTS = ("import pytest\n\nfrom pkg.v import ASKED, MODULE, Aside, Asked, Cyclic, Fresh, NoWeak, Slotted, Unread, Wider, total\n\n\n"
+         "often": "ASKED.often == 12", "copied": "Through().copied == 13", "beneath": "fill() == 2"}
+TESTS = ("import pytest\n\nfrom pkg.v import ASKED, MODULE, Aside, Asked, Cyclic, Fresh, HIDDEN, Hidden, NoWeak, Slotted, Through, Unread, Wider, fill, total\n\n\n"
          + "".join(f"def test_{k}_{n}():\n    assert {v}\n\n\n" for k, v in READS.items() for n in "ab")
          + "def test_once_a():\n    assert ASKED.once == 11\n\n\ndef test_once_b():\n    assert Asked().once == 11\n\n\n"
          "def test_plain():\n    assert Unread().plain == 2\n\n\n"
+         "@pytest.mark.no_cover\ndef test_late():\n    assert HIDDEN.tardy == 14\n\n\n"
+         "def test_half_a():\n    assert Hidden().half == 15\n\n\n"
+         "@pytest.mark.no_cover\ndef test_half_b():\n    assert Hidden().half == 15\n\n\n"
          "def test_other():\n    assert Fresh().other() == 0\n\n\n"
          "class TestWider:\n    @pytest.fixture(scope='class')\n    def wide(self):\n        return Wider()\n\n"
          "    def test_seven_a(self, wide):\n        assert wide.seven == 7\n\n"
@@ -170,8 +206,9 @@ TESTS = ("import pytest\n\nfrom pkg.v import ASKED, MODULE, Aside, Asked, Cyclic
          "def test_nine_b():\n    from pkg.late import NINE\n\n    assert NINE == 9\n")
 WORDS = {"one": '"a"', "two": '"bb"', "three": '"ccc"', "four": '"dddd"', "five": '"eeeee"', "six": '"ffffff"',
          "seven": '"ggggggg"', "eight": '"hhhhhhhh"', "nine": '"iiiiiiiii"', "ten": '"jjjjjjjjjj"',
-         "never": '"m"', "once": '"kkkkkkkkkkk"', "often": '"llllllllllll"'}
-FRESH, SHARED = ("one", "two", "three", "five", "once"), ("four", "six", "seven", "eight", "nine", "ten", "often")
+         "never": '"m"', "once": '"kkkkkkkkkkk"', "often": '"llllllllllll"',
+         "copied": '"ppppppppppppp"', "half": '"rrrrrrrrrrrrrrr"'}
+FRESH, SHARED = ("one", "two", "three", "five", "once"), ("four", "six", "seven", "eight", "nine", "ten", "often", "copied", "half")
 ACTOR = git.Actor("T", "t@example.com")
 
 
@@ -214,8 +251,7 @@ def repo(monkeypatch, graph, tmp_path):
 
 
 def _own(graph):
-    rows = graph.ro_query("MATCH (n:Entity) WHERE n._per_object = true RETURN n.name").result_set
-    return {n for (n,) in rows} - {"never"}  # (a cached_property no test reads)
+    return {n for (n,) in graph.ro_query("MATCH (n:Entity) WHERE n._per_object = true RETURN n.name").result_set}
 
 
 def _select(root, r, base, name):
@@ -237,7 +273,8 @@ def test_only_the_tests_that_computed_it_run_when_no_object_outlived_its_test(gr
         assert _select(root, r, base, name) == _readers(name), name
     # an object at module level, one of a class's fixture, one without weak references, one read by a
     # function cached for the process, one read as a module is imported, one whose value is kept elsewhere,
-    # and a property's that two tests read
+    # a property's that two tests read, one copied to each object from a value kept for the process, and
+    # one a test read with its coverage off
     for name in SHARED:
         assert _readers(name) <= _select(root, r, base, name), name
 
@@ -299,32 +336,36 @@ def test_the_mark_outlives_a_resync_and_goes_with_a_partial_run_that_shares_the_
     assert _own(graph) == set(FRESH) - {"one"}
 
 
-def test_one_no_test_ran_or_that_was_no_cache_when_recorded_adds_no_test(graph, repo):
-    """A cache's coverage can lack readers of a value it kept: `never` kept none, and `plain` ran on
-    every read. An `lru_cache` keeps today's rule (`nor`)."""
-    root, r, base = repo
+def test_nothing_is_inferred_beyond_what_the_recording_watched(graph, repo):
+    """No mark for a cache no test was seen to read (`never`), or whose reader the coverage lacks
+    (`tardy`), nor for a property made a cache since: `beneath` ran under another cache, and its
+    coverage names the test that filled it, not the others."""
+    root, r, _ = repo
     _collect(root)
-    marked = "MATCH (n:Entity {name: $name}) RETURN n._per_object"
-    assert graph.ro_query(marked, {"name": "never"}).result_set == [[True]]
-    assert graph.ro_query(marked, {"name": "nor"}).result_set == [[None]]
-    text = LIB.replace("    @property\n    def plain", "    @cached_property\n    def plain")
-    head = _commit(r, root, {"pkg/v.py": text}, "cache it")
+    text = LIB
+    for name in ("plain", "beneath"):
+        assert f"    @property\n    def {name}" in text
+        text = text.replace(f"    @property\n    def {name}", f"    @cached_property\n    def {name}")
+    head = _commit(r, root, {"pkg/v.py": text}, "cache them")
     ingest.ingest_repository(GraphWriter(graph), str(root), ref=head, project_name="repo", deep="off", embed="off")
-    assert graph.ro_query(marked, {"name": "plain"}).result_set == [[True]]
-    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
-    assert res.exit_code == 0 and "test_plain" in res.stdout, res.output
-    for name in ("never", "plain"):  # neither itself, nor as the decorator's line outside any function
-        assert f"{name}, which caches" not in res.stdout, res.stdout
-
-
-def test_a_cache_dropped_and_put_back_since_the_recording_is_still_one(graph, repo):
-    root, r, base = repo
-    _collect(root)
-    six = "    @cached_property\n    def six"
-    for text in (LIB.replace(six, "    @property\n    def six"), LIB + "# again\n"):
-        head = _commit(r, root, {"pkg/v.py": text}, "toggle")
-        ingest.ingest_repository(GraphWriter(graph), str(root), ref=head, project_name="repo", deep="off", embed="off")
     assert _own(graph) == set(FRESH)
+
+
+def test_the_mark_goes_when_the_cache_becomes_another(graph, repo):
+    root, r, _ = repo
+    _collect(root)
+    text = LIB.replace("    @cached_property\n    def one", "    @functools.lru_cache\n    def one")
+    head = _commit(r, root, {"pkg/v.py": text}, "for the process")
+    ingest.ingest_repository(GraphWriter(graph), str(root), ref=head, project_name="repo", deep="off", embed="off")
+    assert _own(graph) == set(FRESH) - {"one"}
+
+
+def test_a_report_that_leaves_tests_out_tells_nothing(graph, repo):
+    """Not even of a function both of whose readers it keeps: what else ran, it can't say."""
+    root, _, _ = repo
+    (root / ".coveragerc").write_text("[report]\ncontexts = test_one_\n")
+    _collect(root)
+    assert not graph.ro_query("MATCH (n:Entity) WHERE n._per_object = true RETURN n.name").result_set
 
 
 def test_the_mark_follows_a_file_that_moves(graph, repo):
@@ -395,18 +436,18 @@ def _seen(w) -> dict:
 def test_a_result_is_one_tests_when_its_object_goes_with_the_test(watch):
     w, lib = watch
     for _ in range(2):  # an object of its own for each test
-        w.settle()
+        w.settle("t.py::test")
         assert lib["Fresh"]().one == 1
-    w.settle()
+    w.settle("t.py::test")
     assert list(_seen(w).values()) == [False] and w.end()
 
 
 def test_a_result_is_shared_when_its_object_is_alive_as_the_next_test_starts(watch):
     w, lib = watch
-    w.settle()
+    w.settle("t.py::test")
     kept = lib["Fresh"]()
     assert kept.one == 1
-    w.settle()
+    w.settle("t.py::test")
     assert list(_seen(w).values()) == [True]
 
 
@@ -433,3 +474,34 @@ def test_shared_or_untold_in_one_process_wins(tmp_path):
     assert object_cache.read(str(tmp_path / "o"), str(root)) is None
     write(2, {"start": False})  # couldn't watch
     assert object_cache.read(str(tmp_path / "o"), str(root)) is None
+
+
+def test_a_value_read_before_the_first_test_is_shared(watch):
+    w, lib = watch
+    assert lib["Fresh"]().one == 1
+    assert list(_seen(w).values()) == [True]
+
+
+def test_the_attribute_that_holds_the_value_is_the_functions():
+    class Holder:
+        pass
+
+    def held(name):
+        obj, value = Holder(), object()
+        setattr(obj, name, value)
+        return object_cache._kept_on(obj, value, None, "ten")
+    assert all(held(n) for n in ("ten", "_ten", "__ten", "_cache_ten", "_Holder__ten"))
+    assert not any(held(n) for n in ("ten_extra", "_ten_extra", "often", "_often", "my_ten"))
+
+
+def test_a_reader_the_coverage_does_not_name_makes_it_shared(tmp_path):
+    rec = {"at": [str(tmp_path / "a.py"), 4], "shared": False, "lines": [3, 4], "tests": ["t::a", "t::b"], "under": []}
+    (tmp_path / "objects.1").write_text("".join(json.dumps(r) + "\n" for r in ({"start": True}, rec, {"end": True})))
+    ran = {("t::a", "a.py"): {3}, ("t::b", "a.py"): {1, 9}}
+
+    def read():
+        return object_cache.read(str(tmp_path / "objects"), str(tmp_path),
+                                 lambda t, p, lines: bool(ran[t, p] & set(lines)))
+    assert read() == {("a.py", 4): None}
+    ran["t::b", "a.py"].add(4)
+    assert read() == {("a.py", 4): set()}

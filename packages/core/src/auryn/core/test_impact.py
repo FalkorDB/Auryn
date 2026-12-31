@@ -81,7 +81,6 @@ from auryn.core.coverage_graph import (  # noqa: F401
     restore_coverage,
     snapshot_coverage,
     failing_ids,
-    object_cache_kinds,
     process_cached,
     test_seconds,
 )
@@ -1261,7 +1260,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         flush("cases", _ADD_CASE_COVERS, True)
         for chunk in _chunks(marks):  # last: a recording cut short leaves edges without it, never with it wrongly
             writer.put(SET_INNER, {"pairs": chunk})
-    _mark_per_object(graph, spans, per_object, None if complete else trusted, covered, project)
+    _mark_per_object(graph, spans, per_object, None if complete else trusted, covered)
     cleared = [n for n, rids in ran_only.items() if n in was_skipped and not still_skipped(n, rids)]
     for chunk in _chunks(cleared):
         _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) SET t.last_skipped = false", {"ids": chunk})
@@ -1407,7 +1406,7 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
 
 # -- surviving a resync ------------------------------------------------------------------------
 def _mark_per_object(graph, spans: dict[str, list[Span]], seen: dict[tuple[str, int], set[tuple[str, int]] | None] | None,
-                     had: set[str] | None, covered: set[str], project: str | None) -> None:
+                     had: set[str] | None, covered: set[str]) -> None:
     """Mark `_per_object` (see `ingest_coverage`): the memoized functions `seen` on no shared object.
     `had`: those marked before a run of part of the suite (None: a whole run); each stays unless
     this run covered it and saw otherwise."""
@@ -1415,7 +1414,7 @@ def _mark_per_object(graph, spans: dict[str, list[Span]], seen: dict[tuple[str, 
         return
     owners = _Owners(spans)
     under: dict[str, set[str]] = defaultdict(set)
-    shared: set[str] = set()
+    shared: set[str] = set()  # or read by a test the coverage doesn't name
     for (path, line), places in seen.items():
         for f in owners.ids(path, [line]):
             if places is None:
@@ -1431,11 +1430,6 @@ def _mark_per_object(graph, spans: dict[str, list[Span]], seen: dict[tuple[str, 
     # read under a function whose own result is kept for the process: what that made of it is too
     while kept := {f for f in own if (under[f] - {f}) & (cached - own)}:
         own -= kept
-    if had is None:  # the whole suite ran, and no test ran one of the same kind: no object holds its value
-        own |= {i for (i,) in graph.ro_query(
-            "MATCH (n:Entity) WHERE n.memoized = true AND any(d IN n.decorators WHERE d IN $kinds) "
-            f"AND n._order_dependent IS NULL AND NOT ()-[:{COVERS}]->(n) RETURN n.id",
-            {"kinds": sorted(object_cache_kinds(graph, own))}).result_set if in_project(i, project)}
     for chunk in _chunks(sorted(own)):
         _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._per_object = true", {"ids": chunk})
 

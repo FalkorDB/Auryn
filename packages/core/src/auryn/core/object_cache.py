@@ -11,18 +11,23 @@ as incomplete as any cache's. The source can't tell which it is, so the recordin
 
 Watched: the `__get__`, written in Python, of a descriptor that wraps one function and returns what the
 instance then holds under that function's name. A descriptor that is a property (it takes writes too) is
-asked on every read: a value read again in a later test than its first makes the function *shared*.
-Another one is asked once (functools': the instance's own attribute answers from then on), so an instance
-still alive as the next test starts makes it shared: no one can see who reads it. So does whatever can't be told: an instance without weak references, a value kept
-elsewhere, one read while a module was being imported, a garbage collection there is no time for. The
-functions a value was read under are reported too: one that is itself cached for the process may keep what
-it made of the value, after the object is gone. A function not seen this way is not reported.
+asked on every read: a value read again in a later test than its first makes the function *shared*. Another
+one is asked once (functools': the instance's own attribute answers from then on), so an instance still
+alive as the next test starts makes it shared: no one can see who reads it. So does whatever can't be told:
+an instance without weak references, a value kept elsewhere, one read while a module was being imported, a
+garbage collection there is no time for. The tests that read each function's value are reported, to be held
+against the coverage: one it doesn't name got the value without running the function (from another cache,
+which the descriptor copied to the new instance), or its coverage was left out (`[report] contexts`, a
+`no_cover` mark). The functions a value was read under are reported too: one that is itself cached for the
+process may keep what it made of the value, after the object is gone. A function not seen this way is not
+reported, and nothing is inferred for it.
 
 Not seen: a copy of the object (`copy.copy`) carrying the kept value along to later tests, where the
 descriptor isn't asked again (functools').
 
 Each process appends to $AURYN_OBJECTS_OUT.<pid>, one JSON object per line: {"start": whether it can watch
-(sys.monitoring, Python 3.12)}; {"at": [file, line], "shared", "under": [[file, line], ...]}; {"end": true}.
+(sys.monitoring, Python 3.12)}; {"at": [file, line], "shared", "lines": its body's,
+"tests": [node id, ...], "under": [[file, line], ...]}; {"end": true}.
 One that started and never ended (a crash) told only part: the recording then tells nothing."""
 from __future__ import annotations
 
@@ -52,7 +57,9 @@ class _Watch:
         self.config, self.pid, self.tool = config, os.getpid(), None
         self.held: dict = {}  # (id of the object, function) -> a weak reference to it, since the test began
         self.first: dict = {}  # the same, asked on every read -> the reference, and the test that read it first
-        self.test = 0
+        self.test, self.name = 0, None  # the test running: a number, its node id
+        self.tests: dict[tuple, set] = {}  # function -> the tests that read its value
+        self.lines: dict[tuple, list] = {}
         self.under: dict[tuple, set] = {}  # function -> the code its value was read under
         self.shared: set = set()
         self.started, self.gc_s = time.monotonic(), 0.0
@@ -95,8 +102,12 @@ class _Watch:
                 return
             key = _place(fn)
             under = self.under.setdefault(key, set())
+            self.lines[key] = _lines(fn)
+            if self.name is None:  # before the first test: whoever keeps it, no test's coverage says
+                self.shared.add(key)
             if key in self.shared:
                 return
+            self.tests.setdefault(key, set()).add(self.name)
             frame = frame.f_back
             while frame is not None and not any(p in frame.f_code.co_filename for p in _PYTEST):
                 if frame.f_code.co_name == "<module>":  # an import, once per process: it may keep the value
@@ -117,9 +128,9 @@ class _Watch:
             if key is not None:
                 self.shared.add(key)
 
-    def settle(self) -> None:
+    def settle(self, name: str | None = None) -> None:
         """The last test is over, torn down: the objects it read a kept value from are gone, or shared."""
-        self.test += 1
+        self.test, self.name = self.test + 1, name
         held, self.held = self.held, {}
         left = list(held.items())
         if left := self._alive(left):
@@ -143,18 +154,25 @@ def _function(descriptor):
     return found.pop() if len(found) == 1 else None
 
 
+def _lines(code) -> list[int]:
+    """The lines of its own body (its first line is the `def`'s, or a decorator's)."""
+    lines = {ln for _, _, ln in code.co_lines() if ln}
+    return sorted(lines - {code.co_firstlineno} or lines)
+
+
 def _place(code) -> tuple[str, int]:
-    """Its file and a line of its own body (its first line is a decorator's)."""
-    return code.co_filename, max((ln for _, _, ln in code.co_lines() if ln), default=code.co_firstlineno)
+    """Its file and a line of its body."""
+    return code.co_filename, _lines(code)[-1]
 
 
 def _kept_on(obj, value, descriptor, function: str) -> bool:
-    """Whether the object holds the value, in an attribute named after the function or as the descriptor
-    says (`level`, `_level`, `_cache_level`)."""
+    """Whether the object holds the value, in an attribute the descriptor names or named after the function:
+    `level`, or a private one ending in it (`_level`, `_cache_level`, `_Config__level`)."""
     names = {function} | {v for v in getattr(descriptor, "__dict__", {}).values() if isinstance(v, str) and v.isidentifier()}
 
     def named(attribute) -> bool:
-        return isinstance(attribute, str) and any(n in attribute for n in names)
+        return isinstance(attribute, str) and (attribute in names or attribute.startswith("_") and any(
+            attribute.endswith("_" + n) for n in names))
     if any(v is value and named(k) for k, v in list(getattr(obj, "__dict__", {}).items())):
         return True
     return any(isinstance(slot, types.MemberDescriptorType) and named(k) and getattr(obj, k, None) is value
@@ -185,7 +203,7 @@ def _mine(config) -> bool:
 @hookimpl(tryfirst=True)
 def pytest_runtest_setup(item):
     if _mine(item.config):
-        _watch.settle()
+        _watch.settle(item.nodeid)
 
 
 @hookimpl(trylast=True)
@@ -194,7 +212,8 @@ def pytest_unconfigure(config):
         return
     _watch.settle()
     if _watch.end():
-        _write(*({"at": at, "shared": at in _watch.shared, "under": sorted({_place(c) for c in codes})}
+        _write(*({"at": at, "shared": at in _watch.shared, "lines": _watch.lines[at],
+                  "tests": sorted(_watch.tests.get(at, ())), "under": sorted({_place(c) for c in codes})}
                  for at, codes in sorted(_watch.under.items())), {"end": True})
     _watch.tool = None
 
@@ -216,9 +235,11 @@ def combine(a: dict[Place, set[Place] | None] | None,
     return out
 
 
-def read(prefix: str, root: str) -> dict[Place, set[Place] | None] | None:
+def read(prefix: str, root: str, ran=None) -> dict[Place, set[Place] | None] | None:
     """The plugin's files -> {(path under `root`, line) of a function seen to keep its result on the
-    object: the same of the code it was read under; None if on a shared object}. None: can't tell."""
+    object: the same of the code it was read under; None if on a shared object}. None: can't tell.
+    `ran(node id, path, lines)`: whether the coverage has that test run any of these lines. A function
+    one of whose readers it doesn't have counts as shared."""
     folder, base = os.path.split(prefix)
     root = os.path.realpath(root)
     paths: dict[str, str | None] = {}
@@ -242,6 +263,7 @@ def read(prefix: str, root: str) -> dict[Place, set[Place] | None] | None:
             return None
         for rec in records[1:-1]:
             if at := place(rec["at"]):
-                found[at] = None if rec["shared"] else {p for u in rec["under"] if (p := place(u))}
+                unnamed = ran is not None and not all(ran(t, at[0], rec["lines"]) for t in rec["tests"])
+                found[at] = None if rec["shared"] or unnamed else {p for u in rec["under"] if (p := place(u))}
         out = combine({} if out is None else out, found)
     return out

@@ -1130,6 +1130,12 @@ def _coverage_report(py: list[str], cwd: str, env: dict, data: str, dest: str, t
     return _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "-o", dest], cwd, env, timeout)
 
 
+def _contexts_filtered(py: list[str], cwd: str, env: dict) -> bool:
+    """Whether the project's `[report] contexts` leaves tests out of the report (or it can't be told)."""
+    res = _sh(py + ["-c", "import coverage; print(bool(coverage.Coverage().config.report_contexts))"], cwd, env, 60)
+    return res.stdout.split()[-1:] != ["False"]
+
+
 def _compiled(prefix: str) -> dict[str, dict[str, set[int]]]:
     """source_compile's files -> {context: {file: lines of the functions compiled under it}}."""
     out: dict[str, dict[str, set[int]]] = defaultdict(lambda: defaultdict(set))
@@ -1335,7 +1341,11 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         out.untested_files.setdefault(r.name, set()).update(_prefix(r.root, p) for p in untested)
         for p, ls in next(iter(_rebase({"": promoted}, r.root).values())).items():
             out.fixture_everywhere.setdefault(p, set()).update(ls)
-        out.per_object = object_cache.combine(out.per_object, object_cache.read(objects_out, repo_root))
+
+        def ran_lines(test: str, path: str, lines: list[int]) -> bool:
+            return not cov.get(_prefix(r.root, test), {}).get(path, set()).isdisjoint(lines)
+        out.per_object = object_cache.combine(out.per_object, None if _contexts_filtered(py, cwd, env)
+                                              else object_cache.read(objects_out, repo_root, ran_lines))
         lost = _unrecorded_children(_child_records(children_out)[0], saved, users, combined)
         for ctx in _credited_outside(compiled_out, cwd):  # a shared fixture's context is each of its users'
             lost |= {ctx.rsplit("|", 1)[0]} | (users[ctx][1] if ctx in users else set())
