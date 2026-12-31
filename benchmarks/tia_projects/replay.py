@@ -94,7 +94,8 @@ def main() -> int:
            "--trigger", "manual", "--deep", "off", graph=graph)
 
     def collect(*args):
-        out = sh(a.auryn, "coverage", "collect", "--path", ".", *args, quiet=False)
+        out = sh(a.auryn, "coverage", "collect", "--path", ".",
+                 *(x for r in spec.get("runners", []) for x in ("--runner", r)), *args, quiet=False)
         log(out.strip().splitlines()[-1][:400] if out.strip() else "recorded")
 
     def select(graph, frm):
