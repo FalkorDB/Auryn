@@ -4014,7 +4014,7 @@ _SAFE_DOTTED = {"os.environ.get", "os.getenv", "os.fspath", "os.getcwd", "shutil
                 "re.findall", "re.finditer"}
 _SAFE_DOTTED_PREFIXES = ("os.path.", "posixpath.", "ntpath.")
 _READ_METHODS = {"strip", "lstrip", "rstrip", "split", "rsplit", "join", "startswith", "endswith", "lower",
-                 "upper", "replace", "format", "partition", "rpartition", "splitlines", "get", "keys", "values",
+                 "upper", "format", "partition", "rpartition", "splitlines", "keys", "values",
                  "items", "copy", "count", "index", "find", "rfind", "casefold", "removeprefix", "removesuffix",
                  "isdigit", "isidentifier", "encode", "decode", "match", "search", "fullmatch", "group", "groups"}
 _FRESH_CALLS = {"list", "dict", "set", "tuple", "frozenset", "sorted", "str"}
@@ -4063,12 +4063,17 @@ def _changes_nothing(fn, project_calls: set[str]) -> bool:
             x = x.value
         return ".".join([x.id] + parts[::-1]) if isinstance(x, ast.Name) else ""
 
-    raised = {id(x) for r in ast.walk(fn) if isinstance(r, ast.Raise) for x in ast.walk(r)}
+    # (the exception a `raise` builds: its own call, not what its arguments call)
+    raised = {id(r.exc) for r in ast.walk(fn) if isinstance(r, ast.Raise) and isinstance(r.exc, ast.Call)}
+
+    def owned(x) -> bool:  # (the object itself it made -- not one it holds: `out[0]` of `out = [shared]`)
+        return isinstance(x, ast.Name) and x.id in own
+
     for n in ast.walk(fn):
-        if isinstance(n, (ast.Global, ast.Nonlocal)):
-            return False
+        if isinstance(n, (ast.Global, ast.Nonlocal, ast.Import, ast.ImportFrom)):
+            return False  # (an import runs a module's load-time code)
         if isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)) \
-                and root(n) not in own:
+                and not owned(n.value):
             return False
         if not isinstance(n, ast.Call) or id(n) in raised:
             continue
@@ -4079,7 +4084,7 @@ def _changes_nothing(fn, project_calls: set[str]) -> bool:
         elif isinstance(f, ast.Attribute):
             name = dotted(f)
             if (name in _SAFE_DOTTED or name.startswith(_SAFE_DOTTED_PREFIXES) or f.attr in _READ_METHODS
-                    or f.attr in project_calls or root(f.value) in own
+                    or f.attr in project_calls or owned(f.value)
                     or isinstance(f.value, (ast.Constant, ast.JoinedStr))):
                 continue
             return False

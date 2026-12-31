@@ -540,3 +540,24 @@ def test_a_function_run_at_import_that_changes_state_still_runs_every_test(tests
 def test_a_constant_reached_by_an_alias_or_a_joined_name_still_runs_every_test(tests_for, reader):
     sel = tests_for({"pkg/lib.py": ('re.compile(r"a+")', 're.compile(r"a*")'), "tests/test_reflect.py": reader})
     assert sel["run_all"], sel["tests"]
+
+
+def test_what_changes_nothing_outside_a_function():
+    import ast
+
+    def fn(body):
+        return ast.parse("def f(p):\n" + textwrap.indent(body, "    ")).body[0]
+
+    for body in ("x = os.environ.get('A')\nreturn shutil.which(x)\n",
+                 "out = []\nout.append(1)\nreturn out\n",
+                 "if not p:\n    raise ValueError(str(p))\nreturn p.strip()\n",
+                 "return helper(p)\n"):
+        assert test_impact._changes_nothing(fn(body), {"helper"}), body
+    for body in ("raise RuntimeError(os.chdir('..'))\n",       # what the exception's arguments call
+                 "import pkg.register\nreturn 1\n",             # a module's load-time code
+                 "return p.replace('a', 'b')\n",                # Path.replace renames a file
+                 "return QUEUE.get()\n",                        # Queue.get takes an item
+                 "out = [REGISTRY]\nout[0].update(a=2)\n",      # what a new container holds
+                 "state = REGISTRY\nstate['a'] = 1\n",          # a name for shared state
+                 "p.x = 1\n", "global G\nG = 1\n", "os.chdir('..')\n", "unknown()\n"):
+        assert not test_impact._changes_nothing(fn(body), {"helper"}), body
