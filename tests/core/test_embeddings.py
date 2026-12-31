@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from auryn.core.embeddings import build_document, get_embedder, known_dim
 from auryn.core.embeddings import embedder as embedder_mod
-from auryn.core.embeddings.documents import MAX_CHARS, is_embeddable
+from auryn.core.embeddings.documents import MAX_CHARS, MAX_TOKENS, estimate_tokens, is_embeddable
 from auryn.core.embeddings.embedder import DEFAULT_LOCAL_DIM, DEFAULT_LOCAL_MODEL, FastEmbedEmbedder
 
 
@@ -93,6 +93,21 @@ def test_fastembed_embed_query_falls_back_to_embed(monkeypatch):
     assert emb.embed_query("hello") == [0.0, 1.0, 2.0]
 
 
+def test_fastembed_count_tokens_uses_the_model_tokenizer(monkeypatch):
+    class _TokenizingModel(_FakeModel):
+        def token_count(self, text):
+            return len(text.split())
+
+    emb = FastEmbedEmbedder()
+    monkeypatch.setattr(emb, "_ensure_model", lambda: _TokenizingModel())
+    assert emb.count_tokens("one two three") == 3
+
+    # an older fastembed without token_count yields None -> worker falls back to the estimate
+    emb2 = FastEmbedEmbedder()
+    monkeypatch.setattr(emb2, "_ensure_model", lambda: _FakeModel())
+    assert emb2.count_tokens("one two three") is None
+
+
 # -- document assembler ----------------------------------------------------------------------
 
 
@@ -169,6 +184,48 @@ def test_long_head_is_capped_even_with_a_body():
     doc = build_document("Function", {"name": "f", "doc": "y" * (MAX_CHARS + 5_000), "source": "def f(): pass"})
     assert len(doc) <= MAX_CHARS
     assert doc.startswith("f\n")  # the name still leads the (now trimmed) head
+
+
+def test_token_dense_document_is_capped_by_tokens_not_chars():
+    """#882: dense CJK text at ~1 token/char is ~5x over the token budget at MAX_CHARS chars;
+    the token-aware assembler must cut it to MAX_TOKENS tokens rather than let it through."""
+    dense_counter = len  # worst case: 1 token per character
+    doc = build_document(
+        "Function", {"name": "f", "doc": "说明", "source": "中" * 50_000},
+        count_tokens=dense_counter,
+    )
+    assert dense_counter(doc) <= MAX_TOKENS
+    assert len(doc) <= MAX_TOKENS + len("f\n说明")              # not MAX_CHARS-sized
+    assert doc.startswith("f\n说明\n")
+
+
+def test_code_like_document_uses_the_token_budget():
+    """The common Latin/code case keeps its generous size: at ~4 chars/token a document can reach
+    ~4*MAX_TOKENS chars (no artificial shrink to the CJK-safe ~1,600 chars the issue rejected)."""
+    code_counter = lambda text: (len(text) + 3) // 4  # ~4 chars/token
+    body = "x" * 50_000
+    doc = build_document(
+        "Function", {"name": "f", "doc": "d", "source": body}, count_tokens=code_counter,
+    )
+    assert code_counter(doc) <= MAX_TOKENS
+    assert len(doc) > MAX_CHARS                                # token-exact allows long code docs
+    assert doc.startswith("f\nd\n")
+
+
+def test_long_head_is_capped_by_tokens_even_with_a_body():
+    counter = len
+    doc = build_document(
+        "Function", {"name": "f", "doc": "y" * (MAX_CHARS + 5_000), "source": "def f(): pass"},
+        count_tokens=counter,
+    )
+    assert counter(doc) <= MAX_TOKENS
+    assert doc.startswith("f\n")
+
+
+def test_estimate_tokens_maps_max_chars_to_max_tokens():
+    assert estimate_tokens("") == 0
+    assert estimate_tokens("x" * MAX_CHARS) == MAX_TOKENS
+    assert estimate_tokens("x" * (MAX_CHARS + 1)) >= MAX_TOKENS
 
 
 def test_lean_type_header_ignores_doc_comments_and_strings():

@@ -14,14 +14,15 @@ Each embeddable node's vector is built from a compact *document*, not its raw so
   define). Whole-file text is low-signal and routinely over the model's context window.
 
 The qualified name is always prepended so lexical identity is part of the vector. Documents are
-truncated to a character budget -- a coarse proxy for the model's token window (jina-v2-base-code
-handles 8192 tokens, so the budget is generous); `name` + `doc` are always kept whole and only
-the body is trimmed.
+truncated to a token budget when the embedder can tokenize them (jina-v2-base-code handles 8192
+tokens, so the budget is generous); `name` + `doc` are always kept whole and only the body is
+trimmed. Without a tokenizer the character cap `MAX_CHARS` is the fallback proxy.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Callable
 
 CALLABLE_LABELS = frozenset({"Function", "Method", "Theorem"})  # Theorem: a Lean proof, embedded by its source
 TYPE_LABELS = frozenset(
@@ -35,20 +36,19 @@ CONTAINER_LABELS = frozenset({"File", "Module", "Package", "Namespace"})
 
 EMBEDDABLE_LABELS = CALLABLE_LABELS | TYPE_LABELS | CONTAINER_LABELS
 
-# Per-document character cap. Not the model's token window (jina handles 8192 tok ~= 28k chars) but a
-# MEMORY cap: transformer attention is quadratic in length, and embedding one document measures at
-# ~1.3 GB baseline + ~25 bytes x chars^2 (~300 bytes/token^2, #855). 8,000 chars (~2.2k tokens) keeps a
-# single document's peak near ~2.9 GB; the batch budget is tied to MAX_CHARS^2 so a whole batch never
-# costs more than one longest document (see worker._batch_char_budget). Was 20_000 (~10 GB/doc), which
-# let the embed daemon reach 12-18 GB and swap-thrash a 32 GB machine (#855).
+# Per-document memory cap. Not the model's token window (jina handles 8192 tokens) but attention
+# cost: transformer attention is quadratic in sequence length, and embedding one document measures
+# at ~1.3 GB baseline + ~300 bytes/token^2 (#855). 2,200 tokens keeps a single document's peak near
+# ~2.8 GB, and the batch budget is tied to MAX_TOKENS^2 so a whole batch never costs more than one
+# longest document (see worker._batch_token_budget). Was effectively 20,000 chars (~10 GB/doc at
+# ~3.6 chars/token), which let the embed daemon reach 12-18 GB and swap-thrash a 32 GB machine.
 #
-# Chars are a proxy for tokens (~3.5-4 chars/token for the code this embeds). Content that encodes to
-# MORE tokens per char -- dense CJK text in comments/strings can reach ~1.3 tokens/char -- costs
-# proportionally more attention memory than this char cap assumes. AURYN_EMBED_BATCH_BUDGET does NOT
-# bound that single-document case (it is clamped up to >= MAX_CHARS**2; it only reins in multi-document
-# batching above that floor) -- only a lower MAX_CHARS, or a token-exact budget (tokenizing each
-# document before batching, the robust follow-up), bounds a dense single document. This char cap already
-# turns the reported ~18 GB code case into ~2.9 GB.
+# Token-exact counting matters: chars are only a proxy (~3.6 chars/token for the code this embeds),
+# while dense content -- CJK text in comments/strings can reach ~1.3 tokens/char -- costs several
+# times more attention memory per char. Capping by the embedder's own token count (#882) bounds the
+# dense single-document case directly; MAX_CHARS remains the fallback for embedders with no local
+# tokenizer.
+MAX_TOKENS = 2_200
 MAX_CHARS = 8_000
 
 
@@ -57,13 +57,19 @@ def is_embeddable(label: str) -> bool:
 
 
 def build_document(label: str, properties: dict, *, members: list[str] | None = None,
-                   node_id: str | None = None) -> str | None:
+                   node_id: str | None = None,
+                   count_tokens: Callable[[str], int] | None = None,
+                   max_tokens: int = MAX_TOKENS) -> str | None:
     """The text to embed for a node, or None if the node carries nothing worth embedding.
 
     `members` is optional extra context the caller (which has graph access, unlike this pure
     function) can supply: for a type, its members' signature strings; for a container, the names
     of the symbols it defines. Without it, types fall back to a declaration header and containers
-    to name+doc only."""
+    to name+doc only.
+
+    `count_tokens` is the embedder's exact tokenizer count (a callable text -> tokens). When given,
+    the document is capped by tokens (`max_tokens`); without it the character cap `MAX_CHARS` is the
+    fallback budget."""
     if label not in EMBEDDABLE_LABELS:
         return None
 
@@ -79,8 +85,18 @@ def build_document(label: str, properties: dict, *, members: list[str] | None = 
     else:  # container
         body = _members_block(members)
 
-    document = _assemble(name, doc, body)
+    if count_tokens is None:
+        document = _assemble(name, doc, body)
+    else:
+        document = _assemble_tokens(name, doc, body, count_tokens, max_tokens)
     return document or None
+
+
+def estimate_tokens(text: str) -> int:
+    """Char-based token estimate for an embedder with no local tokenizer (e.g. an HTTP embedding
+    API): the same ~3.6 chars/token the old character cap assumed, scaled so MAX_CHARS maps to
+    MAX_TOKENS. Exact counting takes over whenever the embedder can tokenize."""
+    return (len(text) * MAX_TOKENS + MAX_CHARS - 1) // MAX_CHARS
 
 
 def _assemble(name: str, doc: str, body: str, budget: int = MAX_CHARS) -> str:
@@ -93,6 +109,28 @@ def _assemble(name: str, doc: str, body: str, budget: int = MAX_CHARS) -> str:
         return head.strip()
     remaining = max(0, budget - len(head) - 1)
     return _join(head, body[:remaining]).strip()
+
+
+def _assemble_tokens(name: str, doc: str, body: str, count_tokens: Callable[[str], int],
+                     max_tokens: int) -> str:
+    """The token-exact counterpart of `_assemble` (#882). `name` leads, then `doc`, then `body`,
+    and the result never exceeds `max_tokens` real tokens for the embedder's tokenizer. The
+    whole-document prefix is binary-searched so `name` + `doc` stay intact whenever they fit and
+    only as much of the body as the budget allows is kept; a head that alone exceeds the budget is
+    itself trimmed so no document can bypass the per-document attention-memory ceiling."""
+    full = _join(name, doc, body)
+    if not full or count_tokens(full) <= max_tokens:
+        return full.strip()
+    # Token count is monotonic in a prefix, so binary search the longest prefix that fits. This
+    # preserves the head first (it leads the text) and trims only as much of the tail as needed.
+    lo, hi = 0, len(full)
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if count_tokens(full[:mid]) <= max_tokens:
+            lo = mid
+        else:
+            hi = mid - 1
+    return full[:lo].strip()
 
 
 def _declaration_header(source: str, *, lean: bool = False) -> str:

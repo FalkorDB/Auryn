@@ -250,6 +250,17 @@ class FastEmbedEmbedder:
             return [[float(x) for x in v] for v in query_embed([text])][0]
         return self.embed([text])[0]
 
+    def count_tokens(self, text: str) -> int | None:
+        """The model tokenizer's exact token count for `text`, or None when the installed fastembed
+        has no token-count API. Used to size documents and batches by the real attention length
+        instead of a characters proxy (#882). fastembed's `token_count` sums the tokenizer's
+        attention mask, matching what `embed` feeds the model."""
+        model = self._ensure_model()
+        token_count = getattr(model, "token_count", None)
+        if not callable(token_count):
+            return None
+        return int(token_count(text))
+
 
 def get_embedder(model_id: str | None = None, *, auto_install: bool | None = None) -> Embedder:
     """The embedder to use. Every process resolves it the same way, so indexing, the embed daemon,
