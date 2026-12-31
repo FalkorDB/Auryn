@@ -8139,16 +8139,16 @@ def _load_sites(text: str, path: str = "") -> list[tuple[int, int, list[str]]] |
         for a in n.names if a.name in _LISTS_FILES}
     if any(isinstance(n, ast.ImportFrom) and n.names[0].name == "*" for n in ast.walk(tree)):
         lists = {**{n: n for n in _LISTS_FILES}, **lists}  # (it may bind any of them)
-    trees = {"ast"} | {a.asname for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names if a.name == "ast"}
+    trees = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names if a.name == "ast"}
     out, stack, skip = [], [(tree, 0)], set()
     while stack:
         node, at = stack.pop()
         if isinstance(node, ast.Import):
-            out.append((node.lineno, at, [a.name for a in node.names]))
+            out += [(a.lineno, at, [a.name]) for a in node.names]
         elif isinstance(node, ast.ImportFrom):  # (a relative one by its path from the repository's root)
             folder = path.split("/")[:-node.level] if node.level else []
             module = "".join(d + "/" for d in folder) + (node.module + "." if node.module else "")
-            out.append((node.lineno, at, [module.rstrip("./"), *(module + a.name for a in node.names)]))
+            out += [(a.lineno, at, [module.rstrip("./"), module + a.name]) for a in node.names]
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             out.append((node.lineno, at, [node.value]))
             if id(node) not in skip and re.search(r"\bls-files\b", node.value):
