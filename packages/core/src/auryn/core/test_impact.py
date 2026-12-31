@@ -6208,8 +6208,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         """For a Python file new in the change, the tests that ran unchanged code which may load it (changed
         code selects its own): code naming it, or loading files by a listing or a computed name. Every test
         for such code outside any function, in a conftest, a config file or a file no coverage measured.
-        False when nothing names the file (a framework may load it by its place: a Django migration) or it
-        was moved: the other rules too."""
+        False, for the other rules too, when it was moved, or when no test runs what imports it or names its
+        module or path (a framework may load it by its place: a Django migration)."""
         nonlocal inventory
         if inventory is None:
             inventory = _file_inventory(source_root, repo, sides)
@@ -6229,7 +6229,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 continue
             found = None if text is None or config else _load_sites(text)
             unread, sites = found is None, [x for x in found or () if not x[2] or any(map(word.search, x[2]))]
-            named = named or unread or any(names for _, _, names in sites)
+            named = named or any(runs_site(f, at) for at in {at for _, at, names in sites if any(
+                _names_module(n, path) for n in names)})
             defs = {at for ln, at, _ in sites if not any(r[0] <= ln <= r[1] for r in changed.get(f, ()) if isinstance(r, tuple))}
             if not (defs or unread) or untested(f):
                 continue
@@ -6237,10 +6238,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not (unread or 0 in defs or len(own) < len(defs) or not measured(f)
                     or posixpath.basename(f) == "conftest.py"):
                 # as if the code loading it had changed: its order, setup and cache rules apply
-                ran = {i for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n.is_test = true OR "
-                                                  f"n._order_dependent = true OR ()-[:{COVERS}]->(n) RETURN n.id",
-                                           [s.id for s in own])}
-                loading.update((s.id, s) for s in own if s.id in ran)
+                loading.update((s.id, s) for s in ran_of(own))
+                if test_module(f):  # (a function that runs as it loads: see the changed functions' rule)
+                    sel.add(live_importers(f), f"imports {f}, which may load {path}, which is new")
             elif test_module(f) and not unread:  # (what a test module does as it loads: its tests, its importers')
                 sel.add(_tests_in_files(graph, spans, [f], listed, project) + live_importers(f),
                         f"{f} may load {path}, which is new")
@@ -6248,6 +6248,20 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.run_all.append(f"{path} ({f} may load it)")
                 return True
         return named and path not in _moved_away(sides.diff)[1]
+
+    def runs_site(f: str, at: int) -> bool:
+        """Whether tests are known to run file `f`'s function at line `at` (0: what it does as it loads)."""
+        if test_module(f) and (at == 0 or f in changed):
+            return True  # (its tests, or a changed function's own rules)
+        return bool(ran_of(s for s in spans.get(f, ()) if s.lo == at) if at else live_importers(f))
+
+    def ran_of(own: Iterable[Span]) -> list[Span]:
+        """The functions of `own` a recording saw run."""
+        own = list(own)
+        ran = {i for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n.is_test = true OR "
+                                          f"n._order_dependent = true OR ()-[:{COVERS}]->(n) RETURN n.id",
+                                   [s.id for s in own])}
+        return [s for s in own if s.id in ran]
 
     def cold_folder(path: str, scope: str) -> bool:
         """A file new in the change, or with no function the graph knows of (declarations only: a Rust `mod.rs`),
@@ -8100,6 +8114,17 @@ _LISTS_WORD = re.compile(rf"\b({'|'.join(sorted(_LISTS_FILES))})\b")
 _CONFIG_FILE = re.compile(r"\.(toml|cfg|ini|ya?ml|json|pyx|pxd|pxi)$")
 
 
+def _names_module(text: str, path: str) -> bool:
+    """Whether an import or a string names the Python file `path` by its module or path (`pkg.fast`,
+    `./fast`, `fast.py`): its bare name alone may be any word."""
+    parts = path[:-3].split("/")
+    for name in re.findall(r"[\w./\\-]+", text):
+        words = [w for w in re.split(r"[./\\]", name.removesuffix(".py")) if w]
+        if words and words == parts[-len(words):] and (len(words) > 1 or "/" in name or name.endswith(".py")):
+            return True
+    return False
+
+
 def _load_sites(text: str) -> list[tuple[int, int, list[str]]] | None:
     """Where Python code may load a module: (line, the `def` line of the innermost function whose body holds
     it or 0, its names) for each import and string, and with no name, each use of _LISTS_FILES (not
@@ -8109,18 +8134,25 @@ def _load_sites(text: str) -> list[tuple[int, int, list[str]]] | None:
         tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError):
         return None
-    lists = {"__import__"} | {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom)
-                              for a in n.names if a.name in _LISTS_FILES}
+    lists = {"__import__": "__import__"} | {  # each name one is imported as: its own
+        a.asname or a.name: a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module != "ast"
+        for a in n.names if a.name in _LISTS_FILES}
     out, stack, skip = [], [(tree, 0)], set()
     while stack:
         node, at = stack.pop()
-        if isinstance(node, (ast.Import, ast.ImportFrom)):
-            out.append((node.lineno, at, [a.name for a in node.names] + [getattr(node, "module", None) or ""]))
+        if isinstance(node, ast.Import):
+            out.append((node.lineno, at, [a.name for a in node.names]))
+        elif isinstance(node, ast.ImportFrom):  # (a relative one as a path is: `./fast`)
+            module = "./" * bool(node.level) + (node.module + "." if node.module else "")
+            out.append((node.lineno, at, [module.rstrip("."), *(module + a.name for a in node.names)]))
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            out.append((node.lineno, at, [] if node.value == "ls-files" else [node.value]))
+            out.append((node.lineno, at, [node.value]))
+            if re.search(r"\bls-files\b", node.value):
+                out.append((node.lineno, at, []))
         elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
-            name = getattr(node.func, "attr", getattr(node.func, "id", ""))  # (its argument written out)
-            if name in _BY_NAME or "glob" in name and re.search(r"\.(?!py)\w+$", str(node.args[0].value)):
+            name = getattr(node.func, "attr", None) or lists.get(getattr(node.func, "id", ""), "")
+            alone = len(node.args) == 1 and not node.keywords  # (its argument written out; `fromlist` names more)
+            if name in _BY_NAME and (alone or name != "__import__") or "glob" in name and re.search(r"\.(?!py)\w+$", str(node.args[0].value)):
                 skip.add(id(node.func))
         elif isinstance(node, ast.Attribute):  # (the `glob` of `glob.glob` is no use; `ast.walk` walks no folder)
             skip.add(id(node) if getattr(node.value, "id", None) == "ast" else id(node.value))

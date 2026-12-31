@@ -83,6 +83,8 @@ LOADERS = {
     "computed-name": "import importlib\n\n\ndef load(name='first'):\n    return importlib.import_module(f'pkg.kit.{name}')\n",
     "pkgutil": "from pkgutil import iter_modules as listing\n\nfrom pkg import kit\n\n\ndef load():\n"
                "    return len(list(listing(kit.__path__)))\n",
+    "fromlist": "def load(names=('first',)):\n    return __import__('pkg.kit', fromlist=names)\n",
+    "shell-ls-files": "import subprocess\n\n\ndef load():\n    return subprocess.run(\"git ls-files '*.py'\", shell=True)\n",
     "glob": "from pathlib import Path\n\n\ndef load():\n    return len(list(Path(__file__).parent.rglob('*.py')))\n",
 }
 
@@ -126,6 +128,30 @@ def test_every_test_runs_when_what_may_load_it_belongs_to_no_test(select, more):
     assert any(NEW in r and "may load it" in r for r in sel["run_all"]), sel["run_all"]
 
 
+@pytest.mark.parametrize("used", [False, True], ids=["run-by-no-test", "run-by-a-test"])
+@pytest.mark.parametrize("text", ["return 'extra'", "from vendor import extra"], ids=["string", "import"])
+def test_a_word_that_is_only_its_name_does_not_account_for_it(select, text, used):
+    # (a framework may load it by its place: as if nothing named it)
+    more = {"src/pkg/old.py": f"def load():\n    return 0\n\n\ndef mode(on=False):\n    if on:\n        {text}\n    return 0\n"}
+    if used:
+        more["tests/test_old.py"] = "from pkg.old import mode\n\n\ndef test_old():\n    assert mode() == 0\n"
+    assert select({NEW: EXTRA}, more)["run_all"]
+
+
+def test_code_no_test_runs_does_not_account_for_it(select):
+    more = {"src/pkg/old.py": "def load():\n    return 0\n\n\ndef more():\n    from pkg.kit import extra\n    return extra\n"}
+    assert select({NEW: EXTRA}, more)["run_all"]
+
+
+def test_a_loader_a_test_module_runs_as_it_loads_runs_its_importers(select):
+    helper = ("import pkgutil\n\nfrom pkg import kit\n\n\ndef names():\n    return [m.name for m in pkgutil.iter_modules(kit.__path__)]\n"
+              "\n\nNAMES = names()\n\n\ndef test_old():\n    assert NAMES\n")
+    more = {"tests/test_old.py": helper, "tests/__init__.py": "",
+            "tests/test_other.py": "from tests.test_old import NAMES\n\n\ndef test_other():\n    assert len(NAMES) == 1\n"}
+    sel = select({NEW: EXTRA, "tests/test_new.py": IMPORTS["from-module"]}, more)
+    assert sel["run_all"] or {OLD, "tests/test_other.py::test_other", OWN} <= set(sel["tests"]), sel["tests"]
+
+
 @pytest.mark.parametrize("change", [
     {NEW: EXTRA},  # nothing names it: a framework may load it by its place
     {"src/pkg/more/__init__.py": EXTRA, "tests/test_new.py": "from pkg import more\n\n\ndef test_new():\n    assert more.more()\n"},
@@ -144,10 +170,21 @@ def test_a_file_moved_with_edits_runs_them_too(select):
 @pytest.mark.parametrize("text, sites", [
     ("import glob\nglob.glob('*.json')\nglob.glob(p)", [3]), ("import ast\nast.walk(t)\nos.walk(t)", [3]),
     ("import_module('x')\n__import__(n)", [2]), ("from importlib import import_module\nmap(import_module, names)", [2]),
+    ("from ast import walk as w\nw(t)", []), ("from importlib import import_module as load\nload('x')\nload(n)", [3]),
+    ("__import__('x')\n__import__('x', fromlist=n)\n__import__('x', g, l, n)\n__import__('x', **k)", [2, 3, 4]),
+    ("a = \"git ls-files '*.py'\"\nb = 'tools-files'", [1]),
     ("def walk(t):\n    walk(t)\nx = ['ls-files']", [3]), ("Path('a').rglob('*')\nPath('a').glob('*.p*')", [1, 2]),
 ])
 def test_what_loads_or_lists_files_by_a_computed_name(text, sites):
     assert sorted(ln for ln, _, names in test_impact._load_sites(text) if not names) == sites
+
+
+@pytest.mark.parametrize("text, named", [
+    ("pkg.kit.extra", True), ("kit.extra:more", True), ("python -m pkg.kit.extra", True), ("src/pkg/kit/extra.py", True),
+    ("extra.py", True), ("./extra", True), ("extra", False), ("other.extra", False), ("an extra word", False),
+])
+def test_what_names_a_module(text, named):
+    assert test_impact._names_module(text, NEW) is named
 
 
 def test_a_file_that_does_not_parse_can_not_be_read():
