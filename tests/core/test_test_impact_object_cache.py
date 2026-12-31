@@ -380,6 +380,21 @@ def test_one_a_child_process_ran_in_another_shard_is_not_trusted(graph, repo, mo
     assert _own(graph) == set(FRESH) - {"one"}
 
 
+def test_a_value_read_in_a_wrapper_of_the_setup_is_that_tests(graph, repo):
+    """Read again there, by the next test: before any plain setup hook, even one that asks to be first."""
+    root, r, _ = repo
+    head = _commit(r, root, {
+        "tests/conftest.py": "import pytest\nfrom pkg.v import cached_slot\n\n\nclass Slow:\n    @cached_slot\n"
+                             "    def late(self):\n        return 'late'\n\n\nKEPT = Slow()\n\n\n"
+                             "@pytest.hookimpl(hookwrapper=True, tryfirst=True)\ndef pytest_runtest_setup(item):\n"
+                             "    if item.name == 'test_second':\n        assert KEPT.late == 'late'\n    yield\n",
+        "tests/test_v.py": "from tests.conftest import KEPT\n\n\ndef test_first():\n    assert KEPT.late == 'late'\n\n\n"
+                           "def test_second():\n    pass\n"}, "wrapper")
+    ingest.ingest_repository(GraphWriter(graph), str(root), ref=head, project_name="repo", deep="off", embed="off")
+    _collect(root)
+    assert "late" not in _own(graph)
+
+
 def test_reading_a_recording_loads_no_pytest():
     """Auryn's own process pays for its import otherwise: twice the memory of a small collect."""
     code = "import sys, auryn.core.test_collect; sys.exit('_pytest' in sys.modules)"

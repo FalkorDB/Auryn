@@ -218,10 +218,11 @@ def _mine(config) -> bool:
     return _watch is not None and _watch.tool is not None and _watch.config is config and _watch.pid == os.getpid()
 
 
-@hookimpl(tryfirst=True)
-def pytest_runtest_setup(item):
+@hookimpl(hookwrapper=True, tryfirst=True)
+def pytest_runtest_protocol(item):  # not at its setup: another plugin's wrapper of that would run before
     if _mine(item.config):
         _watch.settle(item.nodeid)
+    yield
 
 
 @hookimpl(trylast=True)
