@@ -484,7 +484,10 @@ configuration or a top-level `conftest.py`; one run with per-test contexts), **G
 `go.mod`; each package's test binary built once, each test run alone; a test that starts its own
 test binary again as the program under test, as a `TestMain` that runs `main()` allows, is measured
 in that process too, through `$GOCOVERDIR`; when the test kills such a process before it exits, what
-it ran is lost and the test runs on every change (not on Windows, where such a kill goes unnoticed); a test that skips here (`t.Skip`: a flag, a
+it ran is lost and the test runs on every change (not on Windows, where such a kill goes unnoticed); a test that has the
+go tool build or run code (`go test`, `go run`, `go build`, ..., itself or through a script) runs on every change
+too, as what that code ran isn't recorded: unnoticed on Windows, and where the test starts go by its path
+(`runtime.GOROOT()` + `/bin/go`) or with a PATH of its own; a test that skips here (`t.Skip`: a flag, a
 platform) runs on every change until a recording sees it run), **Cargo** (a workspace or
 package; test binaries built once with `-C instrument-coverage` in `target/auryn-cov`, each test run
 alone and exported as LCOV; needs `rustup component add llvm-tools`), **Jest** and **Vitest** (a

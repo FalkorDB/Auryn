@@ -234,6 +234,59 @@ def test_go_a_test_binary_started_again_by_its_test_is_measured(tmp_path):
     assert sorted(res.unrecorded) == [".::TestKilled", ".::TestNested"]
 
 
+_GO_TOOL_TEST = """package m
+
+import (
+	"os"
+	"os/exec"
+	"testing"
+)
+
+func run(t *testing.T, name string, args ...string) {
+	if out, err := exec.Command(name, args...).CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+}
+
+func TestRuns(t *testing.T)   { run(t, "go", "run", "./tool") }
+func TestBuilds(t *testing.T) { run(t, "go", "-C", "tool", "build", "-o", os.DevNull, ".") }
+func TestScript(t *testing.T) { run(t, "sh", "-c", "cd tool && go vet .") }
+func TestNoEnv(t *testing.T) {
+	cmd := exec.Command("go", "test", "./tool")
+	cmd.Env = []string{"HOME=" + t.TempDir(), "PATH=" + os.Getenv("PATH")}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+}
+
+func TestAsks(t *testing.T) {
+	run(t, "go", "version")
+	run(t, "go", "env", "GOROOT")
+	run(t, "go", "list", "./...")
+	run(t, "go", "-C", "tool", "list", ".")
+	run(t, "go", "mod", "verify")
+}
+
+func TestPlain(t *testing.T) { One() }
+"""
+
+
+@pytest.mark.skipif(not shutil.which("go") or os.name == "nt", reason="needs go and a POSIX shell")
+def test_go_a_test_that_has_the_go_tool_build_or_run_code_is_unrecorded(tmp_path):
+    """What that code ran of the repository is in no profile: the test runs on every change. Asking
+    go a question builds nothing."""
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib.go": "package m\n\nfunc One() int {\n\treturn 1\n}\n",
+        "tool/main.go": "package main\n\nfunc main() {}\n",
+        "lib_test.go": _GO_TOOL_TEST,
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == [] and res.failed == []
+    assert sorted(res.unrecorded) == [".::TestBuilds", ".::TestNoEnv", ".::TestRuns", ".::TestScript"]
+    assert res.coverage[".::TestPlain"]["lib.go"]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
 def test_cargo_times_passing_tests_only_and_every_binary_an_id_runs_in(monkeypatch, tmp_path):
     """An `#[ignore]` test exits 0 having run nothing: no time. A test module built into a library

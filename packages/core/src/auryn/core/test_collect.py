@@ -12,7 +12,8 @@ detected from build files:
   * go -- every `go.mod` (a module): each package's test binary is built once with coverage, then
     each test runs alone (`-test.run '^Name$'`), in parallel. A process the test starts from its own
     test binary (a TestMain that runs main()) writes its coverage to $GOCOVERDIR as it exits, and
-    that counts as the test's; one it kills first leaves the test unrecorded. A skipped test is
+    that counts as the test's; one it kills first leaves the test unrecorded, and so does a `go`
+    command it starts that builds or runs code (`go test`, `go run`, ...). A skipped test is
     unmeasured;
   * cargo -- a `Cargo.toml` that is not part of an enclosing workspace: test binaries are built
     once with `-C instrument-coverage` (in their own target folder), each test runs alone
@@ -1613,9 +1614,31 @@ def _go_relauncher(binary: str, tally: str, folder: str) -> str | None:
     return path
 
 
+# `go` commands that run no code of a package, nor build any to be run
+_GO_HARMLESS = "bug|clean|doc|env|fmt|get|help|list|mod|telemetry|version|work"
+
+
+def _go_tool_shim(tally: str, folder: str, env: dict[str, str]) -> None:
+    """Put a `go` first on the PATH of one test (`env`): it marks `?` in `tally` (see _go_started)
+    when the test, or a script or program it starts, has the go tool build or run code, whose
+    coverage nothing records; then it execs the go that PATH had. Not seen: a go started by its path
+    ($GOROOT/bin/go), or after the test replaced its PATH, and any on Windows (no POSIX shell)."""
+    real = None if os.name == "nt" else shutil.which("go", path=env.get("PATH"))
+    if not real:
+        return
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "go")
+    with open(path, "w") as f:
+        f.write('#!/bin/sh\ncase "$1" in -C|--C) cmd=$3 ;; -C=*|--C=*) cmd=$2 ;; *) cmd=$1 ;; esac\n'
+                f'case "$cmd" in ""|-h|-help|--help|{_GO_HARMLESS}) ;; *) echo "?" >> {shlex.quote(tally)} ;; esac\n'
+                f'exec {shlex.quote(os.path.abspath(real))} "$@"\n')
+    os.chmod(path, 0o755)
+    env["PATH"] = folder + os.pathsep + env["PATH"]
+
+
 def _go_started(tally: str) -> set[str]:
     """The ids of the processes the relauncher started; `?` (no bash: a start whose own re-execs go
-    uncounted) never matches a process that wrote counters, so the test is unrecorded."""
+    uncounted; or the go tool, _go_tool_shim) never matches a process that wrote counters, so the test is unrecorded."""
     try:
         with open(tally) as f:
             return {ln.strip() for ln in f if ln.strip()}
@@ -1688,6 +1711,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             # again as the program under test) writes its coverage there as it exits
             env = _env(r, {"GOCOVERDIR": covdir})
             relaunch = _go_relauncher(bins[pkg], tally, base + ".bin")
+            _go_tool_shim(tally, base + ".bin", env)
             start = time.monotonic()
             try:
                 res = _sh([relaunch or bins[pkg], "-test.run", f"^{re.escape(name)}$", "-test.count=1", "-test.v",
@@ -1707,8 +1731,8 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             secs = time.monotonic() - start if passed and not skipped else None
             started = _go_started(tally)
             exited, child, readable = _go_child_profile(go, covdir, base + ".children.cov", cwd, _env(r))
-            # a child killed before it exited (SIGKILL) wrote nothing, and counters go can't read
-            # are no better: what it ran is unknown
+            # a child killed before it exited (SIGKILL) wrote nothing, code the go tool built or ran
+            # recorded none, and counters go can't read are no better: what it ran is unknown
             lost = bool(started - exited) or not readable
             return f"{pkg}::{name}", prof, ok, secs, child, lost, skipped, whole and not lost, failed_whole and not lost
 
