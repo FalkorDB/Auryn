@@ -103,9 +103,11 @@ def test_an_unrelated_new_module_runs_its_own_tests(select, own):
     assert not sel["run_all"] and set(sel["tests"]) == {OWN}
 
 
-def test_changed_code_importing_it_runs_its_own_tests(select):
-    use = "from pkg.kit import extra, first\n\n\ndef use():\n    return first.one() + extra.more() - 2\n"
-    sel = select({NEW: EXTRA, "src/pkg/user.py": use}, {})
+@pytest.mark.parametrize("imports", ["extra, first", "(\n    first,\n    extra,\n)"], ids=["one-line", "on-a-later-line"])
+def test_changed_code_importing_it_runs_its_own_tests(select, imports):
+    use = f"from pkg.kit import {imports}\n\n\ndef use():\n    return first.one() + extra.more() - 2\n"
+    was = FILES["src/pkg/user.py"].replace("import first", "import (\n    first,\n)") if "(" in imports else FILES["src/pkg/user.py"]
+    sel = select({NEW: EXTRA, "src/pkg/user.py": use}, {"src/pkg/user.py": was})
     assert not sel["run_all"] and set(sel["tests"]) == {USE}
 
 
@@ -171,6 +173,7 @@ def test_a_file_moved_with_edits_runs_them_too(select):
 @pytest.mark.parametrize("text, sites", [
     ("import glob\nglob.glob('*.json')\nglob.glob(p)", [3]), ("import ast\nast.walk(t)\nos.walk(t)", [3]),
     ("import_module('x')\n__import__(n)", [2]), ("from importlib import import_module\nmap(import_module, names)", [2]),
+    ("import ast\nPath('src').rglob('*.py')\nimportlib.util.find_spec(n)\nast.walk(t)", [2, 3]),
     ("import ast as syntax\nsyntax.walk(t)", []), ("from glob import *\nglob(p)", [2]), ("X = {'glob', 'ls-files'}", []),
     ("from ast import walk as w\nw(t)", []), ("from importlib import import_module as load\nload('x')\nload(n)", [3]),
     ("__import__('x')\n__import__('x', fromlist=n)\n__import__('x', g, l, n)\n__import__('x', **k)", [2, 3, 4]),
