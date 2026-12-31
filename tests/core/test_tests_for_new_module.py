@@ -203,6 +203,10 @@ def test_a_file_moved_with_edits_runs_them_too(select):
     ("__import__('x')\n__import__('x', fromlist=n)\n__import__('x', g, l, n)\n__import__('x', **k)", [2, 3, 4]),
     ("a = \"git ls-files '*.py'\"\nb = 'tools-files'", [1]),
     ("def walk(t):\n    walk(t)\nx = ['ls-files']", [3]), ("Path('a').rglob('*')\nPath('a').glob('*.p*')", [1, 2]),
+    # (one name bound to two things, in two functions: the one that may list files counts)
+    ("def a():\n    from os import listdir as load\n    load('src')\ndef b():\n    from importlib import import_module as load\n    load('x')", [3, 6]),
+    ("def a():\n    import ast as lib\n    lib.walk(t)\ndef b():\n    import os as lib\n    lib.walk(p)", [3, 6]),
+    ("from ast import *\nwalk(t)", []), ("import importlib\nimportlib.import_module(name='x')\nimportlib.import_module(name=n)", [3]),
 ])
 def test_what_loads_or_lists_files_by_a_computed_name(text, sites):
     assert sorted(lines[0] for lines, _, names in test_impact._load_sites(text) if not names) == sites

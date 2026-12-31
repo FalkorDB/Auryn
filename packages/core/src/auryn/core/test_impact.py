@@ -9175,12 +9175,18 @@ def _load_sites(text: str, path: str = "") -> list[tuple[tuple[int, int], int, l
         tree = ast.parse(text)
     except (SyntaxError, ValueError, RecursionError):
         return None
-    lists = {"__import__": "__import__"} | {  # each name one is imported as: its own
-        a.asname or a.name: a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module != "ast"
-        for a in n.names if a.name in _LISTS_FILES}
-    if any(isinstance(n, ast.ImportFrom) and n.names[0].name == "*" for n in ast.walk(tree)):
-        lists = {**{n: n for n in _LISTS_FILES}, **lists}  # (it may bind any of them)
-    trees = {a.asname or a.name for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names if a.name == "ast"}
+    lists: dict[str, set[str]] = {"__import__": {"__import__"}}  # each name one is imported as (in any function): its own
+    trees, others = set(), set()  # the names bound to the `ast` module, and those of other modules
+    for n in ast.walk(tree):
+        if isinstance(n, ast.ImportFrom) and n.module != "ast":
+            for a in n.names:
+                for name in _LISTS_FILES if a.name == "*" else {a.name} & _LISTS_FILES:  # (`*` may bind any)
+                    lists.setdefault(a.asname or name, set()).add(name)
+                others.add(a.asname or a.name)
+        elif isinstance(n, ast.Import):
+            for a in n.names:
+                (trees if a.name == "ast" else others).add(a.asname or a.name.split(".")[0])
+    trees -= others
     out, stack, skip = [], [(tree, 0)], set()
     while stack:
         node, at = stack.pop()
@@ -9194,10 +9200,11 @@ def _load_sites(text: str, path: str = "") -> list[tuple[tuple[int, int], int, l
             out.append(((node.lineno, node.end_lineno), at, [node.value]))
             if id(node) not in skip and re.search(r"\bls-files\b", node.value):
                 out.append(((node.lineno, node.end_lineno), at, []))
-        elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
-            name = getattr(node.func, "attr", None) or lists.get(getattr(node.func, "id", ""), "")
-            alone = len(node.args) == 1 and not node.keywords  # (its argument written out; `fromlist` names more)
-            if name in _BY_NAME and (alone or name != "__import__") or "glob" in name and re.search(r"\.(?!py)\w+$", str(node.args[0].value)):
+        elif isinstance(node, ast.Call) and (args := [*node.args, *(k.value for k in node.keywords)]) and isinstance(args[0], ast.Constant):
+            names = {node.func.attr} if isinstance(node.func, ast.Attribute) else lists.get(getattr(node.func, "id", ""), set())
+            alone = len(args) == 1  # (its argument written out; `fromlist` names more)
+            if names and (names <= _BY_NAME and (alone or "__import__" not in names) or all("glob" in n for n in names)
+                          and re.search(r"\.(?!py)\w+$", str(args[0].value))):
                 skip.add(id(node.func))
         elif isinstance(node, ast.Set):  # (a set of words is no command)
             skip.update(id(e) for e in node.elts if isinstance(e, ast.Constant))
