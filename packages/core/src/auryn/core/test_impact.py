@@ -4579,30 +4579,142 @@ def _python_definitions(text: str | None) -> dict[str, list[tuple[tuple, list[in
     return out
 
 
+# the standard library's decorators that only wrap the function they are given: they register nothing, and don't
+# read its signature
+_PLAIN_DECORATORS = {"staticmethod", "classmethod", "property", "contextlib.contextmanager", "contextlib.asynccontextmanager",
+                     "functools.lru_cache", "functools.cache", "functools.cached_property"}
+
+
+_GENERICS = {"dict", "frozenset", "list", "set", "tuple", "type", *("collections.abc." + n for n in (
+    "AsyncGenerator", "AsyncIterable", "AsyncIterator", "Awaitable", "Collection", "Container", "Coroutine", "Generator",
+    "Iterable", "Iterator", "Mapping", "MutableMapping", "MutableSequence", "MutableSet", "Reversible", "Sequence", "Set"))}
+
+
+@lru_cache(maxsize=4)
+def _parsed(text: str):
+    import ast
+    return ast.parse(text)
+
+
+@lru_cache(maxsize=4)
+def _bindings(text: str) -> dict[str, int]:
+    """How often a Python file binds (or deletes) each name, in any scope; `*` for a star import."""
+    import ast
+    times: dict[str, int] = defaultdict(int)
+    for n in ast.walk(_parsed(text)):
+        if isinstance(n, ast.alias):
+            times[(n.asname or n.name).split(".")[0]] += 1
+        elif isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            times[n.id] += 1
+        else:  # a class, a function, an `except ... as`, a `case` capture
+            for name in (getattr(n, "name", None), getattr(n, "rest", None)):
+                if isinstance(name, str):
+                    times[name] += 1
+    return times
+
+
+def _evaluates_harmlessly(fn, text: str) -> bool:
+    """Whether defining the function `fn` (its node in `text`: new, or deleted since) can neither fail nor
+    reach other code. Its defaults and annotations are made of names bound once in the file, above it, of
+    built-in types and of generics of these (_GENERICS); its one decorator, if any, is a
+    _PLAIN_DECORATORS. Any doubt is a no."""
+    import ast
+    import builtins
+
+    def header(f, evaluated=True) -> list:
+        a = f.args
+        params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
+        notes = [*(p.annotation for p in params if p), f.returns] if evaluated else []
+        return [e for e in (*a.defaults, *a.kw_defaults, *notes) if e is not None]
+    tree, times = _parsed(text), _bindings(text)
+    if "*" in times:
+        return False
+    first = min([fn.lineno, *(d.lineno for d in fn.decorator_list)])
+    # a name -> what it was imported as
+    imported = {a.asname or a.name: "." * (getattr(n, "level", 0) or 0) + (f"{n.module}." if isinstance(n, ast.ImportFrom) else "") + a.name
+                for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom)) and n.lineno < first for a in n.names}
+    above = {name.split(".")[0] for name in imported}
+    for n in tree.body:
+        if n.end_lineno < first and isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Assign, ast.AnnAssign)):
+            targets = n.targets if isinstance(n, ast.Assign) else [getattr(n, "target", n)] if getattr(n, "value", n) else []
+            above |= {getattr(t, "name", None) or getattr(t, "id", "") for t in targets}
+    bound = {n for n in above if times.get(n) == 1}
+    types = {n for n, v in vars(builtins).items() if isinstance(v, type) and n not in times}
+    lazy = any(isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
+               for n in tree.body)
+
+    def named(e) -> str:  # what a name is: a built-in's own, an import's with its module
+        module, _, name = ast.unparse(e).rpartition(".")
+        root = module or name
+        if root.split(".")[0] in bound and root in imported:
+            return f"{imported[root]}.{name}" if module else imported[root]
+        return name if not module and name in types else ""
+
+    def joined(e) -> list:  # the operands of `a | b | c`
+        return joined(e.left) + joined(e.right) if isinstance(e, ast.BinOp) and isinstance(e.op, ast.BitOr) else [e]
+
+    def harmless(e) -> bool:
+        if isinstance(e, ast.Constant):
+            return True
+        if isinstance(e, ast.Name):
+            return e.id in types | bound
+        if not any(isinstance(n, (ast.Name, ast.Call)) for n in ast.walk(e)):  # `-1`, `{}`: a literal (not `set()`)
+            try:
+                ast.literal_eval(e)
+                return True
+            except (ValueError, TypeError, SyntaxError):  # (`{[]: 1}` fails)
+                pass
+        if isinstance(e, (ast.Tuple, ast.List)):
+            return all(map(harmless, e.elts))
+        if isinstance(e, ast.Subscript) and named(e.value) in _GENERICS:
+            return harmless(e.slice)
+        # `int | str | None`: built-in types, the first one of them (`None | None` fails)
+        none = [isinstance(x, ast.Constant) and x.value is None for x in joined(e)]
+        return len(none) > 1 and sum(none) < 2 and all(
+            o or isinstance(x, ast.Name) and x.id in types for x, o in zip(joined(e), none, strict=True))
+
+    def plain(e) -> bool:
+        if isinstance(e, ast.Call):  # `@lru_cache(maxsize=8)`
+            given = [*e.args, *(k.value for k in e.keywords if k.arg == "maxsize")]
+            if len(e.args) + len(e.keywords) != len(given) or len(given) > 1 or not all(
+                    isinstance(a, ast.Constant) and (a.value is None or type(a.value) is int and a.value < 2**31) for a in given):
+                return False
+            return named(e.func) == "functools.lru_cache"
+        return named(e) in _PLAIN_DECORATORS
+
+    return (len(fn.decorator_list) < 2 and all(map(plain, fn.decorator_list)) and all(map(harmless, header(fn, not lazy))))
+
+
 def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, old_root,
                        skip: set[int] = frozenset()) -> int | None:
     """The first changed line (new side) of a Python function header whose code evaluated at import
     (_python_definitions) differs from before: a decorator, a default value or an annotation edited,
-    added or removed, or a new function's. A header the ranges touch whose evaluated code is the
+    added or removed, or a new function's (unless it can do nothing: _evaluates_harmlessly). A header the ranges touch whose evaluated code is the
     same (a renamed parameter, a literal default, a comment, the line before a deletion) is the
     function's own change. Without the old side, any touched header that evaluates code counts.
     `skip`: lines of new definitions that are their own (`_new_test_definitions`). None if there is
     no such change, or no text to tell."""
     if not path.endswith(".py") or source_root is None:
         return None
-    new = _python_definitions(_read(source_root, path))
+    new = _python_definitions(new_text := _read(source_root, path))
     if new is None:
         return None
-    old = _python_definitions(_read(old_root, path)) if old_root is not None else None
+    old = _python_definitions(old_text := _read(old_root, path)) if old_root is not None else None
     found: list[int] = []
+
+    def _harmless(lines: list[int], text: str) -> bool:
+        import ast
+        fn = next((n for n in ast.walk(_parsed(text)) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   and min([n.lineno, *(d.lineno for d in n.decorator_list)]) == lines[0]), None)
+        return fn is not None and _evaluates_harmlessly(fn, text)
     for qualname, defs in new.items():
         before = (old or {}).get(qualname)
         for k, (what, lines) in enumerate(defs):
             touched = [ln for ln in lines if any(lo <= ln <= hi for lo, hi in ranges) and ln not in skip]
             if not touched:
                 continue
-            if before is None:
-                changed = bool(what)  # nothing to compare with: all it evaluates is new
+            if before is None:  # nothing to compare with: all it evaluates is new
+                changed = bool(what) and not (old is not None and _harmless(lines, new_text))
             elif len(before) != len(defs):  # no sure match: what it evaluates now, or did before
                 changed = bool(what) or any(w for w, _ in before)
             else:
@@ -4611,7 +4723,8 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
                 found.append(touched[0])
     # a function gone (deleted or renamed) whose header evaluated code: a registration it made at
     # import is gone too. Its range is where it was (code_changes: the line before a deletion).
-    if ranges and old and any(any(w for w, _ in defs) for qn, defs in old.items() if qn not in new):
+    if ranges and old and any(w and not _harmless(lines, old_text)
+                              for qn, defs in old.items() if qn not in new for w, lines in defs):
         found.append(min(lo for lo, _ in ranges))
     return min(found) if found else None
 

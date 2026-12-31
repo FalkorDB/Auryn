@@ -245,6 +245,123 @@ def test_what_counts_as_a_change_to_a_header_evaluated_at_import(tmp_path, old, 
     assert test_impact._definition_change("m.py", ranges, str(tmp_path / "new"), str(tmp_path / "old")) == changed
 
 
+HINTS = """import ast
+import collections.abc
+import functools
+from collections.abc import Hashable, Iterator
+from contextlib import contextmanager
+from registry import register
+from typing import Callable, Optional
+from other import WriteBack
+
+
+FLAGS = 1
+
+
+class Line:
+    pass
+
+
+class Twice:
+    pass
+
+
+Twice = 1
+
+
+def used(node: ast.AST, back=WriteBack.NO, after: Callable[[int], str] = None) -> "Line | None":
+    return node
+
+
+def joined(line: Line | None, later=lambda: ast.ATS, flags=FLAGS | 2, text=f"{FLAGS}"):
+    match line:
+        case frozenset:
+            return line
+
+
+class Repo:
+    def set(self):
+        return 1
+
+
+"""
+
+
+@pytest.mark.parametrize("header, counts", [
+    ("line: Line", False),                                    # names bound above
+    ("x: dict[str, tuple[Line, int]], y: list = ()", False),  # built-in generics of those
+    ("x: int | None, y: int | str", False),
+    ("i: collections.abc.Iterator[int]", False),
+    ("x: Line, n=-1, d={}, s={1, 2}", False),
+    ("x: Line, d={[]: 1}", True),
+    ("x: Line, n=set()", True),
+    ("n: ast.AST", True),                                     # an attribute: it may not be there, or run code
+    ("w=WriteBack.NO", True),
+    ("c: Callable[[int], str] = None", True),
+    ("x: Lien", True),                                        # nothing binds it: the import fails
+    ("x: Later", True),                                       # bound below
+    ("n: ast.ATS", True),                                     # never evaluated here
+    ("x: Optional[int, str]", True),
+    ("x: WriteBack | None", True),                            # `|` may be refused
+    ('x: "Line" | None', True),
+    ("x=print()", True),
+    ("x: list[make()]", True),
+    ("x: Line | int", True),                                  # its metaclass may say how
+    ("x: FLAGS | None", True),
+    ("x: Twice", True),                                       # bound twice
+    ("x: set[int]", True),                                    # a method's name, in its class
+    ("w: WriteBack[int]", True),
+    ("x: Iterator[Line], y: int | str | None", False),
+    ("x: Hashable[int]", True),                               # takes no parameters
+    ("x: list[Line] | None", True),
+    ("x: frozenset[int]", True),                              # a `case` binds the name
+    ('x=f"{FLAGS}"', True),                                   # formatting runs its class's code
+    ("x=used", False),
+])
+def test_a_new_functions_hints_count_unless_they_can_do_nothing(tmp_path, header, counts):
+    after = "class Later:\n    pass\n"
+    text = f"{HINTS}def new({header}):\n    return 1\n\n\n{after}"
+    for side, content in (("without", HINTS + after), ("with", text)):
+        (tmp_path / side).mkdir()
+        (tmp_path / side / "m.py").write_text(content)
+    at = HINTS.count("\n") + 1
+    got = test_impact._definition_change("m.py", [(at, at + 3)], str(tmp_path / "with"), str(tmp_path / "without"))
+    assert got == (at if counts else None)
+
+
+@pytest.mark.parametrize("decorator, header, counts", [
+    ("contextmanager", "line: Line, n: list[Line]", False),       # the standard library's, wrapping it only
+    ("functools.lru_cache(maxsize=8)", "x=None", False),
+    ("staticmethod", "", False),
+    ("contextmanager", "x: Lien", True),
+    ("functools.lru_cache(maxsize=size())", "x", True),
+    ("functools.singledispatch", "x", True),
+    ("register", "x", True),
+    ("functools.lru_cache(maxsize='8')", "x", True),
+    ("functools.lru_cache(9223372036854775808)", "x", True),
+    ("contextmanager()", "x", True),
+    ("functools.lru_cache\n@property", "self", True),          # one that takes no property
+    ("cache", "x", True),                                      # not the one of functools: nothing binds it
+])
+def test_so_do_those_of_one_a_plain_decorator_wraps(tmp_path, decorator, header, counts):
+    for side, content in (("without", HINTS), ("with", f"{HINTS}@{decorator}\ndef f({header}):\n    return 1\n")):
+        (tmp_path / side).mkdir()
+        (tmp_path / side / "m.py").write_text(content)
+    at = HINTS.count("\n") + 1
+    new = test_impact._definition_change("m.py", [(at, at + 3)], str(tmp_path / "with"), str(tmp_path / "without"))
+    deleted = test_impact._definition_change("m.py", [(at - 1, at - 1)], str(tmp_path / "without"), str(tmp_path / "with"))
+    assert (new, deleted) == ((at, at - 1) if counts else (None, None))
+
+
+@pytest.mark.parametrize("header, counts", [("line: Line, n: list[Line]", False), ("x=print()", True)])
+def test_so_do_a_deleted_functions(tmp_path, header, counts):
+    for side, content in (("old", f"{HINTS}def gone({header}):\n    return 1\n"), ("new", HINTS)):
+        (tmp_path / side).mkdir()
+        (tmp_path / side / "m.py").write_text(content)
+    got = test_impact._definition_change("m.py", [(19, 19)], str(tmp_path / "new"), str(tmp_path / "old"))
+    assert got == (19 if counts else None)
+
+
 def test_a_header_edit_selects_the_same_once_the_graph_is_resynced(monkeypatch, graph, project):
     """The pull-request job ingests the change into the graph before asking (incremental): the same
     tests as from the base commit's graph."""
