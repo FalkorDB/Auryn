@@ -354,8 +354,48 @@ def test_import_effects_review_round_three():
     assert e("from pkg.plugins import register\n\n\ndef dec(name):\n    return name\n\n\ndec = register\n\n\n"
              "@dec('feature')\ndef f(x):\n    return x\n") == "calls"
     assert e("from pkg import handler\nX = list(map(handler, [1]))\n") == "calls"  # (a project callback)
-    assert e("class T:\n    @staticmethod\n    def reg():\n        return 1\n\n\nX = T.reg()\n") == "calls"
+    assert e("class T:\n    @staticmethod\n    def reg():\n        return 1\n\n\nX = T.reg()\n") == "none"  # (its body: nothing)
     # building one runs its constructors, not `__call__`; a callee's `self` is another object
     assert e("import os\n\n\nclass C:\n    def __call__(self):\n        os.environ['X'] = '1'\n\n\nV = C()\n") == "calls"
     assert e("import sys\n\n\ndef configure(self):\n    self.dont_write_bytecode = True\n    return 1\n\n\n"
              "class C:\n    def __init__(self):\n        self.value = configure(sys)\n\n\nV = C()\n") == "global"
+
+
+def test_import_effects_review_round_four():
+    e = test_impact._import_effects
+    assert e("from pkg import r\nX = list(map(r.register, [1]))\n") == "calls"
+    cb = "import os\n\n\ndef cb(x):\n    os.environ['X'] = '1'\n    return x\n\n\n"
+    assert e(cb + "X = list(map(cb, [1]))\n") == "global"  # (a callback of its own: its body)
+    assert e(cb.replace("def cb(x):", "def deco(x):") + "@deco\ndef g():\n    pass\n") == "global"
+    assert e("from pathlib import Path\nN = Path('shared.txt').write_text('head')\n") == "global"
+    assert e("from pathlib import Path\nHERE = Path(__file__).parent\n") == "none"
+    # a local of another function's of the same name doesn't hide the module's function
+    assert e("import os\n\n\ndef initialize():\n    os.environ['X'] = '1'\n    return 1\n\n\n"
+             "def helper():\n    initialize = 0\n    return initialize\n\n\nVALUE = initialize()\n") == "global"
+    assert e("import os\n\n\nclass C:\n    def __setattr__(self, name, value):\n        os.environ['X'] = '1'\n\n"
+             "    def __init__(self):\n        self.value = 1\n\n\nVALUE = C()\n") == "global"
+    assert e("import os\n\n\nclass R:\n    @staticmethod\n    def add(x):\n        os.environ['X'] = x\n\n\n"
+             "V = R.add('2')\n") == "global"
+    assert e("from os import getenv\nX = getenv('HOME')\n") == "none"
+
+
+def test_a_loader_naming_the_package_it_imports_relative_to_adds_its_tests(graph, tmp_path, monkeypatch):
+    """`import_module(f".{name}", "pkg.helpers")` enumerates nothing, but loads any module there."""
+    stitch = "from pkg.helpers import celery\n\n\ndef stitch():\n    return celery.f(1)\n"
+    loader = ("import importlib\n\n\ndef test_other():\n    for name in ['celery']:\n"
+              "        importlib.import_module(f'.{name}', 'pkg.helpers')\n"
+              "    from pkg.other import other\n    assert other() == 7\n")
+    monkeypatch.setitem(BASE, "tests/test_other.py", loader)
+    sel = _select(graph, tmp_path, {"pkg/helpers/celery.py": NEW_MODULE}, {"pkg/stitch.py": stitch})
+    assert sel.run_all == []
+    assert any(w.startswith("may load new") for w in sel.tests["tests/test_other.py::test_other"])
+
+
+def test_a_root_test_going_down_from_its_own_folder_adds_its_tests(graph, tmp_path, monkeypatch):
+    stitch = "from pkg.helpers import celery\n\n\ndef stitch():\n    return celery.f(1)\n"
+    walker = ("import runpy\nfrom pathlib import Path\n\n\ndef test_all():\n"
+              "    for f in Path(__file__).parent.rglob('celery.py'):\n        runpy.run_path(str(f))\n")
+    monkeypatch.setitem(BASE, "test_root.py", walker)
+    sel = _select(graph, tmp_path, {"pkg/helpers/celery.py": NEW_MODULE}, {"pkg/stitch.py": stitch})
+    assert any(w.startswith("may load new") for w in sel.tests.get("test_root.py::test_all", ())), sel.tests
+
