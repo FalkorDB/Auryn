@@ -186,6 +186,17 @@ def test_hidden():
     assert FOUND
 """
 
+# ... while another calls it by its name: that call alone doesn't explain every import-time run
+TESTS_HIDDEN_DIRECT = """\
+from pkg import hidden
+
+DIRECT = hidden.secret()
+
+
+def test_direct():
+    assert DIRECT
+"""
+
 T_LIB = "tests/test_lib.py::"
 
 
@@ -194,7 +205,7 @@ def _project(tmp_path):
     for rel, text in {"pytest.ini": "[pytest]\n", "pkg/__init__.py": "", "pkg/lib.py": LIB, "pkg/shout.py": SHOUT,
                       "pkg/tool.py": TOOL, "pkg/hidden.py": HIDDEN, "tests/__init__.py": "",
                       "tests/test_lib.py": TESTS_LIB, "tests/test_tool.py": TESTS_TOOL, "tests/test_run.py": TESTS_RUN, "tests/test_uses.py": TESTS_USES,
-                      "tests/test_hidden.py": TESTS_HIDDEN}.items():
+                      "tests/test_hidden.py": TESTS_HIDDEN, "tests/test_hidden_direct.py": TESTS_HIDDEN_DIRECT}.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(textwrap.dedent(text))
     repo = git.Repo.init(str(root), initial_branch="main")
