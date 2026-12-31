@@ -6251,20 +6251,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not again:
                 load_sites[f] = None if text is None or config else _load_sites(text, f)
             found = load_sites[f]
-<<<<<<< HEAD
             unread, sites = found is None, [x for x in found or () if not (x[2] or again) or not other and any(map(word.search, x[2]))]
-            named = named or any(runs_site(f, at) for at in {at for _, at, names in sites if any(
-                _names_module(n, path) for n in names)})
-            defs = {at for lines, at, _ in sites if not any(
-                r[0] <= ln <= r[1] for ln in lines for r in changed.get(f, ()) if isinstance(r, tuple))}
-=======
-            unread, sites = found is None, [x for x in found or () if not (x[2] or again) or any(map(word.search, x[2]))]
             edited = {ln for lines, _, _ in sites for ln in lines if any(
                 r[0] <= ln <= r[1] for r in changed.get(f, ()) if isinstance(r, tuple))}
             named = named or any(runs_site(f, at, new) for at, new in {
                 (at, not edited.isdisjoint(lines)) for lines, at, names in sites if any(_names_module(n, path) for n in names)})
             defs = {at for lines, at, _ in sites if edited.isdisjoint(lines)}
->>>>>>> fix/tia-new-file-unseen-loader
             if not (defs or unread) or untested(f):
                 continue
             own = [s for s in spans.get(f, ()) if s.lo in defs]
