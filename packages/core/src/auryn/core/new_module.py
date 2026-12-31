@@ -125,7 +125,9 @@ class Loaders:
                 self.by_name[name].add(f)
         # what imports a name it computes may read it from the project's data (a list of plugins in a JSON file)
         self.computed = {f for f, t in texts.items() if _BY_COMPUTED.search(t)}
-        self.words = set().union(*(_WORD.findall(t) for t in data())) if self.computed else set()
+        self.words: set[str] = set()
+        for t in data() if self.computed else ():  # (one at a time, kept as words only)
+            self.words.update(m[0] for m in _WORD.finditer(t))
         # (kept apart once: a change may add thousands of files)
         self.listers = {f: t for f, t in texts.items() if _LISTS_MODULES.search(t)}
         self.placed = {f: (_CLIMBS.search(t) is not None, LISTS_FILES.search(t) is not None)
