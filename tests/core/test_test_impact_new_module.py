@@ -127,6 +127,13 @@ def test_one_nothing_loads_runs_only_the_tests_reading_the_tree(select):
     assert any("extra" in f for f in sel["uncovered"])  # (still flagged: no test runs it)
 
 
+def test_a_list_of_the_tree_made_as_a_module_loads_reaches_that_modules_users(select):
+    more = {"src/ns/listing.py": "from pathlib import Path\n\nFILES = sorted(Path(__file__).parent.rglob('*.py'))\n",
+            "tests/test_listing.py": "from ns.listing import FILES\n\n\ndef test_listing():\n    assert len(FILES) < 99\n"}
+    sel = select({"src/ns/kit/extra.py": EXTRA}, more)
+    assert not sel["run_all"] and set(sel["tests"]) == {"tests/test_listing.py::test_listing", TREE}
+
+
 EVERY = LOADING | {"tests/test_c.py::test_fast", "tests/test_d.py::test_alone", TREE}
 DISCOVERS = ("import importlib\nimport pkgutil\n\nimport ns.kit\n\n\ndef load():\n"
              "    return [importlib.import_module(f'ns.kit.{m.name}') for m in pkgutil.iter_modules(ns.kit.__path__)]\n")

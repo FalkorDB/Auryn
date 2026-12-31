@@ -253,6 +253,8 @@ def _split_runner_id(runner_id: str) -> tuple[str, list[str]]:
 #   * `_failed_ids` on the test node: its runner ids whose last run failed, when `last_failed` is
 #     set. A test method inherited by several classes is one node with an id per class: each id's
 #     outcome is its own (`failing_ids`).
+#   * `_skipped_ids` on the test node: of an inherited test marked `last_skipped`, the ids that were
+#     skipped, when a whole recording saw the outcome of each. Without it: every id.
 #   * `_skipped_cases` on the test node: the cases of `_cases` the recording saw skip after running
 #     code. Each is credited with what it ran, and runs on every selection until a run sees it run.
 #
@@ -1152,6 +1154,11 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
              "late": late_cases.get(n)}
             for n in ids_of]
     for row in rows:  # each id's new time, else its last one
+        # which ids were skipped: only when nothing about the test's other ids is unknown (a part of the
+        # suite, an id not seen) or kept by case name for all of them (a case skipped after running code)
+        n, ids = row["id"], set(row["test_ids"])
+        row["skipped_ids"] = sorted(ids & skipped_ids) or None if (
+            complete and row["skipped"] and ids <= ran_ids | skipped_ids and n not in late_cases and n not in old_late) else None
         times = test_seconds(row["test_ids"], known_secs.get(row["id"]))
         times.update({i: (durations or {})[i] for i in ids_of[row["id"]]
                       if i not in failed_ids and (durations or {}).get(i, -1) >= 0})
@@ -1189,7 +1196,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
             writer.put("UNWIND $rows AS r MATCH (t:Entity {id: r.id}) SET t.is_test = true, "
                        "t.test_ids = r.test_ids, t.last_failed = r.failed, t.last_skipped = r.skipped, "
                        "t.test_secs = r.secs, t._cases = r.cases, t._failed_cases = r.failed_cases, "
-                       "t._skipped_cases = r.late, t._failed_ids = r.failed_ids", {"rows": chunk})
+                       "t._skipped_cases = r.late, t._failed_ids = r.failed_ids, t._skipped_ids = r.skipped_ids", {"rows": chunk})
         for chunk in _chunks(replace + rebuilt):
             writer.put(f"UNWIND $ids AS id MATCH (t:Entity {{id: id}})-[c:{COVERS}]->() DELETE c", {"ids": chunk})
         for chunk in _chunks(uncased):
@@ -1363,6 +1370,9 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
         # (a case marked skipped after running code then marks its test whole, and stays listed)
         _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) SET t.last_skipped = "
                       "(t.last_skipped = true OR t._skipped_cases IS NOT NULL) REMOVE t._cases", {"ids": chunk})
+    for chunk in _chunks(rows):  # an id new to the test: what the recording saw of its others isn't all of it
+        _write(graph, "UNWIND $rows AS r MATCH (t:Entity {id: r.id}) WHERE t._skipped_ids IS NOT NULL "
+                      "AND any(i IN r.test_ids WHERE NOT i IN coalesce(t.test_ids, [])) REMOVE t._skipped_ids", {"rows": chunk})
     for chunk in _chunks(rows):  # `test_secs` names its ids: it stays as it is
         _write(graph, f"UNWIND $rows AS r MATCH (t:Entity {{id: r.id}}) SET t.is_test = true, t.test_ids = {ids}",
                {"rows": chunk})
@@ -6230,13 +6240,25 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             return [s.id for f in files for s in spans.get(f, ())] + [modules[f] for f in files if f in modules]
 
         listing: list[str] = []  # what lists the files: those functions of a file, when that's all that does
+        found = set(found)
         for f in sorted(reading):
             lines = text_of(f).split("\n")
             own = [s for s in spans.get(f, ()) if new_module.LISTS_FILES.search("\n".join(lines[max(s.lo - 1, 0):s.hi]))]
-            if any(new_module.LISTS_FILES.search(ln) and not any(s.lo <= n <= s.hi for s in own)
-                   for n, ln in enumerate(lines, 1)):
+            inert = inert_lines(f, text_of(f)) or ()
+            as_it_loads = any(new_module.LISTS_FILES.search(ln) and n not in inert and not any(s.lo <= n <= s.hi for s in own)
+                          for n, ln in enumerate(lines, 1))
+            if as_it_loads:
                 own = list(spans.get(f, ()))
                 listing += [modules[f]] if f in modules else []
+            if posixpath.basename(f) != "conftest.py" and (as_it_loads or _rows(
+                    graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._import_time = true RETURN n.id LIMIT 1",
+                    [s.id for s in own])):
+                # listed as the file loads (`FILES = list(HERE.glob("*.py"))`): whatever loads it reads that
+                # (a conftest's tests: below)
+                users = loaders[0].of(f) if loaders[0] is not None else None
+                if users is None:
+                    return None
+                found |= users
             listing += [s.id for s in own]
         # code that runs once per process: what it listed, or now does otherwise, any test may read. (Not that of
         # a file the change edits to load the new one: the rules for that edit say who reads it)
@@ -7489,8 +7511,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             else:  # the ids that failed, not an inherited test's every class
                 sel.add(failing_ids(tids, fids), "failed last run")
     # nor has one whose every case was skipped when recorded: what it tests never ran
-    for tids in _marked(graph, project, "last_skipped"):
-        sel.add(tids, "skipped when recorded")
+    for tid, tids, sids in graph.ro_query("MATCH (t:Entity) WHERE t.is_test = true AND t.last_skipped = true "
+                                          "RETURN t.id, t.test_ids, t._skipped_ids").result_set:
+        if in_project(tid, project):  # (of an inherited test, the ids that were, if known)
+            sel.add([i for i in tids or () if i in (sids or ())] or tids, "skipped when recorded")
     # nor has a case that ran code, then skipped: it alone, with `cases`
     for tid, tids, kept, late in graph.ro_query(
             "MATCH (t:Entity) WHERE t.is_test = true AND t._skipped_cases IS NOT NULL "

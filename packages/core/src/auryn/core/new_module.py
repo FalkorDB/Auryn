@@ -23,7 +23,7 @@ _BY_PLACE = {"__init__.py", "__main__.py", "conftest.py", "sitecustomize.py", "u
              "noxfile.py", "hatch_build.py", "build.py", "fabfile.py", "tasks.py", "dodo.py", "pavement.py", "manage.py"}
 _IMPORT = re.compile(
     r"(?:^|[:;])[ \t]*(?:"  # (`try: import x`, `import a; import b`)
-    r"from[ \t]+(?P<where>\.*[ \t]*[\w.]*)[ \t]+import[ \t]*(?P<what>\((?:#[^\n]*|[^)#])*\)|(?:[^\n\\;]|\\\r?\n)*)"
+    r"from[ \t]+(?P<where>\.*[ \t]*[\w.]*)[ \t]+import[ \t]*(?P<what>\((?:#[^\n]*\n|[^)#])*\)|(?:[^\n\\;]|\\\r?\n)*)"
     r"|import[ \t]+(?P<mods>(?:[^\n\\;]|\\\r?\n)*))", re.M)
 _COMMENT = re.compile(r"#[^\n]*")
 _NAME = re.compile(r"[^\W\d][\w]*(?:\s*\.\s*[^\W\d][\w]*)*")
@@ -44,7 +44,7 @@ DATA = re.compile(r"\.(?:json|toml|ya?ml|ini|cfg|txt|csv)$")
 _WORD = re.compile(r"[^\W\d]\w*")
 # a command's entry point loads its module in a process of its own, which a test starting it is credited with
 _COMMANDS = re.compile(r"^[ \t]*\[(?:project\.(?:gui-)?scripts|tool\.poetry\.scripts|console_scripts|gui_scripts)\][^\n]*\n"
-                       r"(?:(?![ \t]*\[)[^\n]*(?:\n|\Z))*", re.M)
+                       r"(?:(?![ \t]*\[)[^\n]*\n)*", re.M)
 
 
 def _dotted(path: str) -> str:
@@ -118,7 +118,7 @@ class Loaders:
     def __init__(self, texts: Mapping[str, str], configs: Mapping[str, str],
                  data: Callable[[], Iterable[str]] = tuple) -> None:
         self.texts = texts
-        self.configs = "\n".join(_COMMANDS.sub("", re.sub(r"^[ \t]*[#;][^\n]*", "", t, flags=re.M)) for t in configs.values())
+        self.configs = "\n".join(_COMMANDS.sub("", re.sub(r"^[ \t]*[#;][^\n]*", "", t + "\n", flags=re.M)) for t in configs.values())
         self.by_name: dict[str, set[str]] = defaultdict(set)
         for f, t in texts.items():
             for name in _imported(f, t):
