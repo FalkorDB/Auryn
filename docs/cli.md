@@ -484,7 +484,10 @@ configuration or a top-level `conftest.py`; one run with per-test contexts), **G
 `go.mod`; each package's test binary built once, each test run alone; a test that starts its own
 test binary again as the program under test, as a `TestMain` that runs `main()` allows, is measured
 in that process too, through `$GOCOVERDIR`; when the test kills such a process before it exits, what
-it ran is lost and the test runs on every change (not on Windows, where such a kill goes unnoticed); a test that skips here (`t.Skip`: a flag, a
+it ran is lost and the test runs on every change (not on Windows, where such a kill goes unnoticed); a test that has the
+go tool build or run code (`go test`, `go run`, `go build`, ..., itself or through a script) runs on every change
+too, as what that code ran isn't recorded: unnoticed on Windows, and where the test starts go by its path
+(`runtime.GOROOT()` + `/bin/go`) or with a PATH of its own; a test that skips here (`t.Skip`: a flag, a
 platform) runs on every change until a recording sees it run), **Cargo** (a workspace or
 package; test binaries built once with `-C instrument-coverage` in `target/auryn-cov`, each test run
 alone and exported as LCOV; needs `rustup component add llvm-tools`), **Jest** and **Vitest** (a
@@ -698,7 +701,7 @@ coverage measured that no test ran a line of is code no test runs, listed in `un
 only the tests that import it or whose files name it: a Python script nothing imports, or a file every
 test's per-test report -- LCOV, Cobertura, Go, istanbul, Microsoft XML -- has with every count 0. So
 does a new file, or one with no function in it (a Rust `mod.rs`), in a folder of such code no test runs
-a line under, instead of the folder above it. A changed constant there also selects the tests running
+a line under, instead of the folder above it. A new Python module has no coverage yet. It selects the tests running the files that import it (directly, through other new files, or by an import the graph didn't link), the tests running a loader that goes through its folder by name (a package iterating `__path__`, a glob of its files, `import_module(f"pkg.plugins.{name}")`), a test naming it in a string, and, when its load-time code calls into the project (a registering decorator, a base class), the tests using what it imports. A script that imports it but that no recording measured counts only through the tests naming that script, or another such script naming it. It keeps the folder fallback when something else may load it: an `__init__.py`, `__main__.py` or `conftest.py`; a module named like a test file; a module a framework discovers by its name or place (`models.py`, `admin.py`, `tasks.py`, migrations, ...); a module of a folder with no `__init__.py`; a module named in a string by code; a module whose load-time code changes shared state (`sys.path`, the environment, another object); a module imported only from code loaded by name as the tests start, or from unmeasured code that a manifest or code names. A new top-level module named like an outside one (`json.py`) runs every test, because it may shadow that module. A changed constant there also selects the tests running
 code or tests that name it, since a compiled language inlines it. A recording of per-test reports in
 which a test was skipped or wrote no report, or one of only part of the suite or its runners, tells no
 file untested; a test that failed doesn't stop it, its report counted (it runs on every change, "failed
