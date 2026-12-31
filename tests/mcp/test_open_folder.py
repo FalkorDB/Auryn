@@ -361,3 +361,35 @@ def test_a_client_that_fails_to_list_its_folders_can_still_name_a_target(falkord
     assert refused.is_error and "no project folder" in refused.content[0].text
     done = asyncio.run(run("index_repository", {"path": str(root), "deep": "off"}))
     assert not done.is_error and done.structured_content["graph"] == default_graph_name(root)
+
+
+@pytest.mark.parametrize("tool, arg", [("index_repository", "path"), ("ingest_repository", "repo_uri")])
+def test_a_repo_outside_the_open_folder_goes_to_its_own_graph(falkordb_connection, graph, repos, tool, arg):
+    server = _follower(falkordb_connection, graph, tools="all", resync="manual")
+    here, other = repos["one repo"], repos["two"]
+    git.Repo(other).git.add(A=True)
+    git.Repo(other).git.execute(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"])
+    done = _call(server, tool, {arg: str(other), "deep": "off"}, here)
+    assert not done.is_error, done.content
+    assert done.structured_content["graph"] == default_graph_name(other)
+    _call(server, "index_repository", {"path": str(other), "deep": "off", "graph": graph.name}, other)
+    again = _call(server, tool, {arg: str(other), "deep": "off"}, here).structured_content
+    assert again["graph"] == get_repo(str(other)).graph_name == graph.name  # the one it was put in, kept
+    # a graph the user chose for the session takes both
+    _call(server, "use_graph", {"name": default_graph_name(other)}, here)
+    chosen = _call(server, tool, {arg: str(other), "deep": "off"}, here).structured_content
+    assert chosen["graph"] == default_graph_name(other)
+
+
+def test_a_part_of_the_open_folder_goes_to_the_folders_graph(falkordb_connection, graph, repos):
+    server = _follower(falkordb_connection, graph, resync="manual")
+    root = repos["two"]
+    for name in ("part", "own"):
+        (root / name).mkdir()
+        (root / name / "a.py").write_text("def a():\n    return 1\n")
+    part = _call(server, "index_repository", {"path": "part", "deep": "off"}, root).structured_content
+    assert part["graph"] == default_graph_name(root)
+    # ... unless it was indexed into a graph of its own
+    register_repo(RepoRegistration(local_dir=str(root / "own"), graph_name=graph.name))
+    own = _call(server, "index_repository", {"path": "own", "deep": "off"}, root).structured_content
+    assert own["graph"] == graph.name
