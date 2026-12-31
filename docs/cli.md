@@ -706,15 +706,9 @@ which a test was skipped or wrote no report, or one of only part of the suite or
 file untested; a test that failed doesn't stop it, its report counted (it runs on every change, "failed
 last run") (pytest's coverage tells its own: the files of its `source` that no test ran a
 line of); a file no report has at all (not built with coverage) still widens to the folders above it.
-A new Python file, whoever imports it, also selects the tests that ran unchanged code which may load it:
-code naming it (an import, a string), or loading or listing files by a computed name
-(`pkgutil.iter_modules`, `import_module(name)`, `glob`, `os.listdir`). What a test module does as it loads
-selects its tests and those importing it. Every test runs when such code is outside any function of
-another module, in a `conftest.py`, in a configuration file or in a file no coverage measured.
-A file renamed or moved, edited or not, selects the tests that ran its code, those importing it, and those
-running code that still names its old path (an import, a string); every test, when a configuration file
-still names it, or when it becomes, or was, a package's `__init__.py`. A moved runner or build setting
-(`pytest.ini`, `package.json`, `go.mod`) selects the tests of both its folders; moved documentation, none.
+A file renamed or moved without an edit runs every test, as no changed line shows what it breaks. Two
+exceptions: moved documentation runs none, and a moved test file (`test_*.py`, `*_test.go`, `*.test.ts`) no
+other file imports runs its own tests.
 The coverage is that of the build and platform it was recorded on: code only another feature set or
 architecture runs looks untested there, as code they alone run in a measured file looks unrun. Record
 each in a shard of its own and `--merge` them, and only what every shard saw unrun counts; a CI
