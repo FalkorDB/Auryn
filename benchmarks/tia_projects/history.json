@@ -15,6 +15,11 @@
    "changes": 17,
    "tests_saved": 0.8949
   },
+  "scrapy": {
+   "base": "e63a574c767d7a9438c21db158f605f1c44c6e6a",
+   "changes": 16,
+   "tests_saved": 0.4006
+  },
   "werkzeug": {
    "base": "0819a2a9b262aceab39d19ef30f3824d6048daf4",
    "changes": 10,
