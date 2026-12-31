@@ -268,3 +268,43 @@ def test_import_effects():
     assert e(plain.replace("    name: str", "    name: str\n\n    def __post_init__(self):\n        register(self)")
              + "TOOLS = (Tool('go'),)\n") == "calls"
     assert e("from pkg.base import Base\n\n\nclass Tool(Base):\n    pass\n\n\nT = Tool()\n") == "calls"
+    # what review found: process state through the standard library, bare decorators, `+=` on an
+    # imported object, an imported name shadowing a builtin, a function of its own run as it loads
+    assert e("import os\nOLD = os.umask(0)\n") == "global"
+    assert e("import signal\nP = signal.signal(signal.SIGINT, print)\n") == "global"
+    assert e("import sys\nWIN = sys.platform.startswith('win')\n") == "none"
+    assert e("from pkg import register\n\n\n@register\ndef f():\n    pass\n") == "calls"
+    assert e("from pkg import register\n\n\n@register\nclass C:\n    pass\n") == "calls"
+    assert e("from pkg.registry import HANDLERS\nHANDLERS += [1]\n") == "global"
+    assert e("from pkg import register as list\nV = list()\n") == "calls"
+    assert e("import os\n\n\ndef init():\n    os.environ['X'] = '1'\n    return 1\n\n\nV = init()\n") == "global"
+    assert e("import re\n\n\ndef build():\n    return re.compile('a')\n\n\nT = build()\n") == "none"
+
+
+def test_a_c_quoted_empty_init_is_a_change_too():
+    path = "caf\u00e9/__init__.py"
+    quoted = '"a/caf\\303\\251/__init__.py" "b/caf\\303\\251/__init__.py"'
+    added = f"diff --git {quoted}\nnew file mode 100644\nindex 0000000..e69de29\n"
+    assert test_impact.code_changes(added, lambda p: None, lambda p: "") == {path: [(1, 1)]}
+
+
+def test_a_test_discovering_the_folder_adds_its_own_tests(graph, tmp_path):
+    """A test iterating `pkg.helpers.__path__` imports a new module there, though nothing names it."""
+    stitch = "from pkg.helpers import celery\n\n\ndef stitch():\n    return celery.f(1)\n"
+    finder = ("import importlib\nimport pkgutil\n\nimport pkg.helpers\n\n\ndef test_other():\n"
+              "    for m in pkgutil.iter_modules(pkg.helpers.__path__):\n"
+              "        importlib.import_module('pkg.helpers.' + m.name)\n"
+              "    from pkg.other import other\n    assert other() == 7\n")
+    sel = _select(graph, tmp_path, {"pkg/helpers/celery.py": NEW_MODULE},
+                  {"pkg/stitch.py": stitch, "tests/test_other.py": finder})
+    assert sel.run_all == []
+    assert "tests/test_other.py::test_other" in sel.tests
+
+
+def test_a_dotted_name_qualified_further_up_still_names_it(graph, tmp_path):
+    stitch = "from pkg.helpers import celery\n\n\ndef stitch():\n    return celery.f(1)\n"
+    patching = ("def test_other(monkeypatch):\n    monkeypatch.setattr('pkg.helpers.celery.f', len)\n"
+                "    from pkg.other import other\n    assert other() == 7\n")
+    sel = _select(graph, tmp_path, {"pkg/helpers/celery.py": NEW_MODULE},
+                  {"pkg/stitch.py": stitch, "tests/test_other.py": patching.replace("'pkg.helpers", "'top.pkg.helpers")})
+    assert "tests/test_other.py::test_other" in sel.tests
