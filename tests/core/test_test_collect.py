@@ -3449,3 +3449,119 @@ def test_a_bug_failing_most_of_a_subset_is_a_result_not_the_wrong_environment():
     assert errors(True, 34, 34) and "34 of 34 tests failed" in errors(True, 34, 34)[0]
     assert errors(False, 34, 19)  # a whole recording mostly failing: still the environment
     assert errors(True, 8, 6) == [] and errors(False, 8, 6)  # few tests: more than 5 must fail
+
+
+
+def test_junit_keys_and_module_ids_match_pytest_pre_and_post_92_in_bracketed_folders(tmp_path):
+    nodeid = "tests/[one]/test_x.py::TestC::test_one[a::1]"
+    assert test_collect._junit_key(nodeid) == ("tests.[one].test_x.TestC", "test_one[a::1]")
+    assert test_collect._junit_keys(nodeid) == (
+        ("tests.[one].test_x.TestC", "test_one[a::1]"),
+        ("", "tests.[one]/test_x.py::TestC::test_one[a::1]"),
+    )
+    assert test_collect._junit_keys("tests/plain/test_x.py::test_one[1]") == (("tests.plain.test_x", "test_one[1]"),)
+
+    _write(tmp_path, {"tests/[one]/test_x.py": "def test_one(): pass\n", "tests/[two]/test_x.py": "def test_two(): pass\n"})
+    report = tmp_path / "junit.xml"
+    report.write_text(
+        '<testsuite tests="4">'
+        '<testcase classname="tests.[one].test_x" name="test_one[1]" time="0.25"/>'
+        '<testcase classname="tests.[one].test_x" name="test_skip[2]"><skipped message="s"/></testcase>'
+        '<testcase classname="" name="tests.[two]/test_x.py::test_two[1]"><failure message="boom"/></testcase>'
+        '<testcase classname="" name="tests.[two]/test_x.py::test_all_skip"><skipped message="s"/></testcase>'
+        '</testsuite>'
+    )
+    assert test_collect._junit_failures(str(report), str(tmp_path)) == ["tests/[two]/test_x.py::test_two[1]"]
+    assert test_collect._junit_skipped_cases(str(report), str(tmp_path)) == ["tests/[one]/test_x.py::test_skip[2]"]
+    skipped, ran = test_collect._junit_skipped(str(report), str(tmp_path))
+    assert skipped == ["tests/[one]/test_x.py::test_skip", "tests/[two]/test_x.py::test_all_skip"]
+    assert ran == ["tests/[one]/test_x.py::test_one", "tests/[two]/test_x.py::test_two"]
+    assert test_collect._family_times(
+        ["tests/[one]/test_x.py::test_one[1]", "tests/[one]/test_x.py::test_one[2]"],
+        {"tests/[one]/test_x.py::test_one[1]": 0.25, "tests/[one]/test_x.py::test_one[2]": 0.75},
+    ) == {"tests/[one]/test_x.py::test_one": 1.0}
+
+
+def test_pytest_collects_bracketed_folder_under_both_legacy_and_pytest_92_junit_names(tmp_path, monkeypatch):
+    """Issue #1195: collecting tests in `tests/[one]/` succeeds whether pytest emits pre-9.2 mangled
+    JUnit names or pytest >= 9.2 `(tests.[one].test_x, test_one[1])` names."""
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\naddopts = --import-mode=importlib\n",
+        "pkg/__init__.py": "",
+        "pkg/lib.py": "def double(v):\n    return v * 2\n",
+        "conftest.py": """\
+            import os
+            import re
+            import _pytest.junitxml as jx
+
+            def _mangle(address):
+                if os.environ.get("SIMULATE_PYTEST_92_JUNIT") == "0":
+                    path, bracket, params = address.partition("[")
+                else:
+                    i = address.find("::")
+                    j = address.find("[", i + 2) if i >= 0 else -1
+                    path, bracket, params = (address[:j], "[", address[j + 1:]) if j >= 0 else (address, "", "")
+                names = path.split("::")
+                names[0] = re.sub(r"\\.py$", "", names[0].replace("/", "."))
+                names[-1] += bracket + params
+                return names
+            jx.mangle_test_address = _mangle
+        """,
+        "tests/[one]/test_x.py": """\
+            import pytest
+            from pkg.lib import double
+
+
+            @pytest.mark.parametrize("x", [1, 2])
+            def test_one(x):
+                assert double(x) == x * 2
+
+
+            def test_plain():
+                assert double(3) == 6
+        """,
+    })
+    for sim_92 in ("0", "1"):
+        monkeypatch.setenv("SIMULATE_PYTEST_92_JUNIT", sim_92)
+        runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+        out = test_collect.Collected()
+        test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+        assert out.errors == [], f"sim_92={sim_92}: {out.errors}"
+        assert "tests/[one]/test_x.py::test_one[1]" in out.coverage
+        assert "tests/[one]/test_x.py::test_one[2]" in out.coverage
+        assert "tests/[one]/test_x.py::test_plain" in out.coverage
+        assert "tests/[one]/test_x.py::test_one" in out.durations
+        assert "tests/[one]/test_x.py::test_plain" in out.durations
+
+
+def test_a_case_after_a_bracketed_folder_comes_off_as_its_test_s():
+    """A test id's case is the `[...]` after its path: `tests/[one]/test_x.py::t[1]` is test
+    `tests/[one]/test_x.py::t`, not `tests/` (a selection of `tests/` ran none of them), while a
+    bare name's case may hold `::` and brackets."""
+    from auryn.core import test_impact
+
+    strip = lambda rid: test_impact._PARAMS.sub("", rid)  # noqa: E731
+    assert strip("tests/[one]/test_x.py::test_one[1]") == "tests/[one]/test_x.py::test_one"
+    assert strip("tests/x[1]y/test_x.py::C::m[t::u[v]]") == "tests/x[1]y/test_x.py::C::m"
+    assert strip("tests/[one]/test_x.py::test_plain") == "tests/[one]/test_x.py::test_plain"
+    assert strip("a/test_x.py::test_ip[ff::aa:1::2]") == "a/test_x.py::test_ip"
+    assert strip("test_x[t::u[v]]") == "test_x" and strip("test_x[1]") == "test_x"
+    assert strip("test_x[a]::b]") == "test_x" and strip("adds[a::b[c]]") == "adds"
+    assert strip("tests/[one/test_x.py::t[1]") == "tests/[one/test_x.py::t"
+    # a command runner's path-less id is timed under the key the graph keeps it by
+    assert test_collect._family_times(["adds[a::b[c]]"], {"adds[a::b[c]]": 0.5}) == {"adds": 0.5}
+    assert test_impact._case_of("tests/[one]/test_x.py::test_one[a::b]") == "a::b"
+
+
+def test_a_failure_in_a_dotted_bracketed_folder_is_read_from_pytest_92s_report(tmp_path):
+    """pytest 9.2 names `tests/[one.two]/test_x.py::test_a` `tests.[one.two].test_x`: the `.` in the
+    folder's brackets is no module separator, so the failure is still found (not dropped)."""
+    _write(tmp_path, {"tests/[one.two]/test_x.py": "def test_a(): assert 0\n"})
+    report = tmp_path / "junit.xml"
+    report.write_text('<testsuite tests="1"><testcase classname="tests.[one.two].test_x" name="test_a">'
+                      '<failure message="boom"/></testcase></testsuite>')
+    assert test_collect._junit_failures(str(report), str(tmp_path)) == ["tests/[one.two]/test_x.py::test_a"]
+    assert test_collect._split_classname("tests.one].test_x") == ["tests", "one]", "test_x"]
+    assert test_collect._split_classname("tests.[a.[b.c]].x.C") == ["tests", "[a.[b.c]]", "x", "C"]

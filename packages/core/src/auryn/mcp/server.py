@@ -38,6 +38,7 @@ from redis.exceptions import ResponseError
 
 from auryn.core import ask as ask_mod
 from auryn.core import compact
+from auryn.core import deep_tools
 from auryn.core import graph_queries as gq
 from auryn.core import hooks
 from auryn.core import ingest
@@ -448,8 +449,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         ingest.embed_after_ingest(writer, _deep, embed)
         # Shared with the CLI (lifecycle.wire_trigger) so the MCP can't skip the registry/hook
         # setup the CLI does -- honours the install-time [resync].trigger choice.
-        resync = lifecycle.wire_trigger(str(resolve_project_root(path)), gname, project_name)
-        return {"graph": gname, "resync": resync, **report.to_dict()}
+        root = str(resolve_project_root(path))
+        resync = lifecycle.wire_trigger(root, gname, project_name)
+        # The CLI asks its user before the ingest; here only the agent can ask, so it is told what to ask.
+        missing = deep_tools.for_agent(root) if _deep != "off" else None
+        return {"graph": gname, "resync": resync, **({"missing_tools": missing} if missing else {}), **report.to_dict()}
 
     @tool(writes, "write")
     def ingest_repository(

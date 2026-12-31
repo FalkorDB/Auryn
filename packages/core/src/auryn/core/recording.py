@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from auryn.core import test_collect, test_impact
+from auryn.core import test_collect
 
 COVERAGE = "coverage.db"
 JUNIT = "junit.xml"
@@ -110,9 +110,9 @@ def _runs_of(c: test_collect.Collected) -> set[str]:
 def _skipped_ids(c: test_collect.Collected) -> set[str]:
     """The ids that were skipped: the skipped parameter cases, and each run of a test every case of
     which was skipped (by the runner's listing, or its coverage: JVM runners time no test)."""
-    ran = {test_impact._PARAMS.sub("", r) for r in c.measured}
+    ran = {test_collect._bare_id(r) for r in c.measured}
     whole = {r for r in c.unmeasured if r not in ran}
-    return set(c.skipped_cases) | {r for r in _runs_of(c) | set(c.coverage) if test_impact._PARAMS.sub("", r) in whole}
+    return set(c.skipped_cases) | {r for r in _runs_of(c) | set(c.coverage) if test_collect._bare_id(r) in whole}
 
 
 def _case(suite, rid: str, secs: float | None, counted: bool, failed: set[str], skipped: set[str]) -> None:
@@ -176,7 +176,7 @@ def _read_junit(path: str):
                     times.append((rid, float(tc.get("time"))))
             if tc.find("failure") is not None or tc.find("error") is not None:
                 failed.add(rid)
-            elif tc.find("skipped") is not None and rid != test_impact._PARAMS.sub("", rid):
+            elif tc.find("skipped") is not None and rid != test_collect._bare_id(rid):
                 skipped.add(rid)
     return timing, sorted(failed), sorted(skipped)
 
@@ -380,8 +380,8 @@ def merge(saved: list[Saved], dirs: list[str] | None = None) -> test_collect.Col
     # a case one shard skipped and another passed ran, as across a run's runners
     out.passed_cases = {x for c in shards for x in c.passed_cases}
     out.skipped_cases = [r for r in out.skipped_cases if r not in out.passed_cases]
-    ran = {test_impact._PARAMS.sub("", r) for r in out.measured}
-    out.unmeasured = [r for r in out.unmeasured if test_impact._PARAMS.sub("", r) not in ran]
+    ran = {test_collect._bare_id(r) for r in out.measured}
+    out.unmeasured = [r for r in out.unmeasured if test_collect._bare_id(r) not in ran]
     if dirs is not None:  # the files themselves: combined as coverage.py combines them
         # into a file, not coverage.py's in-memory database: that one is shared by name within the
         # process, and a coverage.py measuring this process (pytest-cov) holds it already
@@ -406,7 +406,7 @@ def merge(saved: list[Saved], dirs: list[str] | None = None) -> test_collect.Col
                 out.coverage.setdefault(rid, {})
     # a test every case of which one shard skipped is recorded there by its bare id: not where
     # another shard ran a case of it (one run records it by its cases)
-    cased = {test_impact._PARAMS.sub("", r) for r in out.coverage if r != test_impact._PARAMS.sub("", r)}
+    cased = {test_collect._bare_id(r) for r in out.coverage if r != test_collect._bare_id(r)}
     for rid in [r for r, files in out.coverage.items() if r in cased and not any(files.values())]:
         del out.coverage[rid]
     out.timing = _timing(saved)
