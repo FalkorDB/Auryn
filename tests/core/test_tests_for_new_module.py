@@ -165,6 +165,17 @@ def test_an_uncalled_helper_beside_a_new_test_does_not_account_for_it(select):
     assert sel["run_all"]
 
 
+def test_an_edited_uncalled_helper_of_a_test_module_does_not_account_for_it(select):
+    was = FILES["tests/test_old.py"] + "\n\ndef helper():\n    from pkg.kit import first as f\n    return f\n"
+    assert select({NEW: EXTRA, "tests/test_old.py": was.replace("import first", "import extra")}, {"tests/test_old.py": was})["run_all"]
+
+
+def test_a_new_test_importing_it_in_its_body_accounts_for_it(select):
+    own = "def test_new():\n    from pkg.kit import extra\n    assert extra.more() == 2\n"
+    sel = select({NEW: EXTRA, "tests/test_new.py": own}, {})
+    assert not sel["run_all"] and set(sel["tests"]) == {OWN}
+
+
 def test_a_loader_a_test_module_runs_as_it_loads_runs_its_importers(select):
     helper = ("import pkgutil\n\nfrom pkg import kit\n\n\ndef names():\n    return [m.name for m in pkgutil.iter_modules(kit.__path__)]\n"
               "\n\nNAMES = names()\n\n\ndef test_old():\n    assert NAMES\n")

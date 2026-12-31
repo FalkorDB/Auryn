@@ -98,8 +98,8 @@ _DOC_SUFFIXES = (".md", ".rst", ".adoc")
 _DOC_DIRS = ("doc", "docs")
 _DOC_NAME = re.compile(r"^(README|CHANGELOG|CHANGES|HISTORY|NEWS|CONTRIBUTING|CODE_OF_CONDUCT|SECURITY"
                        r"|SUPPORT|MAINTAINERS)([.-].*)?$", re.IGNORECASE)
-_DATA_DIRS = frozenset({"test", "tests", "testing", "testdata", "test_data", "fixtures", "__fixtures__",
-                        "data", "snapshots", "__snapshots__", "golden", "goldens", "resources", "samples"})
+_DATA_DIRS = frozenset({"test", "tests", "__tests__", "testing", "testdata", "test_data", "fixtures",
+                        "__fixtures__", "data", "snapshots", "__snapshots__", "golden", "goldens", "resources", "samples"})
 # A dependency lock or spec, wherever it is: the environment the tests run in is installed from it
 # (scikit-learn's build_tools/github/*_conda.lock, a CI job's requirements file), so a change may
 # break any test -- not only those of its folder, the rule for other non-code files.
@@ -2564,6 +2564,14 @@ def _is_doc(path: str) -> bool:
         return False  # (docs/requirements.txt: what a CI job may install the tests' environment from)
     return (bool(dirs) and dirs[0] in _DOC_DIRS or bool(_NON_CODE_NAME.match(name) or _DOC_NAME.match(name))
             or name.lower().endswith(_DOC_SUFFIXES))
+
+
+def only_docs(paths: Iterable[str]) -> bool:
+    """Whether a change, given by every path it touches, is to written documentation alone: it needs no
+    test, not even those that run on every change (UNCONDITIONAL) -- what they run is unknown, but none
+    of it changed."""
+    paths = list(paths)
+    return bool(paths) and all(p.lower().endswith(_DOC_SUFFIXES) and _is_doc(p) for p in paths)
 
 
 # -- lines that cannot change behaviour -------------------------------------------------------------
@@ -6561,9 +6569,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
     def runs_site(f: str, at: int, edited: bool) -> bool:
         """Whether tests are known to run file `f`'s function at line `at` (0: what it does as it loads)."""
-        if test_module(f) and (at == 0 or edited):
-            return True  # (its tests, or the changed function's own rules)
-        return bool(ran_of(s for s in spans.get(f, ()) if s.lo == at) if at else live_importers(f))
+        own = [s for s in spans.get(f, ()) if s.lo == at]
+        if test_module(f) and (at == 0 or edited and any(map(looks_like_test, own))):
+            return True  # (its tests, or a changed test: selected as one)
+        return bool(ran_of(own) if at else live_importers(f))
 
     def ran_of(own: Iterable[Span]) -> list[Span]:
         """The functions of `own` a recording saw run."""
@@ -9446,7 +9455,7 @@ def names_file(text: str, path: str) -> bool:
 
 
 def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterable[str] | None = None,
-               project: str | None = None, reason: str = "always runs") -> Selection:
+               project: str | None = None, reason: str = "always runs", also: Iterable[str] = ()) -> Selection:
     """The tests a runner always runs (its `always` patterns, .auryn/tests.toml): ones whose coverage
     a single recording can't bound -- a fuzzer issuing random commands, a test that samples -- run
     on every change, whatever the selection found. Matched against the runner's list when given,
@@ -9463,6 +9472,7 @@ def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterab
         ids = set(test_list)
     else:
         ids = {r for tids in _marked(graph, project) for r in tids}
+        ids |= set(also)  # (known otherwise: a document's examples, with no node in the graph)
         ids = {r for r in ids if r not in sel.removed_tests and r.split("::", 1)[0] not in sel.removed_tests}
 
     def matches(rid: str, pat: str) -> bool:  # the id, without its parameters, or its file
