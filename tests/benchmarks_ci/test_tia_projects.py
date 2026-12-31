@@ -89,6 +89,7 @@ func TestC(t *testing.T) { panic("x") }
     assert tia._failing(tmp_path) == ["p::TestA", "p::TestC"]
 
 
+@pytest.mark.skipif(not shutil.which("go"), reason="needs Go")
 def test_a_go_package_that_fails_without_naming_a_test_is_looked_into(tmp_path):
     """A panic in a goroutine is no test's: go reports the package alone, beside another's failing test."""
     (tmp_path / "go.mod").write_text("module m\n\ngo 1.20\n")
