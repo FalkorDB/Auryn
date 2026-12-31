@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import itertools
 import logging
+import math
 import os
 import time
 from collections import defaultdict
@@ -152,7 +153,54 @@ def _scip_concurrency() -> int:
     raw = os.environ.get("AURYN_SCIP_GO_CONCURRENCY", "")
     if raw.isdigit() and int(raw) > 0:
         return int(raw)
-    return os.cpu_count() or 1
+    return _processors()
+
+
+_OWN_CGROUP = "/proc/self/cgroup"  # Linux: the cgroup this process is in; for cgroup v2 the line "0::<path>"
+_CGROUPS = "/sys/fs/cgroup"  # Linux: every cgroup is a folder in here, its processor limit the file `cpu.max`
+
+
+def _cpu_limit_files() -> list[str]:
+    """The `cpu.max` of this process's cgroup and of each one above it: all their limits hold (cgroup v2 only).
+    A container may name its cgroup by the path it has outside. That folder is missing inside, and the
+    container's limit is the one at the top."""
+    try:
+        with open(_OWN_CGROUP) as f:
+            path = next((line[3:].rstrip("\n") for line in f if line.startswith("0::")), "")
+    except (OSError, ValueError):  # not Linux
+        path = ""
+    parts = path.split("/")  # the path starts with "/": the first part is empty and stands for the top
+    return [os.path.join(_CGROUPS, *parts[:n], "cpu.max") for n in range(1, len(parts) + 1)]
+
+
+def _processors() -> int:
+    """The number of processors a program started here may use: the computer's, or the smaller limit of a
+    container or a service. Go finds such a limit by itself, but not once `GOMAXPROCS` is set -- so a share of
+    the processors must start from the limit, or it could be more than the run would have taken without it."""
+    count = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    for path in _cpu_limit_files():
+        try:
+            with open(path) as f:
+                quota, period = f.read().split()  # "max <period>" when there is no limit
+            count = min(count, math.ceil(int(quota) / int(period)))
+        except (OSError, ValueError):
+            continue
+    return max(1, count)
+
+
+def _processor_shares(sizes: dict[str, int], workers: int) -> dict[str, int | None]:
+    """The number of processors for each module's scip-go while `workers` of them run at once (`sizes` =
+    callables per module). A run compiles every package that Go's cache lacks, with one compiler per
+    processor. So N runs that all count on every processor start N times as many compilers as there are
+    processors, and together these can use up the memory. Each module gets an equal share, or more if it
+    holds more of the code: many repos are one big module with a few small ones around it, and the big one
+    decides how long the pass takes. At the default number of runs the shares add up to less than twice the
+    processors, however many modules there are. A run that is never beside another one keeps them all (None)."""
+    if workers < 2:
+        return dict.fromkeys(sizes)
+    processors = _processors()
+    total = sum(sizes.values()) or 1
+    return {m: max(1, processors // workers, math.ceil(processors * n / total)) for m, n in sizes.items()}
 
 
 def _summarize(module_errors: list[str], limit: int = 3) -> str:
@@ -201,8 +249,12 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
         return ""  # root module
 
     defn_modules: dict[str, set[str]] = defaultdict(set)
+    sizes = dict.fromkeys(mod_dirs, 0)  # callables per module
     for loc in locations:
-        defn_modules[loc.name].add(_module_of(loc.rel_path))
+        mdir = _module_of(loc.rel_path)
+        defn_modules[loc.name].add(mdir)
+        if mdir in sizes:  # code outside every module is not compiled
+            sizes[mdir] += 1
 
     # When the graph HAS vendored dependency code (--include-deps: the fast pass parsed vendor/ files, so
     # `locations` include vendored callables), tell scip-go to index that module's required packages too --
@@ -255,7 +307,7 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
         mod_root = os.path.join(workdir, mdir) if mdir else workdir
         try:
             scip_bytes = scip_go.run_scip(mod_root, containment_root=workdir,
-                                          patterns=dep_patterns_by_dir.get(mdir, ()))
+                                          patterns=dep_patterns_by_dir.get(mdir, ()), processors=shares[mdir])
         except scip_go.ScipGoUnavailable as exc:
             logger.warning("go deep pass: module %r did not index (%s); skipping", mdir or ".", exc)
             if module_errors is not None:
@@ -266,10 +318,12 @@ def _deep_resolve_modules(workdir: str, modules, locations, module_errors: list[
 
     # scip-go is a per-module whole-module `go build`+index -- the dominant cost of the deep pass -- and the
     # runs are independent blocking SUBPROCESSES (the GIL is released), so a multi-module repo indexes its
-    # modules in PARALLEL across threads (~module-count speedup). Bounded by cores/module-count so N
-    # dep-heavy builds don't exhaust memory; AURYN_SCIP_GO_CONCURRENCY overrides for low-mem/CI. A
-    # single-module repo (or concurrency=1) runs inline, byte-identical to the old sequential path.
+    # modules in PARALLEL across threads (~module-count speedup). Bounded by cores/module-count, with the
+    # cores shared out between the runs, so N dep-heavy builds don't exhaust memory;
+    # AURYN_SCIP_GO_CONCURRENCY overrides for low-mem/CI. A single-module repo (or concurrency=1) runs
+    # inline, byte-identical to the old sequential path.
     workers = min(len(mod_dirs), _scip_concurrency())
+    shares = _processor_shares(sizes, workers)
     if workers > 1:
         with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scip-go") as ex:
             results = list(ex.map(_index_module, mod_dirs))

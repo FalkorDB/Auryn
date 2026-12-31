@@ -273,7 +273,7 @@ def _depth(graph, name):
 
 
 def test_deep_falls_back_to_treesitter_when_unavailable(graph, monkeypatch):
-    def _boom(_root, containment_root=None, patterns=()):
+    def _boom(_root, containment_root=None, patterns=(), processors=None):
         raise scip_go.ScipGoUnavailable("forced: no scip-go in this test")
 
     monkeypatch.setattr(scip_go, "run_scip", _boom)
@@ -416,7 +416,7 @@ def test_deep_resolve_modules_unions_edges_and_guards_repo_root(monkeypatch):
     seen_calls = []
     emit_flags = []
 
-    def fake_run(root, containment_root=None, patterns=()):
+    def fake_run(root, containment_root=None, patterns=(), processors=None):
         seen_calls.append(("run", containment_root))
         return b"idx:" + os.path.basename(root).encode()
 
@@ -458,7 +458,7 @@ def test_deep_indexes_vendored_deps_when_present(monkeypatch):
             _loc("dep.fn.X", "X", "vendor/github.com/acme/dep/x.go")]  # a VENDORED callable -> has_vendored
     seen = {}
 
-    def fake_run(root, containment_root=None, patterns=()):
+    def fake_run(root, containment_root=None, patterns=(), processors=None):
         seen["patterns"] = patterns
         return b"idx"
 
@@ -477,7 +477,7 @@ def test_deep_skips_dep_indexing_without_vendored_code(monkeypatch):
     locs = [_loc("app.fn.A", "A", "main.go")]  # no vendor/ path
     seen = {}
 
-    def fake_run(root, containment_root=None, patterns=()):
+    def fake_run(root, containment_root=None, patterns=(), processors=None):
         seen["patterns"] = patterns
         return b"idx"
 
@@ -496,7 +496,7 @@ def test_deep_does_not_treat_a_myvendor_dir_as_vendored(monkeypatch):
     locs = [_loc("app.fn.A", "A", "myvendor/helper.go")]  # "vendor" is a SUBSTRING, not a path segment
     seen = {}
 
-    def fake_run(root, containment_root=None, patterns=()):
+    def fake_run(root, containment_root=None, patterns=(), processors=None):
         seen["patterns"] = patterns
         return b"idx"
 
@@ -516,7 +516,7 @@ def test_deep_does_not_treat_a_nested_vendor_package_as_vendored(monkeypatch):
     locs = [_loc("app.fn.A", "A", "store/vendor/helper.go")]  # `vendor` is NOT at the module root
     seen = {}
 
-    def fake_run(root, containment_root=None, patterns=()):
+    def fake_run(root, containment_root=None, patterns=(), processors=None):
         seen["patterns"] = patterns
         return b"idx"
 
@@ -537,7 +537,7 @@ def test_deep_gates_dep_indexing_per_module(monkeypatch):
             _loc("svcb.fn.B", "B", "svcb/b.go")]                               # svcb does NOT
     seen = {}
 
-    def fake_run(root, containment_root=None, patterns=()):
+    def fake_run(root, containment_root=None, patterns=(), processors=None):
         seen[os.path.basename(root)] = patterns
         return b"idx"
 
@@ -559,7 +559,7 @@ def test_deep_resolve_modules_runs_scip_in_parallel(monkeypatch):
     live = [0]
     peak = [0]
 
-    def fake_run(root, containment_root=None, patterns=()):
+    def fake_run(root, containment_root=None, patterns=(), processors=None):
         with lock:
             live[0] += 1
             peak[0] = max(peak[0], live[0])
@@ -590,11 +590,104 @@ def test_deep_resolve_modules_runs_scip_in_parallel(monkeypatch):
     assert peak[0] == 1
 
 
+def test_deep_resolve_modules_shares_the_processors_between_the_runs(monkeypatch):
+    # scip-go compiles with one compiler per processor. When every run counts on ALL processors, a repo with
+    # many modules gets modules x processors compilers at once, which used up the computer's memory.
+    import threading
+    import time
+    monkeypatch.delenv("AURYN_SCIP_GO_CONCURRENCY", raising=False)
+    monkeypatch.setattr(_gs, "_processors", lambda: 8)
+    mods = [_Mod("")] + [_Mod(f"svc{i}") for i in range(11)]
+    locs = [_loc(f"fn.R{i}", f"R{i}", "a.go") for i in range(60)]                 # one big module ...
+    locs += [_loc(f"svc{i}.fn.A", "A", f"svc{i}/a.go") for i in range(11)]        # ... and many small ones
+    lock = threading.Lock()
+    live = [0]
+    peak = [0]
+    given = {}
+
+    def fake_run(root, containment_root=None, patterns=(), processors=None):
+        with lock:
+            given[root] = processors
+            live[0] += processors
+            peak[0] = max(peak[0], live[0])
+        time.sleep(0.05)
+        with lock:
+            live[0] -= processors
+        return b"idx"
+
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip", fake_run)
+    monkeypatch.setattr("auryn.core.scip_resolve.resolve_calls",
+                        lambda *a, **k: _DeepCalls([], {}, set(), {}))
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert len(given) == 12 and peak[0] < 2 * 8
+    assert given.pop("/repo") == 7 and set(given.values()) == {1}  # the big module is not held up by the split
+
+    # a run that is never beside another one keeps every processor: a single module, or one after the other
+    given.clear()
+    monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip",
+                        lambda root, containment_root=None, patterns=(), processors=None: given.update({root: processors}) or b"idx")
+    _gs._deep_resolve_modules("/repo", mods[:1], locs)
+    assert given == {"/repo": None}
+    monkeypatch.setenv("AURYN_SCIP_GO_CONCURRENCY", "1")
+    _gs._deep_resolve_modules("/repo", mods, locs)
+    assert len(given) == 12 and set(given.values()) == {None}
+
+
+def test_processor_shares_use_every_processor_and_bound_the_compilers(monkeypatch):
+    # callables per module: equal ones, one big module, and the shapes of etcd and Kubernetes
+    for sizes in ([50, 50], [97, 1, 1, 1], [35, 24, 9, 9, 8, 5, 4, 3, 2, 1, 0, 0, 0], [42, 18, 9] + [1] * 38, [1] * 7):
+        for processors in (2, 4, 12, 24, 64):
+            monkeypatch.setattr(_gs, "_processors", lambda n=processors: n)
+            workers = min(len(sizes), processors)
+            shares = sorted(_gs._processor_shares(dict(enumerate(sizes)), workers).values())
+            assert shares[0] >= 1
+            assert processors <= sum(shares[-workers:]) < 2 * processors  # the biggest runs, live together
+
+
+def test_processor_shares_follow_the_users_concurrency(monkeypatch):
+    monkeypatch.setattr(_gs, "_processors", lambda: 12)
+    sizes = dict.fromkeys(range(40), 1)
+    assert set(_gs._processor_shares(sizes, 4).values()) == {3}   # fewer runs at once: each may use more
+    assert set(_gs._processor_shares(sizes, 30).values()) == {1}  # more runs than processors: never 0
+    assert _gs._processor_shares({"a": 0, "b": 0}, 2) == {"a": 6, "b": 6}  # no callable at all
+
+
+@pytest.mark.parametrize("own, limits, expected", [
+    ("0::/\n", {".": "200000 100000"}, 2),  # a container with a cgroup namespace of its own: it is the top
+    ("0::/app.slice/app.service\n", {"app.slice/app.service": "200000 100000"}, 2),  # systemd's CPUQuota
+    ("0::/app.slice/app.service\n", {"app.slice": "200000 100000", "app.slice/app.service": "max 100000"}, 2),
+    ("0::/app.slice/app.service\n", {"app.slice": "200000 100000", "app.slice/app.service": "400000 100000"}, 2),
+    ("0::/app.slice/app.service\n", {"app.slice": "400000 100000", "app.slice/app.service": "200000 100000"}, 2),
+    ("0::/docker/abc\n", {".": "200000 100000"}, 2),  # the path from outside: no such folder in the container
+    ("0::/app.slice/app.service\n", {"app.slice": "max 100000", "app.slice/app.service": "max 100000"}, 24),
+    ("0::/app.slice/app.service\n", {"app.slice/other.service": "200000 100000"}, 24),  # not above this process
+    ("0::/\n", {".": "150000 100000"}, 2), ("0::/\n", {".": "50000 100000"}, 1),  # rounded up, never 0
+    ("0::/\n", {".": "9900000 100000"}, 24),  # more than the computer has
+    ("4:cpu,cpuacct:/docker/abc\n", {}, 24),  # cgroup v1 is not read
+    (None, {}, 24),  # not Linux
+])
+def test_processors_follow_the_limit_of_every_cgroup_above(monkeypatch, tmp_path, own, limits, expected):
+    # Go keeps to a limit only while GOMAXPROCS is unset. A share of ALL processors would give a module more
+    # compilers than it had without a share. With 3 modules, 24 processors and a limit of 2: 3 x 8, not 3 x 2.
+    if own is not None:
+        (tmp_path / "own").write_text(own)
+    for group, limit in limits.items():
+        (tmp_path / "groups" / group).mkdir(parents=True, exist_ok=True)
+        (tmp_path / "groups" / group / "cpu.max").write_text(limit + "\n")
+    monkeypatch.setattr(_gs, "_OWN_CGROUP", str(tmp_path / "own"))
+    monkeypatch.setattr(_gs, "_CGROUPS", str(tmp_path / "groups"))
+    monkeypatch.setattr(os, "sched_getaffinity", lambda pid: range(24), raising=False)  # macOS has none
+    monkeypatch.delenv("AURYN_SCIP_GO_CONCURRENCY", raising=False)
+    assert _gs._processors() == _gs._scip_concurrency() == expected
+    shares = _gs._processor_shares({"a": 1, "b": 1, "c": 1}, min(3, expected))
+    assert all(share is None or share <= expected for share in shares.values())
+
+
 def test_deep_resolve_modules_skips_a_module_that_fails_to_index(monkeypatch):
     mods = [_Mod("svca"), _Mod("svcb")]
     locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svca.fn.hA", "hA", "svca/a.go")]
 
-    def fake_run(root, containment_root=None, patterns=()):
+    def fake_run(root, containment_root=None, patterns=(), processors=None):
         if root.endswith("svcb"):
             raise scip_go.ScipGoUnavailable("svcb won't load")
         return b"ok"
@@ -614,7 +707,7 @@ def test_deep_resolve_modules_skips_a_module_that_fails_to_index(monkeypatch):
 
     # but if EVERY module fails, return None (full fast fallback)
     monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip",
-                        lambda root, containment_root=None, patterns=(): (_ for _ in ()).throw(scip_go.ScipGoUnavailable("x")))
+                        lambda root, containment_root=None, patterns=(), processors=None: (_ for _ in ()).throw(scip_go.ScipGoUnavailable("x")))
     assert _gs._deep_resolve_modules("/repo", mods, locs) is None
 
 
@@ -625,7 +718,7 @@ def test_cross_module_fast_edge_is_retained(monkeypatch):
     mods = [_Mod("svca"), _Mod("svcb")]
     locs = [_loc("svca.fn.A", "A", "svca/a.go"), _loc("svcb.fn.Bar", "Bar", "svcb/b.go")]
 
-    def fake_run(root, containment_root=None, patterns=()):
+    def fake_run(root, containment_root=None, patterns=(), processors=None):
         return b"ok"
 
     def fake_resolve(scip_bytes, locations, require_call_site=True, path_prefix="", emit_implements=False):
@@ -752,6 +845,25 @@ def test_run_scip_forces_vendor_mode_only_when_indexing_deps(monkeypatch):
     monkeypatch.setenv("GOFLAGS", "-tags=integration -mod=mod")
     scip_go.run_scip("/repo/mod", patterns=("x/y/...",))
     assert captured["env"]["GOFLAGS"] == "-tags=integration -mod=vendor"
+
+
+def test_run_scip_hands_its_share_of_the_processors_to_go(monkeypatch):
+    from auryn.core import scip_runner
+
+    monkeypatch.delenv("GOMAXPROCS", raising=False)
+    monkeypatch.setenv("GOFLAGS", "-p=2")
+    env = {}
+    monkeypatch.setattr(scip_go, "_tool_command", lambda: ["scip-go"])
+    monkeypatch.setattr(scip_runner, "is_inside", lambda *a, **k: False)
+    monkeypatch.setattr(scip_runner, "run_indexer", lambda argv, **kw: env.clear() or env.update(kw["env"]) or b"idx")
+
+    scip_go.run_scip("/repo/mod", processors=3)
+    assert env["GOMAXPROCS"] == "3"
+    scip_go.run_scip("/repo/mod")  # no share (a single module): Go's own default
+    assert "GOMAXPROCS" not in env
+    monkeypatch.setenv("GOMAXPROCS", "5")
+    scip_go.run_scip("/repo/mod", processors=3)
+    assert env["GOMAXPROCS"] == "5" and env["GOFLAGS"] == "-p=2"  # the user's own settings stay
 
 
 _IFACE_IMPL_SRC = b"""package app
@@ -896,7 +1008,7 @@ def _app_index():
 
 def _per_module(monkeypatch, by_root):
     monkeypatch.setattr("auryn.ingestors.go.scip_go.run_scip",
-                        lambda root, containment_root=None, patterns=(): by_root[os.path.basename(root)])
+                        lambda root, containment_root=None, patterns=(), processors=None: by_root[os.path.basename(root)])
 
 
 def test_unversioned_symbol_drops_only_the_version():
@@ -1023,7 +1135,7 @@ def test_an_unresolved_cross_module_call_keeps_its_fast_edge_beside_a_resolved_o
                                       _occ_at(_C_GET, _CALLER_SRC, 9, "Get")])
     b_idx = _scip_index("get.go", [_occ_at(_B_GET, _GET_SRC % b"b", 2, "Get", is_def=True)])
 
-    def fake_run(root, containment_root=None, patterns=()):
+    def fake_run(root, containment_root=None, patterns=(), processors=None):
         if os.path.basename(root) == "c":
             raise scip_go.ScipGoUnavailable("c won't load")
         return {"app": app_idx, "b": b_idx}[os.path.basename(root)]
@@ -1077,7 +1189,7 @@ def test_a_kept_fast_edge_that_deep_also_wrote_is_emitted_once(graph, monkeypatc
                                       _occ_at(_C_GET, _CALLER_SRC, 9, "Get")])
     b_idx = _scip_index("get.go", [_occ_at(_B_GET, _GET_SRC % b"b", 2, "Get", is_def=True)])
 
-    def fake_run(root, containment_root=None, patterns=()):
+    def fake_run(root, containment_root=None, patterns=(), processors=None):
         if os.path.basename(root) == "c":
             raise scip_go.ScipGoUnavailable("c won't load")
         return {"app": app_idx, "b": b_idx}[os.path.basename(root)]

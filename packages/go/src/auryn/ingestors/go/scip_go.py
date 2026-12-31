@@ -51,7 +51,8 @@ def ensure_tool() -> None:
     _tool_command()
 
 
-def run_scip(root: str, containment_root: str | None = None, patterns: "tuple[str, ...]" = ()) -> bytes:
+def run_scip(root: str, containment_root: str | None = None, patterns: "tuple[str, ...]" = (),
+             processors: int | None = None) -> bytes:
     """Run `scip-go index` over the module at `root` and return the raw `index.scip` bytes. Raises
     ScipGoUnavailable on any failure (tool missing, timeout, no output) so the caller can fall back to the
     fast pass. `root` must be a Go module directory (a go.mod) on disk.
@@ -69,6 +70,10 @@ def run_scip(root: str, containment_root: str | None = None, patterns: "tuple[st
     binary planted at the repo root or in a sibling module is still rejected when indexing one module --
     without it, narrowing the check to `root` would re-admit repo-supplied tools (CodeRabbit/Copilot #895).
 
+    `processors` = how many processors scip-go, and the `go list` it starts, may use; the default leaves the
+    choice to Go. `go list` runs one compiler per processor, so this limits the memory as well. The user's own
+    `GOMAXPROCS` wins, and so does a `-p` in their `GOFLAGS`: Go takes the number of compilers from there.
+
     `--module-root=root -o <tmp>` keeps the output out of the indexed tree (scip-go writes no stray files,
     unlike scip-typescript); `-q` keeps stdout clean. scip-go's exit code is lenient (it emits a partial
     index even when some packages don't type-check), so success is gated on a non-empty index file
@@ -83,6 +88,8 @@ def run_scip(root: str, containment_root: str | None = None, patterns: "tuple[st
         raise ScipGoUnavailable(f"refusing to run scip-go from inside the indexed tree: {cmd[0]}")
     env = {**os.environ}
     env.setdefault("GOTOOLCHAIN", "auto")
+    if processors:
+        env.setdefault("GOMAXPROCS", str(processors))
     with tempfile.TemporaryDirectory() as tmp:
         out_path = os.path.join(tmp, "index.scip")
         argv = [*cmd, "index", "-q", f"--module-root={root}", "-o", out_path]
