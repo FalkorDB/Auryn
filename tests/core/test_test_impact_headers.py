@@ -246,6 +246,9 @@ def test_what_counts_as_a_change_to_a_header_evaluated_at_import(tmp_path, old, 
 
 
 HINTS = """import ast
+import functools
+from contextlib import contextmanager
+from registry import register
 from typing import Callable, Optional
 from other import WriteBack
 
@@ -288,6 +291,26 @@ def test_a_new_functions_hints_count_unless_they_can_do_nothing(tmp_path, header
     at = HINTS.count("\n") + 1
     got = test_impact._definition_change("m.py", [(at, at + 3)], str(tmp_path / "with"), str(tmp_path / "without"))
     assert got == (at if counts else None)
+
+
+@pytest.mark.parametrize("decorator, header, counts", [
+    ("contextmanager", "line: Line, n: ast.AST", False),       # the standard library's, wrapping it only
+    ("functools.lru_cache(maxsize=8)", "x=None", False),
+    ("staticmethod", "", False),
+    ("contextmanager", "x: Lien", True),
+    ("functools.lru_cache(maxsize=size())", "x", True),
+    ("functools.singledispatch", "x", True),
+    ("register", "x", True),
+    ("cache", "x", True),                                      # not the one of functools: nothing binds it
+])
+def test_so_do_those_of_one_a_plain_decorator_wraps(tmp_path, decorator, header, counts):
+    for side, content in (("without", HINTS), ("with", f"{HINTS}@{decorator}\ndef f({header}):\n    return 1\n")):
+        (tmp_path / side).mkdir()
+        (tmp_path / side / "m.py").write_text(content)
+    at = HINTS.count("\n") + 1
+    new = test_impact._definition_change("m.py", [(at, at + 3)], str(tmp_path / "with"), str(tmp_path / "without"))
+    deleted = test_impact._definition_change("m.py", [(at - 1, at - 1)], str(tmp_path / "without"), str(tmp_path / "with"))
+    assert (new, deleted) == ((at, at - 1) if counts else (None, None))
 
 
 @pytest.mark.parametrize("header, counts", [("line: Line, n: ast.AST", False), ("x=print()", True)])

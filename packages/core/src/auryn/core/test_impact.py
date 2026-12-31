@@ -4369,19 +4369,24 @@ def _python_definitions(text: str | None) -> dict[str, list[tuple[tuple, list[in
     return out
 
 
+# the standard library's decorators that only wrap the function they are given: they register nothing and don't
+# read its signature
+_PLAIN_DECORATORS = {"staticmethod", "classmethod", "property", "contextlib.contextmanager", "contextlib.asynccontextmanager",
+                     "functools.lru_cache", "functools.cache", "functools.cached_property"}
+
+
 def _evaluates_harmlessly(what: tuple, line: int, text: str, old: dict) -> bool:
-    """Whether the defaults and annotations (`what`, of _python_definitions) of an undecorated function, new
-    or deleted, at `line` of `text` can neither fail nor reach other code: names bound above it, and of the rest (an attribute, a
+    """Whether the defaults and annotations (`what`, of _python_definitions) of a function, new or deleted, under
+    no decorator but _PLAIN_DECORATORS, at `line` of `text` can neither fail nor reach other code: names bound above it, and of the rest (an attribute, a
     generic of a class, a `|`) only what headers of the file evaluated before the change (`old`)."""
     import ast
     import builtins
 
-    if any(role not in ("default", "annotation", "returns") for role, _ in what):
-        return False
-    bound, classes = set(), set()
+    bound, classes, full = set(), set(), {}  # full: an imported name -> what it is, dotted
     for n in ast.parse(text).body:
         if isinstance(n, (ast.Import, ast.ImportFrom)) and n.lineno < line:
             bound |= {(a.asname or a.name).split(".")[0] for a in n.names}
+            full |= {a.asname or a.name: f"{n.module}.{a.name}" if isinstance(n, ast.ImportFrom) else a.name for a in n.names}
         elif isinstance(n, ast.ClassDef) and n.end_lineno < line:
             bound.add(n.name)
             if not n.keywords and not n.decorator_list:
@@ -4415,7 +4420,27 @@ def _evaluates_harmlessly(what: tuple, line: int, text: str, old: dict) -> bool:
         if isinstance(e, ast.BinOp) and isinstance(e.op, ast.BitOr):
             return all(harmless(x) and joins(x) for x in (e.left, e.right)) and ast.unparse(e) != "None | None"
         return isinstance(e, (ast.Attribute, ast.Subscript)) and ast.unparse(e) in known
-    trees = [ast.parse(e, mode="eval").body for _, e in what]
+
+    def plain(e) -> bool:  # `@lru_cache(maxsize=8)` too
+        if isinstance(e, ast.Call):
+            if any(not isinstance(a, ast.Constant) for a in (*e.args, *(k.value for k in e.keywords))):
+                return False
+            e = e.func
+        module, _, name = ast.unparse(e).rpartition(".")
+        named = f"{full.get(module, module)}.{name}" if module else full.get(name, name if name not in bound else "")
+        return named in _PLAIN_DECORATORS
+
+    trees = []
+    for role, e in what:
+        if role == "decorator":
+            if not plain(ast.parse(e, mode="eval").body):
+                return False
+        elif role == "signature":
+            a = ast.parse(f"def f({e}): pass").body[0].args
+            params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
+            trees += [d for d in (*a.defaults, *a.kw_defaults, *(p.annotation for p in params if p)) if d is not None]
+        else:
+            trees.append(ast.parse(e, mode="eval").body)
     named = {n.id for t in trees for n in ast.walk(t) if isinstance(n, ast.Name)}
     return named <= (types | bound) - deleted and not any(isinstance(n, ast.Call) for t in trees for n in ast.walk(t)) \
         and all(map(harmless, trees))
