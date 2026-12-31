@@ -4051,7 +4051,7 @@ _STD_ROOTS = {"os", "shutil", "sys", "re", "posixpath", "ntpath", "platform", "i
 _PROBE_COMMANDS = {("rustup", "which"): (True, set()), ("go", "env"): (True, {"-json"}), ("go", "version"): (False, set()),
                    ("git", "--version"): (False, set()), ("uname",): (False, {"-s", "-m", "-r", "-a", "-p", "-n"}),
                    ("which",): (True, set()), ("xcrun", "--find"): (True, set()), ("xcode-select", "-p"): (False, set())}
-_VERSION_FLAGS = {"--version", "-version", "-V", "--help", "-h"}
+_VERSION_FLAGS = {"--version", "-version", "-V", "--help"}  # (not `-h`: an option to bash)
 # what a probe's subprocess call may pass: no `executable`, `preexec_fn`, `shell`, `input`, ...
 _PROBE_KEYWORDS = {"capture_output", "text", "universal_newlines", "encoding", "errors", "timeout", "check", "cwd",
                    "env", "stdout", "stderr", "stdin", "shell"}
@@ -4060,6 +4060,22 @@ _READ_METHODS = {"strip", "lstrip", "rstrip", "split", "rsplit", "join", "starts
                  "items", "copy", "count", "index", "find", "rfind", "casefold", "removeprefix", "removesuffix",
                  "isdigit", "isidentifier", "encode", "decode", "match", "search", "fullmatch", "group", "groups"}
 _FRESH_CALLS = {"list", "dict", "set", "tuple", "frozenset", "sorted", "str"}
+
+
+def _plain_binding(st) -> set[str]:
+    """The names a top-level `NAME = value` (or annotated) binds, with the names whose values it may
+    share (`ALIAS = HINTS`: what changes one, readers of the other see); empty when it is anything else
+    -- a value computed by a call, an augmented assignment, an attribute or subscript target."""
+    import ast
+
+    if not isinstance(st, (ast.Assign, ast.AnnAssign)):
+        return set()
+    targets = st.targets if isinstance(st, ast.Assign) else [st.target]
+    if not all(isinstance(t, ast.Name) for t in targets) or any(
+            isinstance(x, (ast.Call, ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr)) for x in ast.walk(st)):
+        return set()
+    shared = {x.id for x in ast.walk(st.value) if isinstance(x, ast.Name)} if st.value is not None else set()
+    return {t.id for t in targets} | shared
 
 
 def _std_roots(tree) -> set[str]:
@@ -4096,6 +4112,10 @@ def _std_roots(tree) -> set[str]:
             if isinstance(x, ast.Name):
                 other.add(x.id)  # (`os.access = os.rename`: patched, no longer the library)
                 reached.add(x.id)
+        elif isinstance(n, ast.Call) and n.args and isinstance(n.args[0], ast.Constant) \
+                and isinstance(n.args[0].value, str) and (n.func.attr if isinstance(n.func, ast.Attribute) else
+                                                          getattr(n.func, "id", "")) in ("patch", "setattr", "delattr"):
+            other.add(n.args[0].value.split(".")[0])  # (`mock.patch("os.access", writer).start()`)
         elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
             other.add(n.name)
         elif isinstance(n, ast.MatchMapping) and n.rest:
@@ -7163,17 +7183,39 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 names |= {(a.asname or a.name).split(".")[0] for a in st.names}
                 if any(a.name == "*" for a in st.names):
                     return list(file_spans)
-            elif isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and all(
-                    isinstance(t, ast.Name) for t in (st.targets if isinstance(st, ast.Assign) else [st.target])) \
-                    and not any(isinstance(x, (ast.Call, ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr))
-                                for x in ast.walk(st)):
-                # (a value computed by calls may change what else it touches: `X = HINTS.append(...)`)
-                names |= {t.id for t in (st.targets if isinstance(st, ast.Assign) else [st.target])}
+            elif bound := _plain_binding(st):
+                # (not a value computed by calls, which may change what else it touches: `X = HINTS.append(...)`;
+                # nor an augmented one, which may change a value another name holds: `ALIAS += [...]`)
+                names |= bound
             elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 headers.add((st.name, st.lineno))
                 names.add(st.name)  # (what calls it, or reads it, sees the new header)
             else:  # (a class body -- its methods read what it binds through `self` --, a call run at load)
                 return list(file_spans)
+        # what the old side bound there and binds no more, or bound to something else (`HINT = os.sep`
+        # renamed `HINT_TEXT = os.sep`: what still reads `HINT` fails), by the same rules
+        old_text = _read(old_root, path) if old_root is not None else None
+        if old_text is not None:
+            try:
+                old_tree = ast.parse(old_text)
+            except (SyntaxError, ValueError):
+                return list(file_spans)
+            kept = {ast.dump(st) for st in lay.tree.body}
+            defined = {st.name for st in lay.tree.body if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            for st in old_tree.body:
+                if ast.dump(st) in kept:
+                    continue
+                if isinstance(st, (ast.Import, ast.ImportFrom)):
+                    names |= {(a.asname or a.name).split(".")[0] for a in st.names}
+                    if any(a.name == "*" for a in st.names):
+                        return list(file_spans)
+                elif bound := _plain_binding(st):
+                    names |= bound
+                elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if st.name not in defined:
+                        names.add(st.name)  # (gone: what reads it fails; changed: the new side's rules)
+                else:  # (a call run at load that runs no more: `UNUSED = HINTS.append(...)` taken out)
+                    return list(file_spans)
         # what else may pass those names on: module-level code reading them (`ALIAS = HINT`, a default),
         # or the namespace reached as a whole (`globals()["HINT"]`)
         in_body = {id(x) for n in ast.walk(lay.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))

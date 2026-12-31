@@ -679,7 +679,8 @@ def test_what_a_probe_may_run():
                 "subprocess.run(['go', 'env', 'GOPATH'], executable='/usr/bin/touch', capture_output=True)",
                 "subprocess.run([*cmd, '--version'], capture_output=True, preexec_fn=writer)",
                 "subprocess.run([*cmd, extra, '--version'], capture_output=True)",     # more than one program word
-                "subprocess.run([*a.b, '--version'], capture_output=True)"):
+                "subprocess.run([*a.b, '--version'], capture_output=True)",
+                "subprocess.run(['bash', '-h'], capture_output=True)"):                  # an option to bash, not help
         assert not test_impact._probe_run(call(src), {"subprocess"}), src
     assert test_impact._std_roots(ast.parse("import os\nimport shutil\nshutil = 1\nimport sys as s\n")) == {"os"}
     for text in ("import os\nfrom compat import *\n", "import os\nos.access = os.rename\n",
@@ -693,6 +694,10 @@ def test_what_a_probe_may_run():
                  "import os\ndef f():\n    from os import path\n    path.isfile = print\n"):
         assert test_impact._std_roots(ast.parse(text)) == set(), text
     assert test_impact._std_roots(ast.parse("import os\nfrom os import path\npath.exists('x')\n")) == {"os"}
+    for text in ("import os\nfrom unittest import mock\nmock.patch('os.access', os.rename).start()\n",
+                 "import os\nfrom unittest.mock import patch\npatch('os.path.exists', print).start()\n",
+                 "import os\ndef test(monkeypatch):\n    monkeypatch.setattr('os.access', print)\n"):
+        assert test_impact._std_roots(ast.parse(text)) == set(), text
 
     def fn(body, head="import os\nimport platform\nimport importlib.util\n"):
         tree = ast.parse(head + "def f(p):\n" + textwrap.indent(body, "    "))
@@ -721,7 +726,9 @@ def test_a_load_time_change_selects_the_tests_that_ran_its_readers_at_import(sel
 @pytest.mark.parametrize("change", [
     ('HINT = "a"\n', 'HINT = "a ".strip()\n'),                    # passed on at load: `ALIAS = HINT`, which find() reads
     ('HINTS = ["a"]\n', 'HINTS = ["a"]\nUNUSED = HINTS.append("b")\n'),  # a call at load changing what first() reads
-], ids=["passed-on", "changed-by-a-call"])
+    ('HINTS = ["a"]\n', 'HINTS = ["a"]\nMORE = HINTS\nMORE += ["b"]\n'),  # changed through another name
+    ('ALIAS = HINT\n', 'ALIAS_TEXT = HINT\n'),                  # renamed: find() still reads the old name
+], ids=["passed-on", "changed-by-a-call", "changed-through-an-alias", "renamed"])
 def test_a_load_time_change_passed_on_reaches_every_function_that_may_read_it(selection_for, change):
     """test_alias.py computed VALUE from find() and first() as it loaded (no coverage holds that run):
     a change neither function names, but that reaches what they read, selects it too."""
