@@ -419,9 +419,6 @@ class StaticSkips:
         # (project, container, name) -> bases [(name, scopes)], {method: declaration}
         self.types: dict[tuple[str, str, str], tuple[list[tuple[str, list[list[str]] | None]], dict[str, _Decl]]] = {}
         self.type_skips: dict[tuple[str, str, str], set[str]] = {}
-        # (type, base name): bases written only on a part inside `#if` (compiled or not): no class skip
-        self.region_bases: set[tuple[tuple[str, str, str], str]] = set()
-        self.sure_bases: set[tuple[tuple[str, str, str], str]] = set()
         self.by_name: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
         self.by_file: dict[tuple[str, tuple[str, ...]], tuple[str, str, str]] = {}  # (path, nesting) -> type
         files = []
@@ -507,9 +504,9 @@ class StaticSkips:
             in_region = any(a < m.start(2) < b for a, b in regions)
             has_directive = "#" in code[start + 1:m.start(2)]
             skips = set() if (in_region or has_directive) else _type_skip_reasons(_attributes(m.group(1)), strings)
-            spans.append((o, close.get(o, len(code)), m.group(2), [b for b in bases if b], skips, in_region))
+            spans.append((o, close.get(o, len(code)), m.group(2), [b for b in bases if b], skips))
         owners = []
-        for o, c, name, bases, skips, in_region in spans:
+        for o, c, name, bases, skips in spans:
             nesting = tuple(x[2] for x in spans if x[0] < o < x[1])
             ns, steps = lookup(o, nesting)
             key = (project, ".".join(filter(None, [ns, *nesting])), name)
@@ -520,10 +517,6 @@ class StaticSkips:
             got = self.types.setdefault(key, ([], {}))
             for written in bases:
                 qualifier, _, simple = written.rpartition(".")
-                if in_region:
-                    self.region_bases.add((key, simple))
-                else:
-                    self.sure_bases.add((key, simple))
                 if (qualifier.split(".")[0] if qualifier else simple) in aliases:  # `using Base = X.Base;`
                     got[0].append((simple, None))  # not resolved: unknown
                     continue
@@ -584,21 +577,6 @@ class StaticSkips:
                 found += got[0]
         return found
 
-    def _class_skips(self, key: tuple[str, str, str], seen: set[tuple[str, str, str]]) -> set[str]:
-        """Static skip reasons declared on `key` or a base it surely extends: a base written only
-        inside `#if` adds none, and one bound to several types adds only the reasons all declare."""
-        if key in seen:
-            return set()
-        seen.add(key)
-        reasons = set(self.type_skips.get(key, ()))
-        for simple, where in self.types[key][0]:
-            if where is None or ((key, simple) in self.region_bases and (key, simple) not in self.sure_bases):
-                continue
-            alternatives = [self._class_skips(base, set(seen)) for base in self._bind(key[0], simple, where)]
-            if alternatives:
-                reasons.update(set.intersection(*alternatives))
-        return reasons
-
     def excused(self, runner_id: str, outcomes: "Outcomes") -> set[str]:
         """The methods of the class `runner_id` names (`path/File.cs::Outer::Inner`) whose every case
         `outcomes` skipped is a static skip of that method, with the reason it reported."""
@@ -606,7 +584,8 @@ class StaticSkips:
         key = self.by_file.get((path, tuple(rest.split("::"))))
         if key is None:
             return set()
-        class_skips = self._class_skips(key, set())
+        # a class's own [Ignore], in any partial part: NUnit's and MSTest's aren't inherited
+        class_skips = self.type_skips.get(key, set())
         out = set()
         for method, reasons in outcomes.reasons.items():
             decls = self._declarations(key, method, set())
