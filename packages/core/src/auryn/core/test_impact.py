@@ -5176,6 +5176,8 @@ def code_changes(diff_text: str, read_old, read_new,
         if new_path.endswith(".go") and any(_GO_DIRECTIVE.match(t) for t in removed + added):
             keep.setdefault(new_path, []).append(BUILD_CONSTRAINTS)
 
+    header: tuple[str, str] | None = None  # the last `diff --git a/x b/y`'s paths
+    created_or_gone: dict[str, bool] = {}  # a file a header says was added (True) or deleted (False)
     for line in diff_text.splitlines():
         # a hunk's own lines first, by its line counts: a removed `-- x` (SQL, Lua) reads `--- x`
         if hunk is not None and line[:1] == "-" and hunk[6] < hunk[5]:
@@ -5189,6 +5191,13 @@ def code_changes(diff_text: str, read_old, read_new,
         elif hunk is not None and line[:1] == " " and hunk[6] < hunk[5] and hunk[7] < hunk[2]:
             hunk[6] += 1  # a context line (a diff without -U0)
             hunk[7] += 1
+        elif line.startswith("diff --git "):
+            flush(); hunk = None
+            # (a path git C-quotes, `"a/caf\\303\\251/__init__.py"`, decoded as the `---` ones are)
+            m = re.match(r'diff --git ("(?:[^"\\]|\\.)*"|a/.*) ("(?:[^"\\]|\\.)*"|b/.*)$', line)
+            header = (diff_header_path(m[1]), diff_header_path(m[2])) if m else None
+        elif header and hunk is None and line.startswith(("new file mode", "deleted file mode")):
+            created_or_gone[header[1] if line.startswith("new") else header[0]] = line.startswith("new")
         elif line.startswith("--- "):
             flush(); hunk = None
             old_path = diff_header_path(line[4:])
@@ -5206,6 +5215,11 @@ def code_changes(diff_text: str, read_old, read_new,
     flush()
     for path in deleted:
         keep.setdefault(path, []).append(_FULL_SPAN)
+    # an `__init__.py` added or deleted changes what its folder is (a package, or a folder pytest puts on
+    # the import path), even empty -- a diff with no hunk for it
+    for path, new in created_or_gone.items():
+        if posixpath.basename(path) == "__init__.py" and path not in keep:
+            keep[path] = [(1, 1) if new else _FULL_SPAN]
     return keep
 
 
@@ -5928,6 +5942,431 @@ def _same_toml(a, b) -> bool:
         elif x != y and not (isinstance(x, float) and x != x and y != y):  # (nan: not equal to itself)
             return False
     return True
+
+
+# A Python file a framework or the interpreter loads by its name or place, not by an import a graph
+# sees: a new one keeps the folder fallback (`_new_module_scope`). The interpreter's and pytest's own
+# (`__init__.py` changes what a package is, `__main__.py` runs as `python -m`, a conftest is loaded for
+# every test below it), a project's entry scripts, and the modules Django and Celery discover in
+# each installed app (`models.py`, `admin.py`, `tasks.py`...) and its migrations, commands and tags.
+_LOADED_BY_PLACE = frozenset({"__init__.py", "__main__.py", "conftest.py", "manage.py", "wsgi.py", "asgi.py",
+                              "models.py", "admin.py", "apps.py", "signals.py", "receivers.py", "tasks.py",
+                              "checks.py", "urls.py", "settings.py"})
+_LOADED_BY_PLACE_DIRS = frozenset({"migrations", "versions", "alembic", "management", "commands", "templatetags",
+                                   "fixtures", "site-packages"})
+# A module that may load others by name: its users may load a new file of its folder too
+_LOADS_BY_NAME = re.compile(r"\b(?:import_module|__import__|iter_modules|walk_packages|entry_points|load_module"
+                            r"|spec_from_file_location|exec_module|run_path|run_module|autodiscover\w*|listdir"
+                            r"|scandir|iterdir|glob|find_spec)\b|__path__")
+# ...of them, those that go through a folder's modules (not one named module: a package's own name
+# loads its `__init__.py`, not a new module beside it)
+_LOADS_A_FOLDER = re.compile(r"\b(?:iter_modules|walk_packages|autodiscover\w*|listdir|scandir|iterdir|r?glob|walk)\b|__path__")
+# A call through a module that changes the process's state, whatever module it is (the standard
+# library's included): `os.umask`, `os.chdir`, `signal.signal`, `logging.basicConfig`, `random.seed`,
+# `sys.setrecursionlimit`, `atexit.register`, `codecs.register`, `importlib.import_module`...
+_PROCESS_STATE_CALL = re.compile(r"(?:set\w*|install\w*|register\w*|enable|disable|seed|putenv|unsetenv|chdir|umask"
+                                 r"|signal|basicConfig|dictConfig|fileConfig|tzset|captureWarnings|freeze|import_module"
+                                 r"|reload|simplefilter|filterwarnings|add_\w+|start|patch|addaudithook)$")
+# How a module names its own folder (`select_tests`' folder loaders)
+_OWN_FOLDER = re.compile(r"__path__|(?<![\"'.\w])(?:__package__|__name__\s*[+,])"
+                         r"|Path\(\s*__file__\s*\)(?:\.\w+\(\))*\.(?:parent\b|parents\[\s*0\s*\])|dirname\(\s*(?:[\w.]+\(\s*)*__file__")
+# Standard-library modules whose calls compute and return (no process state of theirs to change), and
+# the method names that only read: any other call through the standard library may change the
+# process (`gettext.textdomain`, `locale.setlocale`, `threading.excepthook = ...`)
+_PURE_STDLIB = frozenset({
+    "abc", "array", "base64", "binascii", "bisect", "cmath", "collections", "contextlib", "copy", "dataclasses",
+    "datetime", "decimal", "difflib", "enum", "fnmatch", "fractions", "functools", "hashlib", "heapq", "html",
+    "ipaddress", "itertools", "json", "keyword", "math", "ntpath", "numbers", "operator", "os.path", "pathlib",
+    "posixpath", "re", "shlex", "statistics", "string", "struct", "textwrap", "types", "typing", "unicodedata",
+    "urllib.parse", "uuid", "weakref"})
+_WRITE_CALL = re.compile(r"write\w*|mkdir|makedirs|touch|unlink|remove\w*|rename\w*|rmdir|rmtree|chmod|lchmod|chown"
+                         r"|symlink\w*|hardlink\w*|link\w*|open|dump|copy\w*|move|truncate|replace")
+_READ_CALL = re.compile(r"(?:get|is|has|find)\w*|startswith|endswith|join|split\w*|r?partition|format|lower|upper"
+                        r"|[lr]?strip|replace|encode|decode|keys|values|items|count|index|exists|resolve|absolute"
+                        r"|abspath|realpath|dirname|basename|expanduser|cwd|home|read_text|read_bytes|compile")
+# A file naming the current folder (run from the root: `Path(".")`, `os.getcwd()`, `Path.cwd()`), and a
+# walk going down from it in one statement (`Path.cwd().rglob(...)`, `os.walk(os.getcwd())`)
+_CWD = re.compile(r"\bgetcwd\(|\.cwd\(|Path\(\s*(?:[\"']\.?[\"'])?\s*\)")
+_WALKS_CWD = re.compile(r"(?:\bgetcwd\(\s*\)|\.cwd\(\s*\)|Path\(\s*(?:[\"']\.?[\"'])?\s*\))[^\n]*?\b(?:rglob|walk|glob)\b"
+                        r"|\b(?:walk|rglob|glob)\([^\n]*?(?:getcwd\(|\.cwd\()")
+# A discovery that goes down the folders below the one it lists (`walk_packages`, `rglob`, `os.walk`, `**`)
+_DISCOVERS_BELOW = re.compile(r"\b(?:walk_packages|rglob|walk|autodiscover\w*)\b|[\"'][^\"'\n]*\*\*")
+# ...and what imports what it finds (a glob alone may only read the files: a corpus, a linter)
+_IMPORTS_BY_NAME = re.compile(r"\b(?:import_module|__import__|load_module|spec_from_file_location|exec_module|run_path"
+                              r"|run_module|autodiscover\w*|walk_packages|entry_points)\b")
+
+
+# Methods that change the object they're called on: a call to one at import changes shared state
+_MUTATORS = frozenset({"append", "extend", "insert", "update", "setdefault", "add", "pop", "popitem", "remove",
+                       "discard", "clear", "register", "connect", "subscribe", "install", "patch", "setattr",
+                       "delattr", "filterwarnings", "simplefilter", "basicConfig", "seed", "setdefaulttimeout",
+                       "setrecursionlimit", "chdir", "putenv", "unsetenv", "addHandler", "setLevel", "set_start_method"})
+_GLOBAL_EFFECT_CALLS = frozenset({"setattr", "delattr", "exec", "eval", "compile", "__import__", "globals", "vars",
+                                  "breakpoint", "input", "print", "open"})
+
+
+def _import_effects(text: str | None) -> str:
+    """What a Python module's code does as it is imported, beyond defining its own names: "global" when
+    it may change shared state (a call whose value is dropped, an assignment to another object's
+    attribute or item, a mutating method -- `sys.path.insert`, `REGISTRY[k] = f`, `warnings.filterwarnings`),
+    "calls" when it calls code outside the standard library and builtins (a decorator such as
+    `@register`, a base class whose `__init_subclass__` may record it, `make()`), else "none" (imports,
+    functions and classes, constants built by builtins and the standard library). A file that doesn't
+    parse is "none": it fails wherever it is loaded, as its loader's tests see."""
+    import ast
+    import builtins
+    import sys
+
+    try:
+        tree = ast.parse(text or "")
+    except (SyntaxError, ValueError):
+        return "none"
+    stdlib = set(sys.stdlib_module_names) | {"__future__"}
+    safe = {n for n in dir(builtins) if not n.startswith("_")} - _GLOBAL_EFFECT_CALLS
+    origin: dict[str, str] = {}  # a name bound to the standard library -> what it names (`osp` -> `os.path`)
+    project_names: set[str] = set()  # names bound to anything else imported
+    for node in ast.walk(tree):  # names bound to the standard library, wherever they're imported
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                if a.name.split(".")[0] in stdlib:
+                    origin[a.asname or a.name.split(".")[0]] = a.name if a.asname else a.name.split(".")[0]
+                else:
+                    project_names.add((a.asname or a.name).split(".")[0])
+        elif isinstance(node, ast.ImportFrom) and not node.level and (node.module or "").split(".")[0] in stdlib:
+            origin.update({a.asname or a.name: f"{node.module}.{a.name}" for a in node.names})
+        elif isinstance(node, ast.ImportFrom):
+            project_names |= {a.asname or a.name for a in node.names}
+    safe |= set(origin)
+    # ...but not a name the module binds to anything else (`from pkg import register as list`, `def open`)
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            safe -= {(a.asname or a.name).split(".")[0] for a in node.names if a.name.split(".")[0] not in stdlib}
+        elif isinstance(node, ast.ImportFrom) and (node.level or (node.module or "").split(".")[0] not in stdlib):
+            safe -= {a.asname or a.name for a in node.names}
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            safe.discard(node.name)
+        elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
+            safe.discard(node.id)
+    bound: dict[str, int] = defaultdict(int)  # how many times the module binds each name in its own scope
+    pending = list(tree.body)
+    while pending:
+        n = pending.pop()
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            bound[n.name] += 1
+            pending += [*n.decorator_list, *getattr(n, "bases", ())]  # (not its body: another scope)
+            continue
+        if isinstance(n, ast.Lambda):
+            continue
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            bound[n.id] += 1
+        elif isinstance(n, (ast.Import, ast.ImportFrom)):
+            for a in n.names:
+                bound[(a.asname or a.name).split(".")[0]] += 1
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            for name in n.names:
+                bound[name] += 2  # (bound from inside a function too)
+        pending.extend(ast.iter_child_nodes(n))
+    # (a function or class of its own: what it does, unless the name is bound to something else too)
+    local_functions = {n.name: n for n in tree.body
+                       if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and bound[n.name] == 1}
+    local_classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef) and bound[n.name] == 1}
+    own_object: set[str] = set()  # (`self` in a constructor of its own run as it loads: a new object)
+    entered: set[str] = set()
+    reading_nested: list[bool] = []
+    # (what building one runs: its constructors, and the attribute hooks they go through)
+    constructing = {"__new__", "__init__", "__post_init__", "__setattr__", "__getattribute__", "__getattr__", "__delattr__"}
+    # a class of its own whose instances run only generated code (no `__init__`, `__post_init__`,
+    # `__new__`... of its own; its bases and decorators the standard library's): building one at
+    # import (`TOOLS = (Tool("go"), ...)`) calls nothing of the project's
+    hooks = {"__init__", "__new__", "__post_init__", "__init_subclass__", "__set_name__", "__call__",
+             "__setattr__", "__getattr__", "__getattribute__", "__hash__", "__eq__", "__class_getitem__"}
+
+    def root_of(e) -> str | None:
+        while isinstance(e, (ast.Attribute, ast.Call, ast.Subscript)):
+            e = e.func if isinstance(e, ast.Call) else e.value
+        return e.id if isinstance(e, ast.Name) else None
+
+    for node in tree.body:
+        if (isinstance(node, ast.ClassDef) and not node.keywords
+                and all(root_of(b) in safe for b in node.bases) and all(root_of(d) in safe for d in node.decorator_list)
+                and not any(isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name in hooks
+                            for m in node.body)
+                and not any(isinstance(m, ast.Assign) and any(isinstance(t, ast.Name) and t.id in hooks for t in m.targets)
+                            for m in node.body)):
+            safe.add(node.name)
+    effect = "none"
+
+    def root(e) -> str | None:
+        while isinstance(e, (ast.Attribute, ast.Call, ast.Subscript)):
+            e = e.func if isinstance(e, ast.Call) else e.value
+        return e.id if isinstance(e, ast.Name) else None
+
+    def expr(e) -> None:
+        """An expression evaluated at import: its calls (not inside a lambda, run later)."""
+        nonlocal effect
+        stack = [e] if e is not None else []
+        while stack:
+            n = stack.pop()
+            if isinstance(n, ast.Lambda):
+                stack += [*n.args.defaults, *[d for d in n.args.kw_defaults if d is not None]]
+                continue
+            if isinstance(n, ast.Call):
+                f = n.func
+                if isinstance(f, ast.Attribute) and f.attr in _MUTATORS:
+                    effect = "global"
+                elif isinstance(f, ast.Name) and f.id in _GLOBAL_EFFECT_CALLS:
+                    effect = "global"
+                elif isinstance(f, ast.Attribute) and _PROCESS_STATE_CALL.match(f.attr):
+                    effect = "global"  # (`os.umask(0)`, `signal.signal(...)`, `logging.basicConfig()`)
+                elif root(f) in origin and not pure(f):
+                    effect = "global"  # (a standard-library call not known only to compute)
+                elif isinstance(f, ast.Attribute) and root(f) in local_classes:
+                    method(root(f), f.attr)  # (a method of a class of its own: what it does)
+                elif isinstance(f, ast.Name) and f.id in local_functions:
+                    if f.id not in entered:  # a function of its own run as it loads: what that does
+                        entered.add(f.id)
+                        read_body(local_functions[f.id])
+                elif isinstance(f, ast.Name) and f.id in local_classes and f.id not in safe:
+                    # a class of its own built as it loads: its constructors run now (what they do), and
+                    # a base's of the project's
+                    if f.id not in entered:
+                        entered.add(f.id)
+                        for m in local_classes[f.id].body:
+                            if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name in constructing:
+                                read_body(m, method=True)
+                    if effect == "none":
+                        effect = "calls"
+                elif root(f) not in safe and effect == "none":
+                    effect = "calls"
+                # (a callback handed on may run now -- not one a plain class of its own only stores:
+                # `Tool("go", _has_go)` runs only generated code)
+                stored = isinstance(f, ast.Name) and f.id in local_classes and f.id in safe
+                for a in [] if stored else [*n.args, *[k.value for k in n.keywords]]:
+                    r = root(a) if isinstance(a, (ast.Name, ast.Attribute)) else None
+                    if isinstance(a, ast.Name) and a.id in local_functions and a.id not in entered:
+                        entered.add(a.id)
+                        read_body(local_functions[a.id])
+                    elif r in local_classes and isinstance(a, ast.Attribute):
+                        method(r, a.attr)
+                    elif r in project_names and effect == "none":
+                        effect = "calls"
+            elif isinstance(n, ast.NamedExpr):
+                pass
+            stack.extend(ast.iter_child_nodes(n))
+
+    def target(t) -> None:
+        nonlocal effect
+        if isinstance(t, (ast.Tuple, ast.List)):
+            for x in t.elts:
+                target(x)
+        elif isinstance(t, ast.Starred):
+            target(t.value)
+        elif isinstance(t, (ast.Attribute, ast.Subscript)) and isinstance(t.value, ast.Name) and t.value.id in own_object:
+            expr(t.value)  # (`self.x = ...` in a constructor of its own)
+        elif not isinstance(t, ast.Name):  # another object's attribute or item
+            effect = "global"
+
+    def method(cls: str, name: str) -> None:
+        """A method of a class of its own called as it loads (`Registry.add(x)`): its body; one it
+        doesn't define (inherited) is a call of code not read."""
+        nonlocal effect
+        defs = [m for m in ast.walk(local_classes[cls]) if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and m.name == name]
+        other = any((isinstance(m, ast.Name) and isinstance(m.ctx, ast.Store) and m.id == name)
+                    or (isinstance(m, (ast.Import, ast.ImportFrom))
+                        and any((a.asname or a.name).split(".")[0] == name for a in m.names))
+                    for m in ast.walk(local_classes[cls]))
+        if (not defs or other) and effect == "none":
+            effect = "calls"  # (inherited, or bound otherwise: code not read)
+        if f"{cls}.{name}" not in entered:
+            entered.add(f"{cls}.{name}")
+            for fn in defs:  # (each: an overload's stub, a conditional one -- whichever Python binds)
+                read_body(fn)
+
+    def pure(f) -> bool:
+        """Whether a call through the standard library only computes: its module's (`re.compile`,
+        `os.path.join`) or a method that reads (`os.environ.get`, `sys.platform.startswith`)."""
+        attrs = []
+        e = f
+        while isinstance(e, (ast.Attribute, ast.Call, ast.Subscript)):
+            if isinstance(e, ast.Attribute):
+                attrs.append(e.attr)
+            e = e.func if isinstance(e, ast.Call) else e.value
+        dotted = ".".join([origin.get(e.id, e.id)] + attrs[::-1]) if isinstance(e, ast.Name) else ""
+        last = dotted.rsplit(".", 1)[-1]
+        if _WRITE_CALL.fullmatch(last):
+            return False  # (`Path(p).write_text(...)`, `json.dump(x, f)`: whatever module)
+        if any(dotted == m or dotted.startswith(m + ".") for m in _PURE_STDLIB):
+            return True
+        return bool(_READ_CALL.fullmatch(last))
+
+    def decorators(n) -> None:
+        nonlocal effect
+        for d in n.decorator_list:
+            expr(d)
+            if isinstance(d, ast.Call):
+                continue
+            if isinstance(d, ast.Name) and d.id in local_functions:
+                if d.id not in entered:  # (a decorator of its own, applied as it loads: what it does, and
+                    entered.add(d.id)    # the wrapper it returns, which may run in place of what it wraps)
+                    read_body(local_functions[d.id], nested=True)
+            elif root(d) in origin and not pure(d):
+                effect = "global"  # (`@atexit.register`: applied as it loads, a standard-library call)
+            elif root(d) not in safe and effect == "none":
+                effect = "calls"  # (a bare `@register` is applied as it loads too)
+
+    def read_body(fn, method: bool = False, nested: bool = False) -> None:
+        """A function of its own called as the module loads: its statements as if at the top (its
+        own names assigned are its locals; `global` ones aren't). `method`: a constructor, whose
+        first parameter is the new object (setting its attributes changes nothing shared). `nested`:
+        the functions it defines too (a decorator's wrapper, which runs in place of what it wraps)."""
+        nonlocal effect
+        if any(isinstance(x, (ast.Global, ast.Nonlocal)) for x in ast.walk(fn)):
+            effect = "global"
+            return
+        a = fn.args
+        first = (a.posonlyargs + a.args)[:1]
+        outer = set(own_object)  # (each function's own: a callee's `self` is another object)
+        own_object.clear()
+        if method and first:
+            own_object.add(first[0].arg)
+        # its parameters and locals are its own names: not the builtins or modules they may shadow
+        own = {x.arg for x in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg] if x is not None}
+        own |= {x.id for x in ast.walk(fn) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
+        shadowed_safe, shadowed_origin = safe & own, {k: origin.pop(k) for k in own & set(origin)}
+        safe.difference_update(own)
+        # ...nor the module's functions and classes they may shadow (`def load(compute=activate)`)
+        shadowed_fns = {k: local_functions.pop(k) for k in own & set(local_functions)}
+        shadowed_cls = {k: local_classes.pop(k) for k in own & set(local_classes)}
+        # what it is called through: a decorator's wrapper runs, not only its body
+        for d in fn.decorator_list:
+            if isinstance(d, ast.Name) and d.id in local_functions and d.id not in entered:
+                entered.add(d.id)
+                read_body(local_functions[d.id], nested=True)
+            elif not (root(d) in shadowed_safe | safe and (root(d) not in origin or pure(d))) and effect == "none":
+                effect = "calls"
+        reading_nested.append(nested)
+        block(fn.body)
+        reading_nested.pop()
+        safe.update(shadowed_safe)
+        origin.update(shadowed_origin)
+        local_functions.update(shadowed_fns)
+        local_classes.update(shadowed_cls)
+        own_object.clear()
+        own_object.update(outer)
+
+    def function(n) -> None:
+        decorators(n)
+        a = n.args
+        for d in [*a.defaults, *[x for x in a.kw_defaults if x is not None]]:
+            expr(d)
+        if not has_future:  # annotations are evaluated as it loads
+            for x in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]:
+                if x is not None:
+                    expr(x.annotation)
+            expr(n.returns)
+
+    def block(body) -> None:
+        nonlocal effect
+        for n in body:
+            if effect == "global":
+                return
+            if isinstance(n, (ast.Import, ast.ImportFrom, ast.Pass, ast.Global, ast.Nonlocal)):
+                continue
+            if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                function(n)
+                if reading_nested and reading_nested[-1]:
+                    read_body(n, nested=True)
+            elif isinstance(n, ast.ClassDef):
+                decorators(n)
+                for x in [*n.bases, *[k.value for k in n.keywords]]:
+                    expr(x)
+                if n.bases or n.keywords:  # a base's __init_subclass__ or metaclass runs as it is defined
+                    for x in [*n.bases, *[k.value for k in n.keywords]]:
+                        if root(x) not in safe and effect == "none":
+                            effect = "calls"
+                block(n.body)
+            elif isinstance(n, ast.Expr):
+                if not isinstance(n.value, ast.Constant):  # (a docstring)
+                    effect = "global"  # a call whose value is dropped is run for what it does
+            elif isinstance(n, ast.Return):
+                expr(n.value)
+            elif isinstance(n, ast.AugAssign):  # `HANDLERS += [...]` changes an imported list in place
+                effect = "global"
+            elif isinstance(n, (ast.Assign, ast.AnnAssign)):
+                for t in (n.targets if isinstance(n, ast.Assign) else [n.target]):
+                    target(t)
+                expr(n.value)
+                if isinstance(n, ast.AnnAssign) and not has_future:
+                    expr(n.annotation)
+            elif isinstance(n, ast.Delete):
+                for t in n.targets:
+                    target(t)
+            elif isinstance(n, (ast.Raise, ast.Assert)):  # (fails its loader, whose tests see it)
+                for x in ast.iter_child_nodes(n):
+                    expr(x)
+            elif isinstance(n, (ast.If, ast.While)):
+                expr(n.test)
+                block(n.body)
+                block(n.orelse)
+            elif isinstance(n, ast.Try) or type(n).__name__ == "TryStar":
+                block(n.body)
+                for h in n.handlers:
+                    expr(h.type)
+                    block(h.body)
+                block(n.orelse)
+                block(n.finalbody)
+            else:  # for, with, match, raise, assert, ...: code run for what it does
+                effect = "global"
+
+    has_future = any(isinstance(n, ast.ImportFrom) and n.module == "__future__"
+                     and any(a.name == "annotations" for a in n.names) for n in tree.body)
+    block(tree.body)
+    return effect
+
+
+def _new_module_scope(path: str, read) -> bool:
+    """Whether a new Python file is one only an import, or a loader naming its folder, can run
+    (`select_tests`' new-module rule): a module of a regular package (its folder has an `__init__.py`,
+    so it can't shadow a top-level module), not named as the standard library's, not a test or a
+    test suite's file, and not one a framework or the interpreter loads by its name or place
+    (`_LOADED_BY_PLACE`, `_LOADED_UNMEASURED`). `read`: path -> text, None when absent."""
+    import sys
+
+    folder, name = posixpath.split(path)
+    stem = posixpath.splitext(name)[0]
+    parts = folder.split("/") if folder else []
+    if (not path.endswith(".py") or name in _LOADED_BY_PLACE or name in _LOADED_UNMEASURED
+            or any(p in _LOADED_BY_PLACE_DIRS or p.lower() in _DATA_DIRS for p in parts)
+            or looks_like_test_file(path) or _TEST_FILE.search(path) or stem.startswith("test")
+            or stem in sys.stdlib_module_names or not folder):
+        return False
+    return read(posixpath.join(folder, "__init__.py")) is not None
+
+
+def _shadowed_module(graph, path: str, source_root, old_root) -> str | None:
+    """A Python file new in the change at the top of an import path (its folder no package: the root,
+    `src/`, a scripts or tests folder pytest puts on the path) and named as a module the code may
+    import from outside the repository -- the standard library's, one installed here, or one the
+    graph has as external: that module's name, else None."""
+    import importlib.util
+    import sys
+
+    folder, name = posixpath.split(path)
+    stem = name[:-3] if name.endswith(".py") else None
+    if (not stem or not stem.isidentifier() or old_root is None or _read(old_root, path) is not None
+            or _read(source_root, path) is None or _read(source_root, posixpath.join(folder, "__init__.py")) is not None):
+        return None
+    if stem in sys.stdlib_module_names:
+        return f"the standard library's {stem}"
+    try:
+        if importlib.util.find_spec(stem) is not None:
+            return f"the installed {stem}"
+    except (ImportError, ValueError):
+        return f"the installed {stem}"
+    if graph.ro_query("MATCH (m:Module {id: $id}) RETURN m.id LIMIT 1", {"id": f"extern://python/{stem}"}).result_set:
+        return f"the external {stem}"
+    return None
 
 
 def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
@@ -6739,10 +7178,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         not stand in for the folder fallback (_drop_gone would leave nothing)."""
         return [r for r in _tests_importing(graph, spans, modules, path, listed, project) if live(r)]
 
-    def users_of_module(path: str) -> list[str]:
+    def users_of_module(path: str, strict: bool = False) -> list[str] | None:
         """The tests that may read what a module defines: those whose files import it (directly or
         through other files) or use a name it defines (a class, a function), and those running any
-        code of those files -- their module-level code or a function."""
+        code of those files -- their module-level code or a function. `strict`: None, not [], when
+        that code runs once per process (any test may read it)."""
         mid = modules.get(path)
         if not mid:
             return []
@@ -6759,7 +7199,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                               "RETURN DISTINCT t.test_ids", ids) for r in tids or ()]
         shared = shared_by(ids)
         if shared is None:
-            return []  # (none: every test)
+            return None if strict else []  # (none: every test)
         return [r for r in dict.fromkeys(out + shared) if live(r) and _runnable(r, listed)]
 
     spans_by_id: dict[str, Span] = {}
@@ -6819,7 +7259,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             out += _tests_in_files(graph, spans, scope, listed, project)
         return out
 
-    def importing_files(paths: set[str]) -> set[str]:
+    def importing_files(paths: set[str], depth: int = _STATIC_DEPTH) -> set[str]:
         """The files importing any of `paths`, directly or through other files (up to _STATIC_DEPTH):
         by an import of the module, or of its package naming it (`from pkg import mod`, or a
         subpackage's `__init__.py` as `from pkg import sub`, under any
@@ -6837,7 +7277,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
         seen = with_package(set(paths))
         frontier = set(seen)
-        for _ in range(_STATIC_DEPTH):
+        for _ in range(depth):
             # a package's __init__.py re-exporting the module (`from . import mod as m`), which no
             # edge shows
             for p in list(frontier):
@@ -7271,6 +7711,303 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             tests_at = out
         return tests_at
 
+    new_module_done: dict[str, bool] = {}
+    loaded_at_start: dict[str, bool] = {}
+
+    def at_start(f: str) -> bool:
+        """Whether a file's module-level code ran as the tests were loaded (`_import_time`): by every
+        test process, not under any one test."""
+        if f not in loaded_at_start:
+            loaded_at_start[f] = f in modules and bool(_rows(
+                graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._import_time = true RETURN n.id",
+                [modules[f]]))
+        return loaded_at_start[f]
+
+    def imported_files(path: str) -> list[str]:
+        """The repository's modules a file imports (a package: its `__init__.py`), by the graph's edges."""
+        out = []
+        for (f,) in _rows(graph, "UNWIND $ids AS id MATCH (:Entity {id: id})-[:IMPORTS]->(t) "
+                                 "RETURN DISTINCT coalesce(t.path, t.file_path)", [modules[path]]):
+            if f and not f.endswith(".py"):
+                f = posixpath.join(f, "__init__.py")
+            if f in modules and f != path:
+                out.append(f)
+        return sorted(out)
+
+    def is_new(f: str) -> bool:
+        """A file the diff adds: on its new side, not on its old one (so never measured)."""
+        return old_root is not None and _read(old_root, f) is None and raw_text(f) is not None
+
+    def test_code(f: str) -> bool:
+        return looks_like_test_file(f) or bool(_TEST_FILE.search(f)) or f in test_files or test_module(f)
+
+    def new_module(path: str) -> bool:
+        """A Python module new in the change, which no coverage measured: whatever runs it loads it,
+        by an import or by its name -- not every test above its folder (`by_folder`). The tests
+        running what imports it, and those running what loads its folder by name; True when that
+        is known (it selected them), else False: the folder fallback, as before. See
+        `_new_module_scope` for the files it keeps out."""
+        if path not in new_module_done:
+            new_module_done[path] = _new_module(path)
+        return new_module_done[path]
+
+    def script_runners(f: str, seen: frozenset[str] = frozenset()) -> list[str] | None:
+        """The tests of the test files naming file `f` (by its path, or its module's name -- a
+        `__main__.py` by its package's), which may run it, and those running a script naming it the
+        same way that is itself no recording's (`setup.sh` running `ask.py`); None when measured
+        code names it by its path or dotted module (or a test helper, a conftest: who runs that isn't
+        known), or a manifest above it does (an entry point runs it)."""
+        stem = posixpath.splitext(posixpath.basename(f))[0]
+        if stem == "__main__":
+            stem = posixpath.basename(posixpath.dirname(f)) or stem
+        # a manifest above it naming it (an entry point, a console script): run as installed
+        d = posixpath.dirname(f)
+        word = re.compile(rf"(?<![\w-]){re.escape(stem)}(?![\w-])")
+        while True:
+            for m in ("pyproject.toml", "setup.cfg", "setup.py"):
+                if word.search(_read(source_root, posixpath.join(d, m)) or ""):
+                    return None
+            if not d:
+                break
+            d = posixpath.dirname(d)
+        parent = posixpath.basename(posixpath.dirname(f))
+        dotted = re.compile(rf"(?<![\w.]){re.escape(stem)}(?![\w])" if posixpath.basename(f) == "__main__.py"  # (`-m pkg`)
+                            else rf"(?<![\w]){re.escape(parent)}\.{re.escape(stem)}(?![\w])" if parent else "(?!)")
+        naming: list[str] = []
+        found_above: list[str] = []
+        for t in sorted(set(spans) | set(modules) | set(test_files_of())):
+            if t == f or (stem not in text_of(t) and posixpath.basename(f) not in text_of(t)):
+                continue
+            test = (looks_like_test_file(t) or test_module(t)) and posixpath.basename(t) != "conftest.py"
+            # a test by its path or name as a word (it adds its own tests); code by its path in a
+            # string, or its dotted module (`"pkg.tool"`, `-m pkg.tool`) -- not a common word in passing
+            if names_file(literals_of(t), f) or (test and names_module(t, stem)) or (not test and dotted.search(literals_of(t))):
+                if test:
+                    naming.append(t)
+                    continue
+                if t in seen or len(seen) >= 3 or measured(t) or test_code(t) or importing_files({t}, depth=1):
+                    return None
+                above = script_runners(t, seen | {f})
+                if above is None:
+                    return None
+                found_above.extend(above)
+        return (_tests_in_files(graph, spans, naming, listed, project) if naming else []) + found_above
+
+    def spelled_importers(path: str) -> set[str]:
+        """The Python files whose import statements spell module `path` (by its folder and name:
+        `from pkg.events import celery`, `import pkg.events.celery`, `from .celery import x`, or
+        `from . import celery` beside it)."""
+        folder, stem = posixpath.dirname(path), posixpath.splitext(posixpath.basename(path))[0]
+        base = re.escape(posixpath.basename(folder))
+        s_ = re.escape(stem)
+        absolute = re.compile(rf"^\s*(?:from\s+[\w.]*\b{base}\s+import\s+(?:\([^)]*|[^\n]*)\b{s_}\b"
+                              rf"|from\s+[\w.]*\b{base}\.{s_}\s+import\b|import\s+[^\n]*\b{base}\.{s_}\b)", re.M)
+        relative = re.compile(rf"^\s*(?:from\s+\.\s+import\s+(?:\([^)]*|[^\n]*)\b{s_}\b|from\s+\.{s_}\s+import\b)", re.M)
+        out: set[str] = set()
+        for f in sorted(set(spans) | set(modules) | set(test_files_of())):
+            if f == path or not f.endswith(".py") or stem not in text_of(f):
+                continue
+            text = text_of(f)
+            if absolute.search(text) or (posixpath.dirname(f) == folder and relative.search(text)):
+                out.add(f)
+        return out
+
+    def own_coverage(f: str) -> list[str] | None:
+        """The tests running file `f`'s own code (its functions, its module-level code), and those
+        sharing a setup that ran it (`shared_by`); None when some of it runs once per process (only the
+        first test of each process is credited: any test may depend on it)."""
+        ids = [sp.id for sp in spans.get(f, ())] + ([modules[f]] if f in modules else [])
+        shared = shared_by(ids)
+        if shared is None:
+            return None
+        return [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                              "RETURN DISTINCT t.test_ids", ids) for r in tids or ()] + shared
+
+    loader_files: list[str] = []
+
+    def dynamic_loaders() -> list[str]:
+        """The Python files that import modules by a name they compute (_LOADS_BY_NAME, _IMPORTS_BY_NAME)."""
+        if not loader_files:
+            loader_files.append("")  # (computed: no file is an answer too)
+            loader_files.extend(f for f in sorted(set(spans) | set(modules) | set(test_files_of()))
+                                if f.endswith(".py") and _LOADS_BY_NAME.search(text_of(f))
+                                and _IMPORTS_BY_NAME.search(text_of(f)))
+        return loader_files[1:]
+
+    def loaders_up(folder: str, skip: str) -> list[str] | None:
+        """`folder_loaders` for `folder`, and those going down from each folder above it, the root's too."""
+        found = folder_loaders(folder, skip)
+        up = folder
+        while found is not None and up:
+            up = posixpath.dirname(up)
+            deeper = folder_loaders(up, skip, below=True)
+            found = None if deeper is None else found + deeper
+        return found
+
+    def folder_loaders(folder: str, skip: str, below: bool = False) -> list[str] | None:
+        """The tests that may load a module of `folder` by name -- a loader iterating it (pkgutil,
+        importlib, a plugin folder, a glob of its files) would load a new one too: the tests running
+        each file of code (`skip` aside) that loads modules by name (_LOADS_BY_NAME) and names the
+        folder -- the package's own `__init__.py`, a module beside it through `__file__`, `__path__`
+        or `__name__`, any file through a string naming its path (`"pkg.plugins"`, `"pkg/plugins"`,
+        `pkg.plugins.__path__`, a name built under it: `f"pkg.plugins.{name}"`), a file beside the
+        folder through its bare name (`"plugins"`), or under another name it imports the package as.
+        [] with no such loader; None when one isn't measured, is loaded by name as the tests start,
+        or runs once per process (for every test, unseen). `below`: only the loaders that go down
+        its subfolders too (for a module deeper down)."""
+        base = posixpath.basename(folder)
+        parent = posixpath.basename(posixpath.dirname(folder))
+        names = re.compile(rf"(?<![\w]){re.escape(parent)}[./]{re.escape(base)}(?![\w])" if parent else "(?!)")
+        # a name built under it (`import_module(f"pkg.plugins.{name}")`): a prefix ending in a separator
+        under = re.compile(rf"(?<![\w]){re.escape(parent)}[./]{re.escape(base)}[./](?![\w])" if parent
+                           else rf"(?<![\w./]){re.escape(base)}[./](?![\w])")
+        exact = {f'"{base}"', f"'{base}'", f'"{base}/"', f"'{base}/'"}
+        # the folder's package imported under a name (`from pkg import plugins as p`, `import pkg.plugins as p`)
+        # whose `__path__` or `__name__` is then iterated or built on
+        # (`from . import plugins as p` beside it, `import pkg as p` for a top-level one)
+        imported = re.compile((rf"\bfrom[ \t]+(?:[\w.]*\.)?{re.escape(parent)}[ \t]+import\b(?:[^\n(]*|[ \t]*\([^)]*)\b{re.escape(base)}\b"
+                               rf"|\bimport[ \t]+(?:[\w.]*\.)?{re.escape(parent)}\.{re.escape(base)}\b|" if parent else "")
+                              + rf"\bfrom[ \t]+\.[\w.]*[ \t]+import\b(?:[^\n(]*|[ \t]*\([^)]*)\b{re.escape(base)}\b"
+                              + rf"|\bimport[ \t]+{re.escape(base)}\b")
+        found: list[str] = []
+        for f in dynamic_loaders():
+            if f == skip:
+                continue
+            text = text_of(f)
+            if below and not _DISCOVERS_BELOW.search(text):
+                continue
+            # (a name built under it: in its text, not only its plain literals -- an f-string builds it)
+            lits = literals_of(f) if base in text else ""
+            if not folder:  # the root: a file there going down from its own folder (`Path(__file__).parent.rglob`)
+                # (or any file going down from the working directory: `Path.cwd().rglob`, `os.walk(os.getcwd())`)
+                loads = bool(_WALKS_CWD.search(text)) or (posixpath.dirname(f) == "" and bool(
+                    _CWD.search(text) or
+                    _OWN_FOLDER.search(text) or re.search(r"[\"']\.[\"']", text)))
+            elif base in text and under.search(text):
+                loads = True
+            elif base in text and names.search(lits):
+                loads = True  # (its dotted or slashed path in a string: `import_module(f".{n}", "pkg.plugins")`)
+            elif base in text and imported.search(text) and re.search(r"\.__name__\b", text):
+                loads = True  # (a name built on the package's, imported under another name: `f"{h.__name__}.{n}"`)
+            elif posixpath.dirname(f) == folder:
+                # the package's own `__init__.py` listing it, or a module naming its own folder: `__path__`,
+                # `__package__`, a package `__name__` handed on (`import_module(__name__ + "." + n)`), or the
+                # folder of its `__file__` (`Path(__file__).parent`, `os.path.dirname(__file__)`)
+                loads = ((posixpath.basename(f) == "__init__.py" and bool(_LOADS_A_FOLDER.search(text)))
+                         or bool(_OWN_FOLDER.search(text)))
+            elif not _LOADS_A_FOLDER.search(text):
+                loads = False
+            else:
+                # (its bare name only from beside the folder -- `Path(__file__).parent / "plugins"` --
+                # elsewhere a word such as "events" names anything)
+                loads = base in text and (bool(re.search(rf"\b{re.escape(base)}\.__path__", text))
+                                          or (bool(imported.search(text))
+                                              and bool(re.search(r"\.__(?:path|name)__\b", text)))
+                                          or (posixpath.dirname(f) == posixpath.dirname(folder)
+                                              and any(lit in exact for lit in lits.split("\n"))))
+            if not loads:
+                continue
+            if test_code(f):  # a test discovering the folder's modules runs a new one: its own tests
+                if not (looks_like_test_file(f) or test_module(f)) or posixpath.basename(f) == "conftest.py":
+                    return None  # (a helper, a conftest: whose tests load it isn't known)
+                found += _tests_in_files(graph, spans, [f], listed, project)
+                continue
+            if untested(f):
+                continue
+            if not measured(f) or (at_start(f) and not importing_files({f}, depth=1)):
+                return None
+            using, own = users_of_module(f, strict=True), own_coverage(f)
+            if using is None or own is None:
+                return None
+            found += using + own
+        return found
+
+    def _new_module(path: str) -> bool:
+        if path not in modules or not is_new(path) or not _new_module_scope(path, raw_text):
+            return False
+        folder = posixpath.dirname(path)
+        stem = posixpath.splitext(posixpath.basename(path))[0]
+        # loaded by its name from another file -- a dotted string (`import_module("pkg.mod")`, a
+        # settings list, `pytest_plugins`) or its path (`run_path`, a subprocess): who runs that is
+        # not what imports it
+        # -- a test file naming it (`monkeypatch.setattr("pkg.mod.f", ...)`) loads it for its own tests
+        named = re.compile(rf"(?<![\w]){re.escape(posixpath.basename(folder))}[./]{re.escape(stem)}(?![\w])")
+        naming_tests: list[str] = []
+        for f in sorted(set(spans) | set(modules) | set(test_files_of())):
+            if f != path and f.endswith(".py") and stem in text_of(f) and named.search(literals_of(f)):
+                if not (looks_like_test_file(f) or test_module(f)) or posixpath.basename(f) == "conftest.py":
+                    return False  # (code, or a helper of tests: who runs it isn't known)
+                naming_tests.append(f)
+        found: list[str] = _tests_in_files(graph, spans, naming_tests, listed, project) if naming_tests else []
+        # 1. what imports it, directly or through other files (new ones too): its tests, and the
+        # tests running code of those files, as for a change to the module's own load-time code
+        importers = set(importers_of(path))
+        # ...and the files whose imports name it though the graph didn't link them (a namespace
+        # package spread over several roots: `from auryn.ingestors.events import celery`)
+        spelled = spelled_importers(path) - importers
+        for f in spelled:
+            importers |= {f} | importers_of(f)
+        measured_importer = False
+        for f in sorted(importers):
+            if measured(f) or test_code(f):
+                measured_importer = True
+            if importing_files({f}, depth=1):
+                continue  # (not where loading starts: what imports it is in `importers` too)
+            # where loading starts: a test file, a new file this selection handles itself, a file no
+            # test runs, or one a test loads by name -- with the tests that load its folder by name
+            if (test_code(f) and posixpath.basename(f) != "conftest.py") or (is_new(f) and f in changed) or untested(f):
+                continue
+            if at_start(f):
+                return False  # loaded by name as the tests start (a conftest, a plugin)
+            if not measured(f):
+                # a script no recording measured (a benchmark): run by nothing in the suite unless a
+                # file names it -- a test running it, whose tests run; code doing so, unknown
+                by = script_runners(f)
+                if by is None:
+                    return False
+                found += by
+                continue
+            loading = loaders_up(posixpath.dirname(f), f)
+            if loading is None:
+                return False
+            found += loading
+        # 2. what loads its folder by name (a plugin folder's loader) loads it too
+        # ...and what goes down the folders below one further up (`walk_packages(pkg.__path__)`, `rglob`)
+        beside = loaders_up(folder, path)
+        if beside is None:
+            return False
+        if not measured_importer and not beside:
+            return False
+        if importers:
+            using = users_of_module(path, strict=True)
+            if using is None:
+                return False
+            found += using
+        for f in sorted(spelled):  # (what the graph doesn't link to it: their users, and what runs them)
+            using, own = users_of_module(f, strict=True), own_coverage(f)
+            if using is None or own is None:
+                return False
+            found += using + own
+        found += beside
+        # what its own code does as it loads: changing shared state, anyone may see it; calling into
+        # the project (a registering decorator, a base class's hook), the users of what it imports
+        effects = _import_effects(raw_text(path))
+        if effects == "global":
+            return False
+        if effects == "calls":
+            for t in imported_files(path):
+                using, own = users_of_module(t, strict=True), own_coverage(t)
+                if using is None or own is None:
+                    return False
+                found += using + own
+        found = [r for r in dict.fromkeys(found) if live(r) and _runnable(r, listed)]
+        if not found:
+            return False  # no test known to reach it: the folder fallback, as before
+        why = (f"may load new {path}" + (" (imports it)" if importers else "")
+               + (f" (runs what loads {folder}/ by name)" if beside else ""))
+        sel.add(found, why)
+        return True
+
     listed = (TestList(test_list, _TestResolver(graph, spans, source_root, project, modules), spans)
               if test_list is not None else None)
     # a test file a runner runs as a whole (its Module node is the test): any change to it runs it,
@@ -7395,8 +8132,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 folded.add(path)
                 # (a function of a Python script: code the script runs, which builds or configures nothing
                 # -- unless the script is one a build or a test run loads by its name, setup.py)
-                by_folder(path, _non_code_scope(path), builds=not (
-                    fid is not None and path.endswith(".py") and posixpath.basename(path) not in _BUILD_SCRIPTS))
+                if not new_module(path):  # (a new module: what imports it or loads its folder, when known)
+                    by_folder(path, _non_code_scope(path), builds=not (
+                        fid is not None and path.endswith(".py") and posixpath.basename(path) not in _BUILD_SCRIPTS))
             # Imports and folder fallbacks select candidates without showing the helper runs.
             if fid is not None and path not in directly_runs:
                 sel.uncovered.append(fid)
@@ -7472,6 +8210,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                      if live(r) and _runnable(r, listed)], why)
             select_reading(path, [f for f in reads if measured(f)], why)
             continue
+        if (shadowed := _shadowed_module(graph, path, source_root, old_root)) is not None:
+            # a new top-level module named as one the code imports from outside the repository (the
+            # standard library's `json.py`): whatever imports that may now load this, the test runner
+            # itself included
+            sel.run_all.append(f"{path} (a new module named as {shadowed}, which it may shadow)")
         if BUILD_CONSTRAINTS in ranges:  # a Go file now compiled, or no longer: its package's tests
             pkg = os.path.dirname(path) or "."
             for tids in _marked(graph, project):
@@ -7658,6 +8401,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     select_users(path)
                 if importing:
                     sel.add(importing, f"imports {path}, which no coverage run measured")
+                elif new_module(path):  # new: what imports it or loads its folder by name
+                    pass
                 elif not untested(path) and not _is_doc(path):  # no importer: its folder's tests, or all at the top
                     scope = _non_code_scope(path)
                     if scope:
@@ -7679,6 +8424,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     if not _RUNNER_CONFIG.search(posixpath.basename(path)):
                         continue  # a runner's config (jest.config.ts) also reaches its folder's tests
             if not symbols and not _is_doc(path):
+                if path in modules and new_module(path):  # new: what imports it or loads its folder by name
+                    continue
                 scope = _non_code_scope(path)
                 if os.path.basename(path) in lockfiles.LOCKFILES and old_root is not None:
                     if path in deps_moved:  # its root's moved dependencies: the tests loading their users

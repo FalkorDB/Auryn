@@ -2,7 +2,7 @@
 report: for each measured file, its executed lines grouped by the contexts that ran them.
 
 What `coverage json -i --show-contexts` reports -- the same files, the same lines, the same
-contexts -- without its cost: one process writing every context name again for every line (and
+contexts, and the files its `[report] include`/`omit` leave out -- without its cost: one process writing every context name again for every line (and
 again for every function and class region), which on a suite of a few thousand tests is a JSON of
 gigabytes and minutes on one core (Auryn's own suite: 6.9 GB, 170 s, then 190 s to read it back).
 Most of the rest is its analysis of each file's source, which decides only whether the file is
@@ -12,8 +12,9 @@ once: contexts that ran the same lines share one entry.
 
 It runs under the PROJECT's Python, where coverage.py is installed (not Auryn's): Auryn copies this
 file next to its pytest plugins and runs `python auryn_covread.py DATA OUT JOBS` in the project's
-folder, so coverage.py reads the project's own configuration ([report] include/omit/contexts, its
-file tracers), as `coverage json` would. Hence plain Python with no Auryn imports, and spawn-safe
+folder, so coverage.py reads the project's own configuration ([report] contexts, its file tracers),
+as `coverage json` would -- but not [report] include/omit: they choose what people are shown, and a
+file they leave out was measured all the same. Taken for one no test runs, it would select every test. Hence plain Python with no Auryn imports, and spawn-safe
 (no fork assumptions: Windows, macOS).
 
 Exit 0: OUT holds {"auryn_contexts": 1, "contexts": [name, ...], "files": [[path, [[lines,
@@ -51,29 +52,21 @@ def _setup(data_file: str) -> None:
     _cov = coverage.Coverage(data_file=data_file, check_preimported=True, messages=False)
     _cov.load()
     _cov.config.from_args(ignore_errors=True)
+    _cov.config.report_include = _cov.config.report_omit = None
     _cov.get_data().set_query_contexts(_cov.config.report_contexts)
 
 
 def _reportable(files: list[str]):
-    """(file reporter, the file name its data is under) for those of `files` the report includes, as
-    `coverage json -i` picks them, or None when its include/omit settings leave none of them. A file is reported when
+    """(file reporter, the file name its data is under) for each of `files` that is reported (None: there is none), when
     coverage.py can read and parse its source; for Python that is: its source is found and compiles
     (coverage.py's analysis compiles it too, then works out its statements and branches, which
     is most of a report's time and none of what's read here). Other files (a file tracer's: Cython,
     templates) are analysed as the report does."""
     try:
-        from coverage.files import GlobMatcher, prep_patterns
         from coverage.python import PythonFileReporter
         fr_morfs, mapper = _cov._get_file_reporters(files), _cov._file_mapper
     except (ImportError, AttributeError):  # internals moved: the report's own way, all of it
         return [(fr, analysis.filename) for fr, analysis in _report(_cov, files)]
-    config = _cov.config
-    if config.report_include:
-        match = GlobMatcher(prep_patterns(config.report_include), "report_include")
-        fr_morfs = [(fr, m) for fr, m in fr_morfs if match.match(fr.filename)]
-    if config.report_omit:
-        match = GlobMatcher(prep_patterns(config.report_omit), "report_omit")
-        fr_morfs = [(fr, m) for fr, m in fr_morfs if not match.match(fr.filename)]
     if not fr_morfs:
         return None
     out = []
@@ -90,8 +83,8 @@ def _reportable(files: list[str]):
 
 
 def _read(files: list[str]):
-    """[(path, [(lines, contexts)])] for those of `files` the report includes, or None when its
-    include/omit settings leave none of them."""
+    """[(path, [(lines, contexts)])] for those of `files` that are reported, or None when coverage.py
+    has none to report."""
     data = _cov.get_data()
     try:
         reportable = _reportable(files)
