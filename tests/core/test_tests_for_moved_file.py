@@ -115,6 +115,15 @@ def test_a_moved_test_file_another_file_imports_runs_every_test(select, synced):
     assert select({"tests/test_user.py": "tests/test_used.py"}, files=files, synced=synced)["run_all"]
 
 
+@synced_or_not
+@pytest.mark.parametrize("moves, files", [
+    ({"test_user.py": "test_used.py"}, {"test_user.py": "def test_one():\n    pass\n", "test_more.py": "from test_user import test_one as again\n\n\ndef test_more():\n    again()\n"}),
+    ({"web/kit.test.ts": "web/used.test.ts"}, {"web/kit.test.ts": "export const one = 1;\ntest('one', () => {});\n", "web/more.test.ts": "import { one } from './kit.test';\ntest('more', () => { one; });\n"}),
+], ids=["python-at-the-root", "typescript"])
+def test_other_moved_test_files_that_run_every_test(select, moves, files, synced):
+    assert select(moves, files={**PY, **files}, synced=synced)["run_all"]
+
+
 def test_the_files_a_diff_moves_without_an_edit():
     diff = ('diff --git a/x y.py b/z.py\nsimilarity index 100%\nrename from x y.py\nrename to z.py\n'
             'diff --git "a/\\303\\251.py" b/e.py\nsimilarity index 100%\nrename from "\\303\\251.py"\nrename to e.py\n'
