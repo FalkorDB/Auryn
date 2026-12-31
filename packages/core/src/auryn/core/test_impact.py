@@ -4079,12 +4079,19 @@ def _changes_nothing(fn, project_calls: set[str]) -> bool:
             continue
         f = n.func
         if isinstance(f, ast.Name):
-            if f.id not in _SAFE_BUILTINS and f.id not in project_calls:
+            if f.id == "open":  # (to read: no mode, or a literal one that writes nothing)
+                mode = n.args[1] if len(n.args) > 1 else next((k.value for k in n.keywords if k.arg == "mode"), None)
+                if mode is not None and not (isinstance(mode, ast.Constant) and isinstance(mode.value, str)
+                                             and not set(mode.value) & set("wax+")):
+                    return False
+            elif f.id not in _SAFE_BUILTINS and f.id not in project_calls:
                 return False
         elif isinstance(f, ast.Attribute):
             name = dotted(f)
             if (name in _SAFE_DOTTED or name.startswith(_SAFE_DOTTED_PREFIXES) or f.attr in _READ_METHODS
                     or f.attr in project_calls or owned(f.value)
+                    or (f.attr == "get" and n.args and isinstance(n.args[0], ast.Constant)  # a mapping's key
+                        and isinstance(n.args[0].value, str))
                     or isinstance(f.value, (ast.Constant, ast.JoinedStr))):
                 continue
             return False

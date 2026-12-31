@@ -551,7 +551,8 @@ def test_what_changes_nothing_outside_a_function():
     for body in ("x = os.environ.get('A')\nreturn shutil.which(x)\n",
                  "out = []\nout.append(1)\nreturn out\n",
                  "if not p:\n    raise ValueError(str(p))\nreturn p.strip()\n",
-                 "return helper(p)\n"):
+                 "return helper(p)\n", "return SETTINGS.get('GOBIN')\n",
+                 "with open(p, encoding='utf-8') as f:\n    return [line.strip() for line in f]\n"):
         assert test_impact._changes_nothing(fn(body), {"helper"}), body
     for body in ("raise RuntimeError(os.chdir('..'))\n",       # what the exception's arguments call
                  "import pkg.register\nreturn 1\n",             # a module's load-time code
@@ -559,5 +560,6 @@ def test_what_changes_nothing_outside_a_function():
                  "return QUEUE.get()\n",                        # Queue.get takes an item
                  "out = [REGISTRY]\nout[0].update(a=2)\n",      # what a new container holds
                  "state = REGISTRY\nstate['a'] = 1\n",          # a name for shared state
-                 "p.x = 1\n", "global G\nG = 1\n", "os.chdir('..')\n", "unknown()\n"):
+                 "p.x = 1\n", "global G\nG = 1\n", "os.chdir('..')\n", "unknown()\n",
+                 "open(p, 'w').close()\n", "open(p, mode=m)\n"):
         assert not test_impact._changes_nothing(fn(body), {"helper"}), body
