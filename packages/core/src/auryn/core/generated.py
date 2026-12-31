@@ -15,7 +15,9 @@ for those). Callers apply this at the source listing seam so every language hono
 from __future__ import annotations
 
 import os
+import io
 import re
+import tokenize
 
 from auryn.core.dep_policy import ingest_deps_enabled
 
@@ -49,15 +51,48 @@ _BANNER_RE = re.compile(
 )
 
 
-def _banner(head: bytes) -> str | None:
+def _in_python_string(text: str, at: int) -> bool:
+    """Whether offset `at` of a Python file is inside a string that is not its docstring (a sample of a
+    generated file, which makes this one no more generated). False when it can't be told."""
+    pos = (text.count("\n", 0, at) + 1, at - text.rfind("\n", 0, at) - 1)
+    strings = (tokenize.STRING, tokenize.FSTRING_MIDDLE, getattr(tokenize, "TSTRING_MIDDLE", None))  # (3.14's)
+    inside, docstring = False, True  # (docstring: the first statement so far is strings alone)
+    try:
+        for t in tokenize.generate_tokens(io.StringIO(text).readline):
+            inside = inside or t.type in strings and t.start < pos < t.end
+            if docstring and (t.type == tokenize.NEWLINE or t.string == ";"):
+                if inside:
+                    return False
+                docstring = False
+            elif t.type not in (tokenize.COMMENT, tokenize.NL) and t.string not in ("(", ")") and (
+                    t.type != tokenize.STRING or "b" in re.split("[\"']", t.string)[0].lower()):
+                docstring = False
+            if t.start > pos and not docstring:
+                break
+    except (tokenize.TokenError, SyntaxError) as e:  # (the file goes on past its head: in a string, maybe)
+        if docstring or inside or re.search("multi-line string|triple-quoted", str(e)):
+            return not docstring
+        # `'a\\` goes on to the next line: every line from the quote to the banner ends with a backslash
+        at = e.args[1] if isinstance(e, tokenize.TokenError) and "unterminated string" in str(e) else pos
+        before = text.split("\n")[at[0] - 1:pos[0] - 1]
+        return bool(before) and all(line.endswith("\\") for line in before)
+    return inside and not docstring
+
+
+def _banner(head: bytes, python: bool = False) -> str | None:
     """The generator banner at the start of one of the first `_SCAN_LINES` lines, normalized, else
     None. Matching is anchored to the line start (after stripping comment punctuation) so only a
-    real top-of-file banner counts -- never a mid-line prose mention of the word 'generated'."""
+    real top-of-file banner counts -- never a mid-line prose mention of the word 'generated', nor in
+    `python` a line of a string that is not the module's docstring."""
     text = head[:HEAD_BYTES].decode("utf-8", "replace")
-    for line in text.splitlines()[:_SCAN_LINES]:
+    if python:
+        text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
+    at = 0  # the line's offset
+    for line in text.splitlines(keepends=True)[:_SCAN_LINES]:
         stripped = _COMMENT_LEAD_RE.sub("", line, count=1)
         m = _BANNER_RE.match(stripped)
-        if m:
+        at += len(line)
+        if m and not (python and _in_python_string(text, at - len(stripped))):
             return " ".join(m.group(0).split())[:48]
     return None
 
@@ -115,7 +150,7 @@ def is_generated(rel_path: str, head: bytes) -> str | None:
     # a vendored tree -- node_modules/ etc. -- is still dropped by the dir check above.)
     if parts[-1] == "__init__.py":
         return None
-    marker = _banner(head)
+    marker = _banner(head, parts[-1].endswith((".py", ".pyi")))
     if marker:
         return f'banner "{marker}"'
     return None
