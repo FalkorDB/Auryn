@@ -1,5 +1,5 @@
 """A change to documentation alone can't change what a test runs: not even the tests that run on every
-change (`UNCONDITIONAL`) are selected -- only a changed document's own examples."""
+change (`UNCONDITIONAL`) are selected -- only those a runner's `always` patterns name."""
 from __future__ import annotations
 
 import json
@@ -56,23 +56,37 @@ def project(graph, tmp_path, monkeypatch):
     monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
 
     def select(base, *extra) -> set[str]:
-        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", "HEAD", "--json", *extra])
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), *(["--base", base, "--head", "HEAD"] if base else []),
+                                            "--json", *extra])
         assert res.exit_code in (0, 3), res.output
         doc = json.loads(res.stdout)
         return {"every test"} if doc["run_all"] else set(doc["tests"])
+    select.root = root
     return base, commit, select
 
 
 def test_a_change_to_documentation_alone_selects_nothing(project):
     base, commit, select = project
-    commit("README.md", "LICENSE.md")
+    commit("README.md", "LICENSE.md", "docs/usage.rst")
     assert select(base) == set()
 
 
-def test_a_changed_documents_own_examples_run(project):
-    base, commit, select = project
-    commit("docs/usage.rst")
-    assert select(base) == {EXAMPLES[0]}
+@pytest.mark.parametrize("staged", [False, True])
+def test_nor_does_one_not_committed_yet(project, staged):
+    _, _, select = project
+    (select.root / "README.md").write_text("more\n")
+    if staged:
+        git.Repo(select.root).git.add("README.md")
+    assert select(None, *(["--staged"] if staged else [])) == set()
+
+
+def test_what_the_project_says_always_runs_does(project):
+    _, commit, select = project
+    (select.root / ".auryn").mkdir()
+    (select.root / ".auryn/tests.toml").write_text('[[runner]]\nname = "py"\nkind = "pytest"\nalways = ["docs/usage.rst"]\n')
+    base = commit()
+    commit("README.md")
+    assert select(base, "--own-changes") == {EXAMPLES[0]}  # (the settings came after the recording)
 
 
 @pytest.mark.parametrize("other", ["pkg/a.py", "docs/conftest.py", "tests/data/page.md"])

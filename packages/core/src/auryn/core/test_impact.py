@@ -2518,18 +2518,11 @@ def _is_doc(path: str) -> bool:
 
 
 def only_docs(paths: Iterable[str]) -> bool:
-    """Whether a change, given by every path it touches, is to written documentation alone."""
+    """Whether a change, given by every path it touches, is to written documentation alone: it needs no
+    test, not even those that run on every change (UNCONDITIONAL) -- what they run is unknown, but none
+    of it changed."""
     paths = list(paths)
     return bool(paths) and all(p.lower().endswith(_DOC_SUFFIXES) and _is_doc(p) for p in paths)
-
-
-def drop_unconditional(sel: Selection, changed: Iterable[str]) -> None:
-    """For a change to documentation alone: take out the tests selected whatever changed (UNCONDITIONAL).
-    What they run is unknown, but none of it changed. A changed document's own tests (its examples,
-    run by doctest or sybil: `docs/usage.rst::line:12`) stay."""
-    own = set(changed)
-    for r in [r for r, whys in sel.tests.items() if set(whys) <= UNCONDITIONAL and r.split("::", 1)[0] not in own]:
-        del sel.tests[r]
 
 
 # -- lines that cannot change behaviour -------------------------------------------------------------
@@ -8908,6 +8901,7 @@ def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterab
         ids = set(test_list)
     else:
         ids = {r for tids in _marked(graph, project) for r in tids}
+        ids |= set(unknown_tests(graph, project))  # (a document's examples: no node in the graph)
         ids = {r for r in ids if r not in sel.removed_tests and r.split("::", 1)[0] not in sel.removed_tests}
 
     def matches(rid: str, pat: str) -> bool:  # the id, without its parameters, or its file

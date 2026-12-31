@@ -2570,10 +2570,10 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     for p in sorted(ci_paths):
         if test_impact.is_ci_workflow(p) and p not in gitlinks and p not in sel.run_all:
             sel.run_all.append(p)
-    # a change to documentation alone, told from git's own list of its paths, can't change what any test runs
-    docs_only = bool(old_rev and new_rev and not missing) and test_impact.only_docs(ci_paths)
+    # documentation alone: no test (those a runner's `always` or `tests` patterns name join below)
+    docs_only = not missing and test_impact.only_docs(impact_mod.git_changed_paths(str(root), base, head, staged=staged))
     if docs_only:
-        test_impact.drop_unconditional(sel, ci_paths)
+        sel = test_impact.Selection()
     lag_kept = None
     lag_unsafe = lag_entry = None  # --own-changes: why the lag needs every test, and its run_all entry
     if lag_from and not missing and not sel.run_all and not docs_only:  # (no code of the change for the lag's to meet)
