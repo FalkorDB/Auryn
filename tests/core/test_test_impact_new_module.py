@@ -156,6 +156,7 @@ def _loaders(path, files, configs=None):
     ("import pkg.mod", True), ("import os, pkg.mod as m", True), ("import os, \\\n    pkg.mod", True),
     ("from pkg import other, \\\n    mod", True), ("if x:\n    from pkg.mod import f", True), ("try: import pkg.mod\nexcept E: pass", True),
     ("from pkg import *", False), ("from pkg import model", False), ("import mod", False), ("x = 'mode'", False),
+    ("try:\n    from pkg import mod; import os\nexcept E: pass", True), ("import os; import pkg.mod", True),
     ("patch('pkg.mod.f')", True), ('run([f"{here}/mod.py"])', True), ('NAMES = ["mod"]', True),
 ])
 def test_what_loads_a_module_of_a_package(text, loads):
@@ -175,3 +176,37 @@ def test_a_command_is_no_plugin_but_an_entry_point_and_a_pytest_plugin_are():
     assert _loaders("pkg/mod.py", files, {"pyproject.toml": '# pkg/cli.py\n[project.scripts]\nx = "pkg.cli:main"\n'}) == {"pkg/cli.py"}
     assert _loaders("pkg/mod.py", files, {"pyproject.toml": '[project.entry-points.pytest11]\nx = "pkg.cli"\n'}) is None
     assert _loaders("pkg/mod.py", files, {"tox.ini": "[pytest]\naddopts = -p pkg.cli\n"}) is None
+    files = {"plugin.py": "from pkg import mod", "pkg/__init__.py": ""}  # (one with no package, by its name alone)
+    assert _loaders("pkg/mod.py", files, {"tox.ini": "[pytest]\naddopts = -p plugin\n"}) is None
+
+
+@pytest.mark.parametrize("files", [
+    {"src/found.py": "from pkgutil import iter_modules as discover\nimport pkg\nLIST = discover(pkg.__path__)"},
+    {"src/sitecustomize.py": "from pkg import mod"},
+    {"setup.py": "from pkg import mod"},
+    {"src/plugs/__init__.py": "", "src/plugs/one.py": "from pkg import mod",
+     "src/found.py": "import pkgutil\nimport plugs\nLIST = list(pkgutil.iter_modules(plugs.__path__))"},
+], ids=["aliased-pkgutil", "site-hook", "build", "a-listed-plugin-loads-it"])
+def test_what_any_process_may_load_is_not_told(files):
+    assert _loaders("src/pkg/mod.py", {"src/pkg/__init__.py": "", **files}) is None
+
+
+def test_another_folders_build_script_is_only_one_more_file():
+    files = {"src/pkg/__init__.py": "", "demo/setup.py": "from pkg import mod"}
+    assert _loaders("src/pkg/mod.py", files) == {"demo/setup.py"}
+
+
+def test_a_package_or_a_top_level_module_loading_it_is_found_by_its_name_alone():
+    files = {"src/pkg/__init__.py": "from pkg import mod", "tests/test_x.py": "import_module('pkg')"}
+    assert _loaders("src/pkg/mod.py", files) == {"src/pkg/__init__.py", "tests/test_x.py"}
+    files = {"src/pkg/__init__.py": "", "src/helper.py": "from pkg import mod", "tests/test_x.py": "import_module('helper')"}
+    assert _loaders("src/pkg/mod.py", files) == {"src/helper.py", "tests/test_x.py"}
+
+
+@pytest.mark.parametrize("text, reads", [
+    ("for f in Path('src').rglob('*.py'): pass", True), ("glob('src/**/*.py')", True), ("os.walk('.')", True),
+    ("Path().glob('**/*.py')", True), ("sorted(tmp_path.iterdir())", False), ("Path('docs').rglob('*.md')", False),
+])
+def test_what_reads_the_tree_from_where_the_tests_run(text, reads):
+    got = new_module.Loaders({"src/pkg/mod.py": "", "tests/test_x.py": text}, {}).scanning("src/pkg/mod.py", lambda f: True)
+    assert got == ({"tests/test_x.py"} if reads else set())

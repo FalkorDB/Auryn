@@ -22,13 +22,15 @@ from collections.abc import Iterable, Mapping
 _BY_PLACE = {"__init__.py", "__main__.py", "conftest.py", "sitecustomize.py", "usercustomize.py", "setup.py",
              "noxfile.py", "hatch_build.py", "build.py", "fabfile.py", "tasks.py", "dodo.py", "pavement.py", "manage.py"}
 _IMPORT = re.compile(
-    r"^[ \t]*(?:\S[^\n]*[:;][ \t]*)?(?:"  # (`try: import x`, `a = 1; import x`)
-    r"from[ \t]+(?P<where>\.*[ \t]*[\w.]*)[ \t]+import[ \t]*(?P<what>\([^)]*\)|(?:[^\n\\]|\\\r?\n)*)"
-    r"|import[ \t]+(?P<mods>(?:[^\n\\]|\\\r?\n)*))", re.M)
+    r"(?:^|[:;])[ \t]*(?:"  # (`try: import x`, `import a; import b`)
+    r"from[ \t]+(?P<where>\.*[ \t]*[\w.]*)[ \t]+import[ \t]*(?P<what>\([^)]*\)|(?:[^\n\\;]|\\\r?\n)*)"
+    r"|import[ \t]+(?P<mods>(?:[^\n\\;]|\\\r?\n)*))", re.M)
 _COMMENT = re.compile(r"#[^\n]*")
 _NAME = re.compile(r"[^\W\d][\w]*(?:\s*\.\s*[^\W\d][\w]*)*")
 _NAME_STRING = re.compile(r"[\"']([\w./:{}-]+)[\"']")
-_LISTS_MODULES = re.compile(r"\b(?:iter_modules|walk_packages)\s*\(\s*(?P<arg>[^\n]*)")
+_LISTS_MODULES = re.compile(r"\b(?:iter_modules|walk_packages)(?:\s*\(\s*(?P<arg>[^\n]*)|\s+(?P<alias>as)\b)|\bpkgutil\s+import\s*(?P<star>\*)")
+# a folder named from where the tests run (`Path("src")`, `"src/pkg"`, `Path(".")`, `glob("**/*.py")`)
+_FIRST_FOLDER = re.compile(r"[\"'](?:\./)?(\w[\w.-]*|\.|\*\*?)(?:/[^\"'\n]*)?[\"']")
 LISTS_FILES = re.compile(r"\b(?:r?glob|iglob|iterdir|listdir|scandir|walk)\s*\(|\bls-files\b|\.contents\s*\(")
 _OWN_PLACE = re.compile(r"__file__|\bcwd\s*\(|\bgetcwd\b|__path__|importlib[. ]+(?:import\s+)?resources|show-toplevel")
 _CLIMBS = re.compile(r"\bparents\s*\[|\.parent\s*\.\s*parent|dirname\(\s*(?:os\.path\.)?dirname|\.\.[/\"']|\bpardir\b"
@@ -76,8 +78,9 @@ def _suffixes(path: str, files: Iterable[str]) -> list[str]:
     `src.pkg.core.mod`. By its bare name only where its folder may be on the path itself: no package."""
     parts = _dotted(path).split(".")
     folder = posixpath.dirname(path)
-    inside = f"{folder}/__init__.py" if folder else "__init__.py"
-    bare = inside not in files or path == inside
+    if posixpath.basename(path) == "__init__.py":
+        folder = posixpath.dirname(folder)
+    bare = (f"{folder}/__init__.py" if folder else "__init__.py") not in files
     return [".".join(parts[k:]) for k in range(len(parts) - (0 if bare or len(parts) == 1 else 1))]
 
 
@@ -86,6 +89,8 @@ def _lists_its_package(text: str, path: str) -> bool:
     of one it doesn't say."""
     above = _dotted(path).split(".")[:-1]
     for m in _LISTS_MODULES.finditer(text):
+        if m["arg"] is None:  # (under another name)
+            return True
         arg = re.match(r"(?:path\s*=\s*)?([\w.]+)\.__path__\b", m["arg"])
         if not arg:
             return True
@@ -112,32 +117,60 @@ class Loaders:
         self.listers = {f: t for f, t in texts.items() if _LISTS_MODULES.search(t)}
         self.placed = {f: (_CLIMBS.search(t) is not None, LISTS_FILES.search(t) is not None)
                        for f, t in texts.items() if _OWN_PLACE.search(t)}
+        self.from_here = {f: {m[1] for m in _FIRST_FOLDER.finditer(t)} for f, t in texts.items() if LISTS_FILES.search(t)}
         # the files with a string that is a dotted name or a path (`"pkg.mod"`, `f"{pkg}.mod"`,
         # `"pkg/mod.py"`, `"mod"`), by each of its parts, and each two in a row
         self.named: dict[tuple[str, ...], set[str]] = defaultdict(set)
+        self.alone: dict[str, set[str]] = defaultdict(set)  # (a string that is the name and no more)
         for f, t in texts.items():
             for string in set(_NAME_STRING.findall(t)):
                 parts = [x for x in re.split(r"[./:{}]+", string) if x]
+                if len(parts) == 1:
+                    self.alone[parts[0]].add(f)
                 for k, x in enumerate(parts):
                     self.named[(x,)].add(f)
                     self.named[tuple(parts[k:k + 2])].add(f)
+
+    def _loading(self, f: str) -> set[str]:
+        """The files importing `f`, or naming it in a string, themselves."""
+        parts, names = _dotted(f).split("."), _suffixes(f, self.texts)
+        found = {g for name in names for g in self.by_name.get(name, ())}
+        here = posixpath.dirname(f)  # (a script's own folder is on its path)
+        found |= {g for g in self.by_name.get(parts[-1], ()) if posixpath.dirname(g) == here}
+        found |= self.named.get(tuple(parts[-2:]), set())
+        return found | (self.alone.get(parts[-1], set()) if parts[-1] in names else set())
+
+    def direct(self, path: str) -> set[str]:
+        """The files loading the new file `path` themselves (a string may give its name alone: a list
+        of modules to import)."""
+        return (self._loading(path) | self.named.get((_dotted(path).split(".")[-1],), set())) - {path}
+
+    def _loaded_by_place(self, f: str, new: str) -> bool:
+        """Whether something no import shows may load `f`, for any test: the interpreter, or the build of
+        the folder the `new` file is in, by its name; what lists its package's modules; a config naming
+        it as a plugin."""
+        parts = _dotted(f).split(".")
+        base, folder = posixpath.basename(f), posixpath.dirname(f)
+        if base in ("sitecustomize.py", "usercustomize.py") or (
+                base in _BY_PLACE - {"__init__.py", "__main__.py", "conftest.py"}
+                and (not folder or new.startswith(folder + "/"))):
+            return True
+        if any(g != f and _lists_its_package(t, f) for g, t in self.listers.items()):
+            return True
+        name = rf"(?<![\w-]){re.escape(parts[-2])}[./]{re.escape(parts[-1])}(?![\w-])" if len(parts) > 1 else None
+        alone = rf"(?<![\w./-]){re.escape(parts[-1])}(?![\w-])" if parts[-1] in _suffixes(f, self.texts) else None
+        return any(p and re.search(p, self.configs) for p in (name, alone))
 
     def of(self, path: str) -> set[str] | None:
         """The files loading `path`, directly or through others; None when that can't be told."""
         if not path.endswith(".py") or posixpath.basename(path) in _BY_PLACE or path not in self.texts:
             return None
-        if any(f != path and _lists_its_package(t, path) for f, t in self.listers.items()):
-            return None
         seen, todo = {path}, [path]
         while todo:
             f = todo.pop()
-            parts = _dotted(f).split(".")
-            if len(parts) > 1 and re.search(rf"(?<![\w-]){re.escape(parts[-2])}[./]{re.escape(parts[-1])}(?![\w-])", self.configs):
-                return None  # loaded as a plugin: by any process
-            found = {g for name in _suffixes(f, self.texts) for g in self.by_name.get(name, ())}
-            here = posixpath.dirname(f)  # (a script's own folder is on its path)
-            found |= {g for g in self.by_name.get(parts[-1], ()) if posixpath.dirname(g) == here}
-            found |= self.named.get((parts[-1],) if f == path else tuple(parts[-2:]), set())
+            if self._loaded_by_place(f, path):
+                return None
+            found = self.direct(path) if f == path else self._loading(f)
             todo += sorted(found - seen)
             seen |= found
         return seen - {path}
@@ -146,14 +179,10 @@ class Loaders:
         """The files that may read `path` as a file of the tree (where they say LISTS_FILES): those listing files of a folder it is in,
         found from their own place or the repository's top. A test file (`is_test`) reaching out of its
         folder counts though it lists none: it may hand the folder to the code it tests."""
-        out = set()
+        top = {path.split("/")[0], ".", "*", "**"}
+        out = {f for f, first in self.from_here.items() if first & top}
         for f, (climbs, lists) in self.placed.items():
             folder = posixpath.dirname(f)
-            if f == path:
-                continue
-            if lists:
-                if climbs or not folder or path.startswith(folder + "/"):
-                    out.add(f)
-            elif climbs and is_test(f):
+            if lists and (climbs or not folder or path.startswith(folder + "/")) or not lists and climbs and is_test(f):
                 out.add(f)
-        return out
+        return out - {path}

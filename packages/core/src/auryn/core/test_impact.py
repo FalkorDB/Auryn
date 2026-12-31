@@ -6193,7 +6193,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
     loaders: list[new_module.Loaders | None] = []
     moved_in: set[str] = set()  # the files the diff renames or copies
-    loading_tests: dict[tuple[frozenset[str], frozenset[str]], list[str] | None] = {}  # once per answer, as folder_tests
+    loading_tests: dict[tuple[frozenset[str], ...], list[str] | None] = {}  # once per answer, as folder_tests
 
     def tests_loading_new(path: str) -> list[str] | None:
         """The tests a Python file new in the change can reach (new_module.Loaders): those of the files
@@ -6216,13 +6216,18 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             return None
         reading = loaders[0].scanning(path, lambda f: test_module(f) or looks_like_test_file(f)
                                       or _TEST_FILE.search(f) is not None) - found
-        key = frozenset(found), frozenset(reading)
+        unchanged = loaders[0].direct(path) - set(changed)
+        key = frozenset(found), frozenset(reading), frozenset(unchanged)
         if key not in loading_tests:
-            loading_tests[key] = tests_of_loading(found, reading)
+            loading_tests[key] = tests_of_loading(found, reading, unchanged)
         return loading_tests[key]
 
-    def tests_of_loading(found: set[str], reading: set[str]) -> list[str] | None:
-        """The tests of `tests_loading_new`: `found` load the new file, `reading` may read it from the tree."""
+    def tests_of_loading(found: set[str], reading: set[str], unchanged: set[str]) -> list[str] | None:
+        """The tests of `tests_loading_new`: `found` load the new file (`unchanged`: those that already
+        named it, and now find it), `reading` may read it from the tree."""
+        def nodes(files: set[str]) -> list[str]:
+            return [s.id for f in files for s in spans.get(f, ())] + [modules[f] for f in files if f in modules]
+
         listing: list[str] = []  # what lists the files: those functions of a file, when that's all that does
         for f in sorted(reading):
             lines = text_of(f).split("\n")
@@ -6232,15 +6237,19 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 own = list(spans.get(f, ()))
                 listing += [modules[f]] if f in modules else []
             listing += [s.id for s in own]
-        shared = shared_by(listing)
-        if shared is None:  # one runs once per process: what it listed, any test may read
+        # code that runs once per process: what it listed, or now does otherwise, any test may read. (Not that of
+        # a file the change edits to load the new one: the rules for that edit say who reads it)
+        if shared_by(listing + nodes(unchanged)) is None:
             return None
+        once = {i for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_dependent = true "
+                                           "RETURN n.id", nodes(found))}
+        shared = shared_by(listing + [i for i in nodes(found) if i not in once]) or []
         files_ = found | reading
         below = [posixpath.dirname(f) for f in files_ if posixpath.basename(f) == "conftest.py"]
         known = set(spans) | set(modules) | ({r.split("::", 1)[0] for r in listed.ids} if listed else set())
         in_files = files_ | {f for f in known if any(not d or f.startswith(d + "/") for d in below)}
         out = _tests_in_files(graph, spans, in_files, listed, project)
-        ids = [s.id for f in found for s in spans.get(f, ())] + [modules[f] for f in found if f in modules] + listing
+        ids = nodes(found) + listing
         out += [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
                                               "RETURN DISTINCT t.test_ids", ids) for r in tids or ()]
         return [r for r in dict.fromkeys(out + shared) if live(r) and _runnable(r, listed)]
