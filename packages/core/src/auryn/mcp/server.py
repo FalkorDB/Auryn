@@ -44,6 +44,7 @@ from redis.exceptions import ResponseError
 
 from auryn.core import ask as ask_mod
 from auryn.core import compact
+from auryn.core import deep_tools
 from auryn.core import graph_queries as gq
 from auryn.core import hooks
 from auryn.core import ingest
@@ -150,15 +151,14 @@ def _open_folders(ctx: Context) -> ListRoots | None:
     return ListRoots() if capabilities is not None and capabilities.roots is not None else None
 
 
-def _first_folder(roots: ListRootsResult | None) -> Path | None:
-    for root in roots.roots if roots is not None else []:
-        if (path := _uri_path(str(root.uri))) is not None and Path(path).is_dir():
-            return Path(path).resolve()
-    return None
+def _local_folders(roots: ListRootsResult | None) -> tuple[Path, ...]:
+    """The folders of `roots` that are on this machine, each once."""
+    paths = (_uri_path(str(root.uri)) for root in (roots.roots if roots is not None else []))
+    return tuple(dict.fromkeys(Path(p).resolve() for p in paths if p is not None and Path(p).is_dir()))
 
 
 def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *, embed: str | None = None,
-                  follow_open_folder: bool = False, resync: str | None = None) -> MCPServer:
+                  follow_open_folder: bool = False, fixed_graph: bool = False, resync: str | None = None) -> MCPServer:
     """Builds the MCP server with a DEFAULT binding to `graph_name` on `client`.
 
     Graph selection is per-operation: every tool takes an optional `graph` argument naming the
@@ -175,7 +175,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     `follow_open_folder` is for a server its client starts outside any project (see
     project.started_in_plugin_folder): every call asks the client for its open folder, and that folder,
     not `graph_name` and the cwd, is the call's default graph and what a relative `path` is relative to.
-    Per call, since one server may answer sessions in several projects.
+    Per call, since one server may answer sessions in several projects. With `fixed_graph` (the user named
+    the graph) only the paths follow the folder: `graph_name` stays the default.
 
     `resync` is the trigger for a repo this server indexes first (None: the install-time choice)."""
     if resync is not None and resync not in VALID_TRIGGERS:
@@ -184,7 +185,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
     graphs: dict[str, Any] = {default_name: client.select_graph(default_name)}
     state: dict[str, Any] = {"name": default_name}  # the session default; use_graph mutates it
     chosen: dict[Path, str] = {}  # with follow_open_folder: what use_graph chose, per open folder
-    open_folder: contextvars.ContextVar[Path | None] = contextvars.ContextVar("open_folder", default=None)
+    graph_per_folder = follow_open_folder and not fixed_graph
+    open_folders: contextvars.ContextVar[tuple[Path, ...]] = contextvars.ContextVar("open_folders", default=())
 
     server = MCPServer(name="auryn", instructions=INSTRUCTIONS, version="0.2.0")
     exposed = tool_profile(tools)
@@ -204,12 +206,27 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
 
     def _default_graph() -> str:
         """The graph a call without `graph` acts on."""
-        if not follow_open_folder:
+        if not graph_per_folder:
             return state["name"]
-        folder = open_folder.get()
-        if folder is None:
-            raise ValueError(_NO_FOLDER)
+        return _graph_of(_open_folder())
+
+    def _graph_of(folder: Path) -> str:
+        """The default graph of an open folder: what use_graph chose for it, else its own."""
         return chosen.get(folder) or _folder_graph(folder)
+
+    def _open_folder() -> Path:
+        """The one folder this session has open. With several, the client doesn't say which one the user
+        means, and guessing could read or index the wrong project."""
+        folders = open_folders.get()
+        if not folders:
+            raise ValueError(_NO_FOLDER)
+        if len(folders) > 1:
+            listed = "; ".join(f"{f} (graph={_graph_of(f)!r})" if graph_per_folder else str(f)
+                               for f in folders)
+            raise ValueError(f"several project folders are open in this session: {listed} -- say which one: pass its "
+                             + ("graph=<name>, or its absolute path to a tool that takes a path (index_repository "
+                                "builds a missing graph)" if graph_per_folder else "absolute path"))
+        return folders[0]
 
     def _folder_graph(folder: Path) -> str:
         """The graph of a folder: the one it was indexed into itself, else its checkout's, else its own."""
@@ -225,7 +242,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         return asked or (known.trigger if known is not None else resync)
 
     def _current_graph() -> str:
-        """_default_graph, or the server's own when no folder is open: for a listing or the usage log."""
+        """_default_graph, or the server's own when not exactly one folder is open: for a listing or the usage log."""
         try:
             return _default_graph()
         except ValueError:
@@ -235,10 +252,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         """`path` as the user means it: a relative one is relative to the open folder."""
         if not follow_open_folder or Path(path).expanduser().is_absolute():
             return path
-        folder = open_folder.get()
-        if folder is None:
-            raise ValueError(_NO_FOLDER)
-        return str(folder / path)
+        return str(_open_folder() / path)
 
     def _read_graph(name: str | None) -> tuple[Any, str]:
         """The graph a READ acts on: the session default, or an explicit graph that must already
@@ -438,7 +452,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             @functools.wraps(fn)
             def wrapper(*args, **kwargs):
                 if follow_open_folder:
-                    open_folder.set(_first_folder(kwargs.pop("open_folders")))
+                    open_folders.set(_local_folders(kwargs.pop("open_folders")))
                 start = time.monotonic()
                 status, error, result = "ok", None, None
                 try:
@@ -510,11 +524,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(
                 f"no graph named {name!r} on this instance -- call list_graphs() to see what's available"
             )
-        if follow_open_folder:
-            if (folder := open_folder.get()) is None:  # nothing tells this session from another one
-                raise ValueError("no project folder is open in this session, so it can't have a default graph -- "
-                                 f"pass graph={name!r} on each call")
-            chosen[folder] = name
+        if graph_per_folder:
+            if len(open_folders.get()) != 1:  # nothing to keep the choice for
+                raise ValueError("this session doesn't have exactly one project folder open, so it can't have a "
+                                 f"default graph -- pass graph={name!r} on each call")
+            chosen[_open_folder()] = name
         else:
             state["name"] = name
         return {"graph": name, "default": True, **gq.graph_status(_handle(name))}
@@ -529,9 +543,8 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(f"resync must be one of {', '.join(VALID_TRIGGERS)}, got {resync!r}")
         path = _local(path)
         root = resolve_project_root(path)
-        if graph is None and follow_open_folder and open_folder.get() is None:
+        if graph is None and graph_per_folder and len(open_folders.get()) != 1:  # the path says which
             graph = _folder_graph(root)
-        trigger = _trigger(root, resync)
         g, gname = _write_graph(graph)
         # Its turn among this repo's hook / watcher syncs, which write the same project subgraph
         # (core/sync_lock.py).
@@ -545,6 +558,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
                 writer = GraphWriter(g)
                 report = ingest.ingest_directory(writer, path, project_name=project_name, deep=_deep, embed=embed,
                                                  defer_embed=True)
+                # Shared with the CLI (lifecycle.wire_trigger) so the MCP can't skip the registry/hook setup
+                # the CLI does. The repo's trigger is read and kept in this call's turn: an index that
+                # waited for another one keeps the choice that one made.
+                wired = lifecycle.wire_trigger(str(root), gname, project_name, _trigger(root, resync))
             finally:
                 if _deep == "background":
                     # That pass still writes the subgraph after this call has answered: a thread
@@ -557,10 +574,9 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         # Lock released (or handed to the unlock-after-deep thread) -> the vector pass, which can be slow
         # inline on an ad-hoc --host, no longer blocks this repo's queued resyncs.
         ingest.embed_after_ingest(writer, _deep, embed)
-        # Shared with the CLI (lifecycle.wire_trigger) so the MCP can't skip the registry/hook
-        # setup the CLI does.
-        wired = lifecycle.wire_trigger(str(root), gname, project_name, trigger)
-        return {"graph": gname, "resync": wired, **report.to_dict()}
+        # The CLI asks its user before the ingest; here only the agent can ask, so it is told what to ask.
+        missing = deep_tools.for_agent(str(root)) if _deep != "off" else None
+        return {"graph": gname, "resync": wired, **({"missing_tools": missing} if missing else {}), **report.to_dict()}
 
     @tool(writes, "write")
     def ingest_repository(
@@ -772,7 +788,10 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         g, gname = _read_graph(graph)
         repo = sides = None
         if diff is None:
-            repo = str(resolve_project_root(_local(".") if follow_open_folder else None))
+            # with several folders open, the graph the caller named says which one
+            named = [f for f in open_folders.get() if graph_per_folder and _graph_of(f) == gname]
+            here = named[0] if len(named) == 1 else _open_folder() if follow_open_folder else None
+            repo = str(resolve_project_root(str(here) if here else None))
             try:
                 repo = impact_mod.git_toplevel(repo)  # git_diff's paths are relative to the top
                 diff = impact_mod.git_diff(repo, base, head)

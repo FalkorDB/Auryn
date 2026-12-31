@@ -4,15 +4,19 @@ works on the folder the client says is open, and indexing sets up only the resyn
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import os
 from pathlib import Path
+from types import SimpleNamespace
 
 import git
 import pytest
+from click.testing import CliRunner
 from mcp.client import Client
 from mcp_types import ListRootsResult, Root
 
-from auryn.core.app_config import get_repo
+from auryn.cli import cli
+from auryn.core.app_config import RepoRegistration, get_repo, register_repo
 from auryn.core.project import default_graph_name, started_in_plugin_folder
 from auryn.mcp.server import _uri_path, create_server
 
@@ -230,3 +234,84 @@ def test_a_file_uri_becomes_this_systems_path():
     share = "\\\\fileserver\\share\\project" if os.name == "nt" else None
     assert _uri_path("file://fileserver/share/project") == share
     assert _uri_path("https://example.com/share/project") is None
+
+
+def test_with_several_open_folders_it_asks_which_one(falkordb_connection, graph, repos):
+    server = _follower(falkordb_connection, graph, tools="all", resync="manual")
+    both = list(repos.values())
+    for tool, args in (("locate", {"name": "charge"}), ("index_repository", {}), ("ingest_repository", {"repo_uri": "."})):
+        refused = _call(server, tool, args, *both)
+        assert refused.is_error
+        for root in both:  # what to pass instead
+            assert str(root) in refused.content[0].text and default_graph_name(root) in refused.content[0].text
+    assert get_repo(str(both[0])) is get_repo(str(both[1])) is None
+
+    for root in both:
+        done = _call(server, "index_repository", {"path": str(root), "deep": "off"}, *both).structured_content
+        assert done["graph"] == default_graph_name(root)
+    found = _call(server, "locate", {"name": "refund", "graph": default_graph_name(repos["two"])}, *both)
+    assert "refund" in found.content[0].text
+    assert _call(server, "use_graph", {"name": default_graph_name(repos["two"])}, *both).is_error
+    assert not _call(server, "list_graphs", {}, *both).is_error
+
+
+def test_a_named_graph_says_which_open_folders_changes_to_read(falkordb_connection, graph, repos):
+    server = _follower(falkordb_connection, graph, tools="all", resync="manual")
+    root, both = repos["two"], list(repos.values())
+    git.Repo(root).git.add(A=True)
+    git.Repo(root).git.execute(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"])
+    _call(server, "index_repository", {"path": str(root), "deep": "off"}, *both)
+    (root / "pay.py").write_text((root / "pay.py").read_text().replace("return b", "return b + 1"))
+    assert _call(server, "impact_of_diff", {}, *both).is_error
+    done = _call(server, "impact_of_diff", {"graph": default_graph_name(root)}, *both)
+    assert not done.is_error, done.content
+    assert "charge" in str(done.structured_content["changed_symbols"])
+
+
+def test_a_folder_reported_twice_is_one_folder(falkordb_connection, graph, repos):
+    root = repos["two"]
+    status = _call(_follower(falkordb_connection, graph), "auryn_status", {}, root, root)
+    assert status.structured_content["graph"] == default_graph_name(root)
+
+
+def test_a_graph_the_user_named_is_the_default_and_paths_still_follow(falkordb_connection, graph, repos):
+    server = _follower(falkordb_connection, graph, fixed_graph=True)
+    refused = _call(server, "index_repository", {"deep": "off"})
+    assert refused.is_error and "no project folder" in refused.content[0].text  # not the plugin's own folder
+    assert _call(server, "index_repository", {"deep": "off"}, *repos.values()).is_error
+    done = _call(server, "index_repository", {"deep": "off"}, repos["two"]).structured_content
+    assert done["graph"] == graph.name and done["repo_uri"] == str(repos["two"])
+    assert "refund" in _call(server, "locate", {"name": "refund"}).content[0].text
+
+
+@pytest.mark.parametrize("args, env, fixed", [([], None, False), (["--graph-name", "g"], None, True), ([], "g", True)])
+def test_the_command_follows_the_open_folder_even_with_a_named_graph(monkeypatch, args, env, fixed):
+    made = {}
+    monkeypatch.setattr("auryn.mcp.server.create_server", lambda *a, **kw: made.update(kw) or SimpleNamespace(run=str))
+    monkeypatch.setattr("auryn.cli._resolve_connection", lambda *a: None)
+    monkeypatch.setattr("auryn.cli.connect_client", lambda config: None)
+    if env:
+        monkeypatch.setenv("AURYN_GRAPH", env)
+    done = CliRunner().invoke(cli, ["mcp", *args])
+    assert done.exit_code == 0, done.output
+    assert (made["follow_open_folder"], made["fixed_graph"]) == (True, fixed)
+
+
+def test_an_index_that_waited_keeps_the_choice_made_meanwhile(falkordb_connection, graph, repos, monkeypatch):
+    root = repos["two"]
+    kept_in_turn = []
+
+    @contextlib.contextmanager
+    def another_index_first(*_args, **_kwargs):
+        register_repo(RepoRegistration(local_dir=str(root), graph_name=default_graph_name(root), trigger="manual"))
+        yield True
+        kept_in_turn.append(get_repo(str(root)).trigger)
+
+    register_repo(RepoRegistration(local_dir=str(root), graph_name=default_graph_name(root)))  # the install default
+    monkeypatch.setattr("auryn.mcp.server.sync_lock", another_index_first)
+    monkeypatch.setattr("auryn.core.watcher.ensure_watcher", lambda: True)  # starts no process here
+    server = _follower(falkordb_connection, graph)
+    done = _call(server, "index_repository", {"deep": "off"}, root).structured_content
+    assert done["resync"]["trigger"] == "manual" and _hooks(root) == []
+    _call(server, "index_repository", {"deep": "off", "resync": "save"}, root)
+    assert kept_in_turn == ["manual", "save"]  # written before the next index gets its turn

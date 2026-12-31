@@ -213,7 +213,7 @@ def _family_times(listed: list[str], measured) -> dict[str, float]:
     module built into a library and a binary): each run is counted.)"""
     want: dict[str, int] = defaultdict(int)
     for rid in listed:
-        want[test_impact._PARAMS.sub("", rid)] += 1
+        want[test_impact._PARAMS.sub("", rid)] += 1  # (as the graph keys durations: a command's id has no path)
     got: dict[str, list[float]] = defaultdict(list)
     for rid, secs in (measured.items() if isinstance(measured, dict) else measured):
         got[test_impact._PARAMS.sub("", rid)].append(secs)
@@ -826,6 +826,7 @@ def pytest_make_collect_report(collector):
 _FIXTURES_PLUGIN = """\
 import itertools, json, os
 import pytest
+import auryn_childcov
 _s = {"phase": None, "item": None, "stack": [], "active": {}, "users": {}, "deps": {}, "n": itertools.count()}
 def _cov(config):  # the Coverage pytest-cov switches per test (`--cov-context=test`), while started
     ctx = config.pluginmanager.getplugin("_cov_contexts")
@@ -841,7 +842,7 @@ def _cov(config):  # the Coverage pytest-cov switches per test (`--cov-context=t
 def _switch(config, context):
     cov = _cov(config)
     if cov is not None and context:
-        os.environ["AURYN_COV_CONTEXT"] = context  # a child process started now records under it
+        auryn_childcov.under(context)  # a child process started now records under it
         try:
             cov.switch_context(context)
         except Exception:  # coverage stopped already (session teardown): nothing to record
@@ -850,7 +851,7 @@ def _back(config):
     _switch(config, _s["stack"][-1] if _s["stack"] else _s["phase"])
 def _phase(item, when):  # the context pytest-cov switches to for each phase of a test
     _s["item"], _s["phase"] = item.nodeid, item.nodeid + "|" + when
-    os.environ["AURYN_COV_CONTEXT"] = _s["phase"]
+    auryn_childcov.under(_s["phase"])
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_setup(item):
     _phase(item, "setup")
@@ -876,6 +877,7 @@ def pytest_runtest_teardown(item):  # before any fixture tears down: those of th
 def pytest_runtest_logfinish(nodeid, location):
     yield
     _s["item"] = _s["phase"] = None
+    auryn_childcov.between()
 def _defs(item):  # the fixtures the test got (a test skipped by a mark got none), else its closure
     used = None if _s.get("partial") else getattr(getattr(item, "_request", None), "_fixture_defs", None)
     by_name = getattr(getattr(item, "_fixtureinfo", None), "name2fixturedefs", None) or {}
@@ -1077,6 +1079,12 @@ def _fixture_users(prefix: str) -> dict[str, tuple[str, set[str]]]:
     return out
 
 
+# Our `--cov=.` beside a project's coverage `include` makes coverage.py warn as it starts; in a project that
+# makes warnings errors (`filterwarnings = error`) that ended the run with nothing recorded. This warning
+# only: its others (conflicting dynamic contexts) mean a recording under the wrong test ids.
+_QUIET_COVERAGE = ["-W", "ignore:--include is ignored because --source is set"]
+
+
 def _import_contexts(py, cwd, env, r, tmp, xdist: bool, log) -> tuple[str | None, dict[str, set[str]]]:
     """A `--collect-only` run (seconds: it only imports the test modules) recording what each test
     module's import ran: (its coverage report, the modules first imported by each). (None, {}) if
@@ -1086,7 +1094,7 @@ def _import_contexts(py, cwd, env, r, tmp, xdist: bool, log) -> tuple[str | None
     prefix, data, js = (os.path.join(tmp, n) for n in ("imports", ".coverage-imports", "import-coverage.json"))
     ienv = dict(env, COVERAGE_FILE=data, AURYN_IMPORTS_OUT=prefix)
     cmd = py + ["-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-q", "--cov=.", "--cov-context=test",
-                "--cov-report=", "-p", "auryn_imports",
+                "--cov-report=", "-p", "auryn_imports", *_QUIET_COVERAGE,
                 # in this process, whatever the project's addopts say (`-n auto --dist loadgroup`):
                 # with any xdist distribution left on, pytest-cov sets up for workers that never
                 # start and records no import contexts at all
@@ -1190,12 +1198,13 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     # one `path::test` line per test, whatever verbosity the project's addopts or PYTEST_ADDOPTS ask
     # for (both go before these arguments): a `-v` there prints a tree instead, a `-q` (pytest's own
     # documented `-ra -q`) per-file counts -- the last --verbosity given wins
-    listing = py + ["-m", "pytest", "--collect-only", "-p", "no:cacheprovider", "--verbosity=-1"]
+    listing = py + ["-m", "pytest", "--collect-only", "-p", "no:cacheprovider", "--verbosity=-1",
+                    *_QUIET_COVERAGE]  # (the project's addopts may hold --cov)
     def run_cmd(junit):
         # --maxfail=0 (no limit) after the project's addopts: a `-x` / `--maxfail` there would stop
         # the run at the first failures, leaving the rest of the suite unrecorded
         return py + ["-m", "pytest", "-p", "no:cacheprovider", "--cov=.", "--cov-context=test",
-                     "--cov-report=", f"--junitxml={junit}", "-q", "--maxfail=0"]
+                     "--cov-report=", f"--junitxml={junit}", "-q", "--maxfail=0", *_QUIET_COVERAGE]
     out.commands += [shlex.join(listing), shlex.join(run_cmd("<tmp>/junit.xml"))]
     if dry:
         return
@@ -1336,10 +1345,10 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         # or another test run in its place (a collection hook), the rest never ran. Parameter cases
         # by count: their ids may differ from one process to the next (built from sets, reprs).
         reported = _junit_cases(junit)
-        bare = {(c, test_impact._PARAMS.sub("", n)) for c, n in reported}
-        missing = [i for i in ids if _junit_key(test_impact._PARAMS.sub("", i)) not in bare]
+        bare = {(c, n.split("[", 1)[0] if c else _bare_id(n)) for c, n in reported}
+        missing = [i for i in ids if not any(k in bare for k in _junit_keys(_bare_id(i)))]
         if not missing and len(reported) < len(ids):
-            missing = [i for i in ids if _junit_key(i) not in reported] or ids
+            missing = [i for i in ids if not any(k in reported for k in _junit_keys(i))] or ids
         if missing:
             raise ValueError(f"pytest reported no outcome for {len(missing)} of the {len(ids)} tests it listed "
                              f"(e.g. {missing[0]}): the run stopped early (--stepwise, --exitfirst in addopts?) "
@@ -1347,12 +1356,12 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         failed = [_prefix(r.root, i) for i in _junit_failures(junit, cwd)]
         # each passing case's time, by the id its run recorded (a case's id may differ from the listing's)
         times, base = _junit_times(junit), (r.root + "/" if r.root else "")
-        measured = {rid: times[_junit_key(rid[len(base):])] for rid in cov
-                    if rid.startswith(base) and _junit_key(rid[len(base):]) in times}
+        measured = {rid: times[k] for rid in cov if rid.startswith(base)
+                    and (k := next((k for k in _junit_keys(rid[len(base):]) if k in times), None)) is not None}
         _record_times(out, r.name, [_prefix(r.root, i) for i in ids], measured)
         for f in failed:  # failed before running a line of the repository: still recorded as failed
             cov.setdefault(f, {})
-        ran_bare = {test_impact._PARAMS.sub("", k) for k in cov}
+        ran_bare = {_bare_id(k) for k in cov}
         for u in unmeasured:  # skipped before a context of its own: still recorded, to be marked
             if u not in ran_bare:
                 cov[u] = {}
@@ -1396,13 +1405,27 @@ def _junit_times(path: str) -> dict[tuple[str, str], float]:
 
 
 def _junit_key(nodeid: str) -> tuple[str, str]:
-    """A pytest node id as its junit report names it (pytest's own junitxml.mangle_test_address):
-    `a/test_x.py::C::t[p]` -> ("a.test_x.C", "t[p]")."""
+    """A pytest node id as pytest >= 9.2's junit report names it (`junitxml.mangle_test_address`):
+    `a/test_x.py::C::t[p]` -> ("a.test_x.C", "t[p]"), keeping brackets in folder or file names."""
+    bare = _bare_id(nodeid)
+    names = bare.split("::")
+    names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))
+    names[-1] += nodeid[len(bare):]
+    return ".".join(names[:-1]), names[-1]
+
+
+def _junit_keys(nodeid: str) -> tuple[tuple[str, str], ...]:
+    """The (classname, name) keys pytest's junit report may use for `nodeid`: pytest >= 9.2's form,
+    and pytest < 9.2's too when the path before `::` holds `[` (`("", "tests.[one]/test_x.py::t[p]")`)."""
+    key = _junit_key(nodeid)
     path, bracket, params = nodeid.partition("[")
+    if not bracket or "::" in path:
+        return (key,)
     names = path.split("::")
     names[0] = re.sub(r"\.py$", "", names[0].replace("/", "."))
     names[-1] += bracket + params
-    return ".".join(names[:-1]), names[-1]
+    legacy = (".".join(names[:-1]), names[-1])
+    return (key, legacy) if legacy != key else (key,)
 
 
 def _merge_coverage(into: dict[str, dict[str, set[int]]], more: dict[str, dict[str, set[int]]]) -> None:
@@ -1414,10 +1437,31 @@ def _merge_coverage(into: dict[str, dict[str, set[int]]], more: dict[str, dict[s
             dst.setdefault(path, set()).update(lines)
 
 
+def _split_classname(classname: str) -> list[str]:
+    """A junit classname's parts: split at each `.` outside a folder's `[...]` (pytest 9.2 names
+    `tests/[a.b]/test_x.py` `tests.[a.b].test_x`); an unmatched `]` opens nothing."""
+    parts, depth, start = [], 0, 0
+    for k, ch in enumerate(classname):
+        if ch == "[":
+            depth += 1
+        elif ch == "]" and depth:
+            depth -= 1
+        elif ch == "." and not depth:
+            parts.append(classname[start:k])
+            start = k + 1
+    return parts + [classname[start:]]
+
+
 def _junit_module_id(case, cwd: str) -> str | None:
     """A junit testcase's pytest id: classname `pkg.tests.test_x.TestC` + name ->
     `pkg/tests/test_x.py::TestC::name`, the module part being the longest prefix that is a file."""
-    parts, name = case.get("classname", "").split("."), case.get("name", "")
+    classname, name = case.get("classname", ""), case.get("name", "")
+    if not classname and "::" in name:  # pytest < 9.2 when a folder above the module holds `[`
+        head, _, rest = name.partition("::")
+        before, bracket, after = head.partition("[")
+        mod = before.replace(".", "/") + bracket + after
+        return f"{mod}::{rest}" if os.path.exists(os.path.join(cwd, mod)) else None
+    parts = _split_classname(classname)
     for k in range(len(parts), 0, -1):
         mod = "/".join(parts[:k]) + ".py"
         if os.path.exists(os.path.join(cwd, mod)):
@@ -1441,7 +1485,7 @@ def _junit_skipped(path: str, cwd: str) -> tuple[list[str], list[str]]:
         failed = case.find("failure") is not None or case.find("error") is not None
         not_run = skip is not None and (skip.get("type") != "pytest.xfail"
                                         or (skip.get("message") or "").startswith("[NOTRUN]"))
-        outcome[test_impact._PARAMS.sub("", rid)].add(not_run and not failed)
+        outcome[_bare_id(rid)].add(not_run and not failed)
     return (sorted(rid for rid, skips in outcome.items() if skips == {True}),
             sorted(rid for rid, skips in outcome.items() if False in skips))
 
@@ -1455,7 +1499,7 @@ def _junit_skipped_cases(path: str, cwd: str) -> list[str]:
     for case in ET.parse(path).iter("testcase"):
         rid = _junit_module_id(case, cwd)
         skip = case.find("skipped")
-        if rid is None or rid == test_impact._PARAMS.sub("", rid) or skip is None:
+        if rid is None or rid == _bare_id(rid) or skip is None:
             continue
         if case.find("failure") is None and case.find("error") is None and (
                 skip.get("type") != "pytest.xfail" or (skip.get("message") or "").startswith("[NOTRUN]")):

@@ -233,11 +233,14 @@ class Outcomes:
 # attribute, a platform filter, xUnit v3's `SkipWhen` / `SkipUnless`).
 _TEST_ATTR = re.compile(r"(?:Fact|Theory|Test|TestMethod|DataTestMethod|TestCase)(?:Attribute)?$")
 _CASE_ATTR = re.compile(r"(?:InlineData|TestCase|DataRow)(?:Attribute)?$")  # one case of a theory
-_CONDITIONAL = re.compile(r"\b(?:SkipWhen|SkipUnless|SkipType|SkipExceptions)\s*=")
+_CONDITIONAL = re.compile(r"\b(?:SkipWhen|SkipUnless|SkipType|SkipExceptions|Until)\s*=")  # NUnit: Ignore(Until = date)
 _SKIP_ARG = re.compile(r'\bSkip\s*=\s*\x00(\d+)\x00')
 _IGNORE_ARG = re.compile(r'^\s*\(\s*(?:\x00(\d+)\x00)?')
-_TYPE_DECL = re.compile(r"\b(?:class|record|struct)\s+(\w+)\s*(?:<[^{;()]*?>)?\s*(?:\([^)]*\))?\s*"
-                        r"(?::\s*([^{;]+?))?\s*(?:where\b[^{;]*)?\{")
+_TYPE_DECL = re.compile(
+    r"((?:\[[^\[\]]*\]\s*)*)"
+    r"(?:(?:public|protected|internal|private|static|abstract|sealed|partial|readonly|ref|unsafe|new|file)\s+)*"
+    r"\b(?:class|struct|record(?:\s+(?:class|struct))?)\s+(\w+)\s*(?:<[^{;()]*?>)?\s*(?:\([^)]*\))?\s*"
+    r"(?::\s*([^{;]+?))?\s*(?:where\b[^{;]*)?\{")
 _METHOD_DECL = re.compile(
     r"((?:\[[^\[\]]*\]\s*)*)"  # the attribute lists
     r"((?:(?:public|protected|internal|private|static|virtual|override|abstract|async|sealed|new|unsafe|extern)\s+)+)"
@@ -390,6 +393,18 @@ def _parents(ns: str) -> list[str]:
     return [".".join(parts[:k]) for k in range(len(parts), -1, -1)]
 
 
+def _type_skip_reasons(attrs: list[tuple[str, str]], strings: list[str]) -> set[str]:
+    """Static skip reasons declared on a class: NUnit's and MSTest's `[Ignore("...")]`. No framework
+    skips a class through another attribute's `Skip = "..."` (xUnit has no class-level skip), so a
+    `Skip` on any other class attribute is metadata, not a skip."""
+    reasons: set[str] = set()
+    for name, args in attrs:
+        if re.match(r"Ignore(?:Attribute)?$", name) and not _CONDITIONAL.search(args):
+            m = _IGNORE_ARG.match(args)
+            reasons.add(strings[int(m.group(1))].strip() if m and m.group(1) else "")
+    return reasons
+
+
 class StaticSkips:
     """The C# test methods of a repository whose skips are static, by class: what they declare and
     what each class extends, read from the sources (comments and string contents ignored). A type is
@@ -403,6 +418,7 @@ class StaticSkips:
     def __init__(self, root: str):
         # (project, container, name) -> bases [(name, scopes)], {method: declaration}
         self.types: dict[tuple[str, str, str], tuple[list[tuple[str, list[list[str]] | None]], dict[str, _Decl]]] = {}
+        self.type_skips: dict[tuple[str, str, str], set[str]] = {}
         self.by_name: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
         self.by_file: dict[tuple[str, tuple[str, ...]], tuple[str, str, str]] = {}  # (path, nesting) -> type
         files = []
@@ -472,11 +488,7 @@ class StaticSkips:
             steps.append([u for p, u in usings if not any(d[0] < p < d[1] for d in decls)] + global_usings)
             return ns, [s for s in steps if s]
 
-        spans = []  # (open, close, name, bases as written)
-        for m in _TYPE_DECL.finditer(code):
-            o = m.end() - 1
-            bases = [re.sub(r"[<(].*", "", b, flags=re.S).strip() for b in _split_top(m.group(2) or "")]
-            spans.append((o, close.get(o, len(code)), m.group(1), [b for b in bases if b]))
+        spans = []  # (open, close, name, bases as written, skip reasons)
         # `#if` ... `#endif` regions: a type declared in one may not be compiled (its skips are unknown)
         regions, depth_at = [], []
         for m in re.finditer(r"^[ \t]*#[ \t]*(if|endif)\b", code, re.M):
@@ -485,13 +497,23 @@ class StaticSkips:
             elif depth_at:
                 regions.append((depth_at.pop(), m.start()))
         regions += [(a, len(code)) for a in depth_at]
+        for m in _TYPE_DECL.finditer(code):
+            o = m.end() - 1
+            bases = [re.sub(r"[<(].*", "", b, flags=re.S).strip() for b in _split_top(m.group(3) or "")]
+            start = max(code.rfind(ch, 0, m.start(1)) for ch in ";{}")
+            in_region = any(a < m.start(2) < b for a, b in regions)
+            has_directive = "#" in code[start + 1:m.start(2)]
+            skips = set() if (in_region or has_directive) else _type_skip_reasons(_attributes(m.group(1)), strings)
+            spans.append((o, close.get(o, len(code)), m.group(2), [b for b in bases if b], skips))
         owners = []
-        for o, c, name, bases in spans:
+        for o, c, name, bases, skips in spans:
             nesting = tuple(x[2] for x in spans if x[0] < o < x[1])
             ns, steps = lookup(o, nesting)
             key = (project, ".".join(filter(None, [ns, *nesting])), name)
             self.by_file[(path, (*nesting, name))] = key
             self.by_name[name].add(key)
+            if skips:
+                self.type_skips.setdefault(key, set()).update(skips)
             got = self.types.setdefault(key, ([], {}))
             for written in bases:
                 qualifier, _, simple = written.rpartition(".")
@@ -562,6 +584,8 @@ class StaticSkips:
         key = self.by_file.get((path, tuple(rest.split("::"))))
         if key is None:
             return set()
+        # a class's own [Ignore], in any partial part: NUnit's and MSTest's aren't inherited
+        class_skips = self.type_skips.get(key, set())
         out = set()
         for method, reasons in outcomes.reasons.items():
             decls = self._declarations(key, method, set())
@@ -570,7 +594,8 @@ class StaticSkips:
             d = decls[0]
             if d.conditional:
                 continue
-            if all(r in d.whole or d.cases.get(r, 0) >= count for r, count in reasons.items()):
+            whole = d.whole | class_skips
+            if all(r in whole or d.cases.get(r, 0) >= count for r, count in reasons.items()):
                 out.add(method)
         return out
 
