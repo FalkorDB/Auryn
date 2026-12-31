@@ -4004,44 +4004,88 @@ def _python_header_lines(text: str | None, keep_lambdas: bool = False) -> set[in
 # see it (and every rule for a changed function applies to them: code run once per process, a cache).
 _PURE_BUILTINS = {"frozenset": frozenset, "tuple": tuple, "set": set, "list": list}
 _DYNAMIC_NAMESPACE = {"globals", "vars", "locals", "eval", "exec", "__annotations__", "__import__", "dir"}
-# (methods that change the object they are called on: a call of one on state a function doesn't own)
-_MUTATORS = {"append", "extend", "insert", "update", "add", "discard", "remove", "pop", "popitem", "clear",
-             "setdefault", "sort", "reverse", "write", "writelines", "put", "put_nowait", "register",
-             "__setitem__", "__delitem__", "__setattr__", "__delattr__", "set", "setattr", "putenv", "unsetenv"}
+# What a function run as modules load may call and still change nothing outside itself: builtins and
+# library calls that only read, and methods that only read (on an object of unknown type, by convention).
+_SAFE_BUILTINS = {"len", "str", "int", "float", "bool", "bytes", "list", "dict", "set", "tuple", "frozenset",
+                  "sorted", "isinstance", "issubclass", "min", "max", "sum", "any", "all", "enumerate", "zip",
+                  "range", "repr", "abs", "round", "hash", "reversed", "type", "callable", "hasattr", "format"}
+_SAFE_DOTTED = {"os.environ.get", "os.getenv", "os.fspath", "os.getcwd", "shutil.which", "sys.intern",
+                "re.compile", "re.match", "re.search", "re.fullmatch", "re.escape", "re.sub", "re.split",
+                "re.findall", "re.finditer"}
+_SAFE_DOTTED_PREFIXES = ("os.path.", "posixpath.", "ntpath.")
+_READ_METHODS = {"strip", "lstrip", "rstrip", "split", "rsplit", "join", "startswith", "endswith", "lower",
+                 "upper", "replace", "format", "partition", "rpartition", "splitlines", "get", "keys", "values",
+                 "items", "copy", "count", "index", "find", "rfind", "casefold", "removeprefix", "removesuffix",
+                 "isdigit", "isidentifier", "encode", "decode", "match", "search", "fullmatch", "group", "groups"}
+_FRESH_CALLS = {"list", "dict", "set", "tuple", "frozenset", "sorted", "str"}
 
 
-def _writes_outside(fn) -> bool:
-    """Whether a function's own body may change state outside its locals: a `global` or `nonlocal`, an
-    assignment or `del` of an attribute or an item of a name it doesn't bind itself, a mutating method
-    called on one (`REGISTRY.append(x)`, `os.environ.update(...)`), `setattr`/`delattr`/`exec`/`eval`.
-    (A nested function or class is part of its body: what it does, it does when called.)"""
+def _changes_nothing(fn, project_calls: set[str]) -> bool:
+    """Whether a function's own body provably changes no state outside itself (what it did as modules
+    loaded is then only what it returned): no `global`/`nonlocal`; an attribute or item assigned,
+    deleted or changed in place only on an object it made itself (`out = []`, not `out = registry.VALUES`
+    nor a parameter); every call one of _SAFE_BUILTINS / _SAFE_DOTTED, a read-only method
+    (_READ_METHODS), a method of an object it made, or one named in `project_calls` (the project's
+    functions it calls: the caller checks those). An exception built to be raised is no change."""
     import ast
 
-    local = {a.arg for a in ast.walk(fn.args) if isinstance(a, ast.arg)}
+    def fresh(v) -> bool:
+        return isinstance(v, (ast.List, ast.Dict, ast.Set, ast.Tuple, ast.ListComp, ast.DictComp, ast.SetComp,
+                              ast.GeneratorExp, ast.Constant, ast.JoinedStr)) or (
+            isinstance(v, ast.Call) and isinstance(v.func, ast.Name) and v.func.id in _FRESH_CALLS)
+
+    binds: dict[str, bool] = {}  # name -> every binding of it in the function is a new object
     for n in ast.walk(fn):
-        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
-            local.add(n.id)
+        if isinstance(n, ast.Assign):
+            for t in n.targets:
+                for x in ast.walk(t):
+                    if isinstance(x, ast.Name):
+                        binds[x.id] = binds.get(x.id, True) and fresh(n.value) and isinstance(t, ast.Name)
+        elif isinstance(n, (ast.AnnAssign, ast.AugAssign)) and isinstance(n.target, ast.Name):
+            binds[n.target.id] = binds.get(n.target.id, True) and isinstance(n, ast.AnnAssign) and \
+                n.value is not None and fresh(n.value)
+        elif isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store) and n.id not in binds:
+            binds[n.id] = False  # (a loop target, `with ... as`, a walrus: what it names isn't its own)
+    for a in ast.walk(fn.args):
+        if isinstance(a, ast.arg):
+            binds[a.arg] = False
+    own = {k for k, v in binds.items() if v}
 
     def root(x):
-        while isinstance(x, (ast.Attribute, ast.Subscript, ast.Call)):
-            x = x.func if isinstance(x, ast.Call) else x.value
+        while isinstance(x, (ast.Attribute, ast.Subscript)):
+            x = x.value
         return x.id if isinstance(x, ast.Name) else None
 
+    def dotted(x) -> str:
+        parts = []
+        while isinstance(x, ast.Attribute):
+            parts.append(x.attr)
+            x = x.value
+        return ".".join([x.id] + parts[::-1]) if isinstance(x, ast.Name) else ""
+
+    raised = {id(x) for r in ast.walk(fn) if isinstance(r, ast.Raise) for x in ast.walk(r)}
     for n in ast.walk(fn):
         if isinstance(n, (ast.Global, ast.Nonlocal)):
-            return True
+            return False
         if isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)) \
-                and root(n.value) not in local:
-            return True
-        if isinstance(n, ast.Call):
-            if isinstance(n.func, ast.Name) and n.func.id in ("setattr", "delattr", "exec", "eval", "globals",
-                                                              "vars", "__import__"):
-                return True
-            if isinstance(n.func, ast.Attribute) and n.func.attr in _MUTATORS and root(n.func.value) not in local:
-                return True
-    return False
-_BUILTIN_TYPES = {"str", "bytes", "int", "float", "bool", "complex", "object", "list", "tuple", "set",
-                  "frozenset", "dict", "type"}
+                and root(n) not in own:
+            return False
+        if not isinstance(n, ast.Call) or id(n) in raised:
+            continue
+        f = n.func
+        if isinstance(f, ast.Name):
+            if f.id not in _SAFE_BUILTINS and f.id not in project_calls:
+                return False
+        elif isinstance(f, ast.Attribute):
+            name = dotted(f)
+            if (name in _SAFE_DOTTED or name.startswith(_SAFE_DOTTED_PREFIXES) or f.attr in _READ_METHODS
+                    or f.attr in project_calls or root(f.value) in own
+                    or isinstance(f.value, (ast.Constant, ast.JoinedStr))):
+                continue
+            return False
+        else:
+            return False
+    return True
 
 
 def _pure_value(node, re_names: set[str], bound: set[str]):
@@ -4137,13 +4181,12 @@ class _PythonLayout:
             elif isinstance(node, ast.ExceptHandler) and node.name:  # `except E as set:`
                 bound.add(node.name)
         re_names -= bound
+        if any(isinstance(n, ast.Attribute) and isinstance(n.ctx, (ast.Store, ast.Del)) and isinstance(n.value, ast.Name)
+               and n.value.id in re_names for n in ast.walk(tree)):
+            re_names = set()  # (`re.compile = ...`: no longer the library's)
         if star:  # what a star import binds isn't known: no name is the builtin, nor `re`
             bound |= set(_PURE_BUILTINS)
             re_names = set()
-        # (an annotation Python evaluates as the module loads -- no `from __future__ import annotations`
-        # -- may fail or run code: only a string or a builtin type the module doesn't rebind)
-        postponed = any(isinstance(st, ast.ImportFrom) and st.module == "__future__"
-                        and any(a.name == "annotations" for a in st.names) for st in tree.body)
         per_line: dict[int, int] = {}  # (statements sharing a line: `C = 1; assert C`)
         for st in tree.body:
             for ln in range(st.lineno, (st.end_lineno or st.lineno) + 1):
@@ -4153,13 +4196,9 @@ class _PythonLayout:
         for st in tree.body:
             if any(per_line[ln] > 1 for ln in range(st.lineno, (st.end_lineno or st.lineno) + 1)):
                 continue
+            # (an annotated one changes `__annotations__` too, which code may read without naming it)
             if isinstance(st, ast.Assign) and all(isinstance(t, ast.Name) for t in st.targets):
                 targets = list(st.targets)
-            elif (isinstance(st, ast.AnnAssign) and isinstance(st.target, ast.Name) and st.value is not None
-                  and (postponed or (isinstance(st.annotation, ast.Constant) and isinstance(st.annotation.value, str))
-                       or (isinstance(st.annotation, ast.Name) and st.annotation.id in _BUILTIN_TYPES
-                           and st.annotation.id not in bound))):
-                targets = [st.target]
             else:
                 continue
             try:
@@ -4184,6 +4223,9 @@ class _PythonLayout:
         reached as a whole (`globals()`, `vars()`, `sys.modules`, a module `__getattr__`)."""
         import ast
 
+        literal_imports = {id(c.func) for c in ast.walk(self.tree) if isinstance(c, ast.Call)
+                           and isinstance(c.func, ast.Name) and c.func.id == "__import__" and c.args
+                           and isinstance(c.args[0], ast.Constant) and isinstance(c.args[0].value, str)}
         in_body: set[int] = set()  # (the nodes of function bodies: not a header's, run at load)
         for node in ast.walk(self.tree):
             if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
@@ -4197,8 +4239,9 @@ class _PythonLayout:
                 return None
             elif isinstance(node, ast.Constant) and isinstance(node.value, str) and node.value in names:
                 return None
-            elif isinstance(node, ast.Name) and node.id in _DYNAMIC_NAMESPACE:
-                return None
+            elif isinstance(node, ast.Name) and node.id in _DYNAMIC_NAMESPACE and not (
+                    node.id == "__import__" and id(node) in literal_imports):
+                return None  # (`__import__("re")` reaches another module, not this one's names)
             elif isinstance(node, ast.Attribute) and (node.attr == "__dict__" or node.attr in names or (
                     node.attr == "modules" and isinstance(node.value, ast.Name) and node.value.id == "sys")):
                 return None  # (`lib.NAME`: the module may read its own constant through itself)
@@ -6526,6 +6569,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
         aliases = {a.asname for n in ast.walk(lay.tree) if isinstance(n, (ast.Import, ast.ImportFrom))
                    for a in n.names if a.asname and a.name.split(".")[-1] == stem}
+        for _ in range(3):  # (and a name assigned the module: `subject = lib`)
+            aliases |= {t.id for n in ast.walk(lay.tree) if isinstance(n, (ast.Assign, ast.AnnAssign, ast.NamedExpr))
+                        and n.value is not None and isinstance(n.value, (ast.Name, ast.Attribute))
+                        and (getattr(n.value, "id", None) in aliases | {stem} or getattr(n.value, "attr", None) == stem)
+                        for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)}
         def is_mod(n) -> bool:
             return (isinstance(n, ast.Name) and (n.id == stem or n.id in aliases)) or (
                 isinstance(n, ast.Attribute) and n.attr == stem)
@@ -6604,7 +6652,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 else:
                     names |= old.pure[ln]
         lines = new.readers(names) if names else []
-        if lines is None or any(n.startswith("__") and n.endswith("__") for n in names):
+        if lines is None or any(n.startswith("__") and n.endswith("__") or not new.readers({n}) for n in names):
             return None
         if names and any(may_name(f, n, path) for f in python_files() if f != path for n in names):
             return None
@@ -6657,7 +6705,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         defs = [n for n in own.tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name]
         if len(defs) != 1 or defs[0].decorator_list:
             return None  # (a method, a definition under `if`, or one a decorator may call or register)
-        if depth == 0 and not effect_free(s, defs[0], set()):
+        if not effect_free(s, set()):
             return None  # (what it changed as modules loaded, tests that never call it may read)
         out: list[str] = []
         cause = False  # what ran it as modules loaded: none found, and something did -- unknown
@@ -6720,28 +6768,35 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                         cause = cause or more[1]
         return out, cause
 
-    def effect_free(s: Span, node, seen: set[str], depth: int = 0) -> bool:
-        """Whether a function, and what it calls (CALLS, to a depth), changes no state outside its
-        locals (_writes_outside): what it did as modules loaded is then only what it returned."""
+    def effect_free(s: Span, seen: set[str], depth: int = 0) -> bool:
+        """Whether a Python function changes no state outside itself, on both sides of the change, nor
+        does any function of the project it calls (CALLS, to a depth) -- _changes_nothing."""
         import ast
 
         if s.id in seen:
             return True
         seen.add(s.id)
-        if node is None or _writes_outside(node):
-            return False
-        for (cid,) in _rows(graph, "UNWIND $ids AS id MATCH (:Entity {id: id})-[:CALLS]->(c:Entity) "
-                                  "RETURN DISTINCT c.id", [s.id]):
-            c = span_by_id().get(cid)
-            if c is None:
-                continue  # (no code of the project's: a library's, or a placeholder)
-            if depth >= 3 or not c.path.endswith(".py") or (lay := layout(c.path)) is None:
+        callees = [span_by_id().get(cid) for (cid,) in _rows(
+            graph, "UNWIND $ids AS id MATCH (:Entity {id: id})-[:CALLS]->(c:Entity) RETURN DISTINCT c.id", [s.id])]
+        project = [c for c in callees if c is not None]
+        names = {c.name.rsplit(".", 1)[-1] for c in project}
+        short = s.name.rsplit(".", 1)[-1]
+        if not s.path.endswith(".py") or sides is None or old_root is None:
+            return False  # (the base side can't be read)
+        for old in (False, True):
+            lay = layout(s.path, old=old)
+            if lay is None and old and _read(old_root, diff_parsed[0].get(s.path, s.path)) is None:
+                continue  # (no base side: a new file)
+            if lay is None:
                 return False
-            cnode = next((n for n in ast.walk(lay.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
-                          and n.lineno <= c.lo <= (n.end_lineno or n.lineno) and n.name == c.name.rsplit(".", 1)[-1]), None)
-            if not effect_free(c, cnode, seen, depth + 1):
+            nodes = [n for n in ast.walk(lay.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                     and n.name == short]
+            if not old and not nodes:
                 return False
-        return True
+            for node in nodes:  # (every definition of the name on that side: conservative)
+                if not _changes_nothing(node, names):
+                    return False
+        return depth < 3 and all(effect_free(c, seen, depth + 1) for c in project)
 
     by_id_cache: dict[str, Span] = {}
 

@@ -155,6 +155,8 @@ def read(key):
     return VALUES.get(key)
 """
 MARK = """\
+import os
+
 from pkg import registry
 
 
@@ -165,11 +167,31 @@ def mark():
 
 def note():
     return registry.remember("b")
+
+
+def alias():
+    state = registry.VALUES
+    state["c"] = 1
+    return True
+
+
+def value():
+    return 1
+
+
+def store():
+    registry.VALUES["d"] = value()
+    return True
+
+
+def move():
+    os.chdir(os.getcwd())
+    return True
 """
 TESTS_MARK = """\
 from pkg import mark
 
-MARKED = mark.mark() and mark.note()
+MARKED = mark.mark() and mark.note() and mark.alias() and mark.store() and mark.move()
 
 
 def test_mark():
@@ -321,7 +343,6 @@ def test_the_recording_shows_what_the_rules_read(tests_for):
     ('re.compile(r"a+")', 're.compile(r"a*")', {"test_match"}),
     ('re.compile(r"a+")', 're.compile(r"a+", re.I | re.M)', {"test_match"}),
     ('"hello "\n            "world")', '"hello "\n            "there")', {"test_greet"}),
-    ('GREETING = ("hello "', 'GREETING: str = ("hello "', {"test_greet"}),
 ])
 def test_a_constant_only_its_modules_functions_read_selects_their_tests(tests_for, old, new, selected):
     sel = tests_for({"pkg/lib.py": (old, new)})
@@ -336,6 +357,8 @@ def test_a_constant_only_its_modules_functions_read_selects_their_tests(tests_fo
     ('FLAGS = frozenset({"x", "y"})', 'FLAGS = frozenset({"x"})'),  # read by another module (shout.py)
     ("DEFAULT = _default()", "DEFAULT = _default() + 1"),    # not plain data
     ('GREETING = ("hello "', 'globals()["X"] = 1\nGREETING = ("hello "'),
+    ('GREETING = ("hello "', 'GREETING: str = ("hello "'),  # annotated: `__annotations__` changes too
+    ('GREETING = ("hello "', 'UNREAD = 1\nGREETING = ("hello "'),  # no function reads it (a load by name may)
 ])
 def test_a_constant_something_else_may_read_still_runs_every_test(tests_for, old, new):
     assert tests_for({"pkg/lib.py": (old, new)})["run_all"]
@@ -421,7 +444,7 @@ def test_plain_data_and_who_reads_it():
         "E = make()\n"                            # 7: runs code
         "F = frozenset([[1]])\n"                  # 8: fails (unhashable)
         "G = 'a' * 10\n"                          # 9: not plain data (a product)
-        "H: int = -3\n"                           # 10
+        "H = -3\n"                                # 10
         "\n"
         "def f(x=A):\n"                           # 12: a default, read at load
         "    return B + x\n"                      # 13
@@ -435,6 +458,8 @@ def test_plain_data_and_who_reads_it():
         "    return H\n")                         # 21
     assert set(layout.pure) == {2, 3, 4, 5, 10}
     assert layout.readers({"B"}) == [13]
+    assert test_impact._PythonLayout.of("B = 1\n\ndef f():\n    return __import__('re').escape(str(B))\n"
+                                        ).readers({"B"}) == [4]  # (another module by its name)
     assert layout.readers({"H"}) == [20, 21]
     assert layout.readers({"A"}) is None and layout.readers({"C"}) is None
     for extra in ("x = globals()\n", "__all__ = ['B']\n", "import sys\nsys.modules[__name__]\n",
@@ -442,7 +467,8 @@ def test_plain_data_and_who_reads_it():
                   "def g():\n    import m\n    return m.B\n",          # read through the module itself
                   "def h(x=B): return x\n",
                   "def e():\n    return eval('B')\n",                      # code evaluated from a string
-                  "def a():\n    return __annotations__\n"):                # the module's annotations                             # a one-line function's default
+                  "def a():\n    return __annotations__\n",                 # the module's annotations
+                  "def i():\n    return __import__(__name__)\n"):           # the module itself, by a name                             # a one-line function's default
         assert test_impact._PythonLayout.of("B = 1\n" + extra + "def f():\n    return B\n").readers({"B"}) is None, extra
     assert 3 not in test_impact._PythonLayout.of("re = 1\nimport re\nA = re.compile('a')\n").pure  # (`re` rebound)
     assert 3 not in test_impact._PythonLayout.of("def frozenset(x):\n    return x\nC = frozenset({1})\n").pure
@@ -454,8 +480,10 @@ def test_plain_data_and_who_reads_it():
                  "import re\nC: Missing = re.compile('a')\n", "import re\nC: T[0] = re.compile('a')\n"):
         lay = test_impact._PythonLayout.of(text)
         assert not any("C" in v for v in lay.pure.values()), text
-    assert test_impact._PythonLayout.of("C: str = 'a'\n").pure == {1: frozenset({"C"})}
-    assert test_impact._PythonLayout.of("from __future__ import annotations\nC: Missing = 'a'\n").pure == {2: frozenset({"C"})}
+    # an annotated assignment changes `__annotations__` too; `re` patched is no longer the library's
+    for text in ("C: str = 'a'\n", "from __future__ import annotations\nC: Missing = 'a'\n",
+                 "import re\nre.compile = print\nC = re.compile('a')\n"):
+        assert not any("C" in v for v in test_impact._PythonLayout.of(text).pure.values()), text
 
 
 @pytest.mark.parametrize("script, builds", [("tools/agent/run.py", False), ("tools/agent/setup.py", True)])
@@ -494,8 +522,12 @@ def test_a_constant_another_file_reaches_by_a_computed_name_still_runs_every_tes
 
 @pytest.mark.parametrize("change", [
     ('    registry.VALUES["a"] = 1', '    registry.VALUES["a"] = 2'),   # its own write
-    ('registry.remember("b")', 'registry.remember("c")'),               # what it calls writes
-], ids=["writes", "calls-a-writer"])
+    ('registry.remember("b")', 'registry.remember("e")'),               # what it calls writes
+    ('    registry.VALUES["a"] = 1\n', ''),                             # a write removed (the base's)
+    ('state["c"] = 1', 'state["c"] = 2'),                               # through a local name
+    ('def value():\n    return 1', 'def value():\n    return 2'),      # what its caller stores
+    ('os.chdir(os.getcwd())', 'os.chdir(os.getcwd() + "/")'),           # a library call that changes state
+], ids=["writes", "calls-a-writer", "write-removed", "local-alias", "caller-stores", "library-call"])
 def test_a_function_run_at_import_that_changes_state_still_runs_every_test(tests_for, change):
     assert tests_for({"pkg/mark.py": change})["run_all"]
 
@@ -503,7 +535,8 @@ def test_a_function_run_at_import_that_changes_state_still_runs_every_test(tests
 @pytest.mark.parametrize("reader", [
     "from pkg import lib as L\n\n\ndef test_reflect():\n    assert getattr(L, 'PAT' + 'TERN')\n",
     "from pkg import lib\n\n\ndef test_reflect():\n    assert getattr(lib, 'PAT' 'TERN')\n",
-], ids=["alias", "joined-literal"])
+    "from pkg import lib\n\nsubject = lib\n\n\ndef test_reflect():\n    assert getattr(subject, 'PAT' + 'TERN')\n",
+], ids=["alias", "joined-literal", "assigned"])
 def test_a_constant_reached_by_an_alias_or_a_joined_name_still_runs_every_test(tests_for, reader):
     sel = tests_for({"pkg/lib.py": ('re.compile(r"a+")', 're.compile(r"a*")'), "tests/test_reflect.py": reader})
     assert sel["run_all"], sel["tests"]
