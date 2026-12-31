@@ -2573,7 +2573,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     # documentation alone: no test (those a runner's `always` or `tests` patterns name join below)
     docs_only = not missing and test_impact.only_docs(impact_mod.git_changed_paths(str(root), base, head, staged=staged))
     if docs_only:
-        sel = test_impact.Selection()
+        sel = test_impact.Selection(removed_tests=sel.removed_tests)
     lag_kept = None
     lag_unsafe = lag_entry = None  # --own-changes: why the lag needs every test, and its run_all entry
     if lag_from and not missing and not sel.run_all and not docs_only:  # (no code of the change for the lag's to meet)

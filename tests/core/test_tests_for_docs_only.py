@@ -89,6 +89,17 @@ def test_what_the_project_says_always_runs_does(project):
     assert select(base, "--own-changes") == {EXAMPLES[0]}  # (the settings came after the recording)
 
 
+def test_but_not_those_of_a_document_the_change_deletes(project):
+    _, commit, select = project
+    (select.root / ".auryn").mkdir()
+    (select.root / ".auryn/tests.toml").write_text(
+        '[[runner]]\nname = "py"\nkind = "pytest"\nalways = ["docs/*.rst"]\ntests = ["docs/*.rst"]\n')
+    base = commit()
+    git.Repo(select.root).git.rm("docs/usage.rst")
+    git.Repo(select.root).index.commit("delete")
+    assert select(base, "--own-changes") == {"docs/other.rst::line:3,column:1"}
+
+
 @pytest.mark.parametrize("other", ["pkg/a.py", "docs/conftest.py", "tests/data/page.md"])
 def test_with_any_other_file_they_all_run(project, other):
     base, commit, select = project
