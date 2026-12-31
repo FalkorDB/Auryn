@@ -1115,6 +1115,94 @@ def test_a_parso_without_the_private_cache_loader_leaves_the_ingestor_importable
     assert done.returncode == 0, done.stderr
 
 
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+@pytest.mark.parametrize("path, imports, owner", [
+    ("pkg/time.py", "from pkg.time import Clock", "module/pkg.time"),
+    ("pkg/time/__init__.py", "from .time import Clock", "package/pkg.time"),
+    ("pkg/time/clock.py", "from pkg.time.clock import Clock", "module/pkg.time.clock"),  # no __init__.py
+])
+def test_a_submodule_named_like_a_builtin_module_is_the_packages_own(
+        tmp_path, monkeypatch, path, imports, owner, oracle_kind):
+    """Regression: `pkg/time.py` shares its name with a module built into Python, so Jedi never looked at
+    the file, and a method inherited from a class of it drew no CALLS edge (heat's `engine/resource.py`,
+    where the Python has `resource` built in). A plain `import time` is still Python's, even where
+    Auryn's own path leads to that file."""
+    monkeypatch.syspath_prepend(tmp_path / "pkg")
+    targets = _call_targets(tmp_path, {
+        "pkg/__init__.py": "",
+        path: "def sleep(n):\n    pass\n\n\nclass Clock:\n    def now(self):\n        return 0\n",
+        "pkg/watch.py": f"import time\n\n{imports}\n\n\nclass Watch(Clock):\n    def read(self):\n"
+                        "        time.sleep(1)\n        return self.now()\n",
+    }, "python://demo/module/pkg.watch.class.watch.method.read(self)", oracle_kind)
+    assert targets == {f"python://demo/{owner}.class.clock.method.now(self)", "extern://python/time::sleep"}
+
+
+def test_a_jedi_without_the_private_lookup_names_keeps_its_own_lookup(monkeypatch):
+    """The lookup patch leans on private Jedi names and runs on import. A release without one of them
+    must cost only the patch, not the import of the Python ingestor."""
+    from jedi.inference.compiled import subprocess
+
+    from auryn.ingestors.python import jedi_engine
+
+    monkeypatch.delattr(subprocess._InferenceStateProcess, "get_module_info")
+    monkeypatch.delattr(subprocess.functions, "_from_loader")
+    jedi_engine._find_submodules_named_like_builtins()
+    assert not hasattr(subprocess._InferenceStateProcess, "get_module_info")
+
+
+@pytest.mark.parametrize("oracle_kind", ["inline", "precomputed"])
+def test_a_file_keeps_its_calls_while_jedi_reads_hundreds_of_others(tmp_path, oracle_kind):
+    """Regression: once parso held 600 parsed files it dropped, in the middle of a file, all it took for
+    unused: in a checkout older than ten minutes also that file and its base class's, and Jedi answered
+    nothing more for it. Here one file calls into more than 600 others and then an inherited method."""
+    import os
+    import time
+
+    count = 650
+    files = {f"pkg/m{i}.py": "def work():\n    pass\n" for i in range(count)}
+    files["pkg/__init__.py"] = ""
+    files["pkg/base.py"] = "class Base:\n    def finish(self):\n        pass\n"
+    files["pkg/driver.py"] = (
+        "from pkg.base import Base\n"
+        + "".join(f"from pkg import m{i}\n" for i in range(count))
+        + "\n\nclass Driver(Base):\n    def run(self):\n"
+        + "".join(f"        m{i}.work()\n" for i in range(count))
+        + "        self.finish()\n"
+    )
+    modules = _materialize(tmp_path, files)
+    yesterday = time.time() - 86400
+    for rel in files:
+        os.utime(tmp_path / rel, (yesterday, yesterday))
+    oracle = (JediOracle(str(tmp_path), modules) if oracle_kind == "inline"
+              else build_precomputed_oracle(str(tmp_path), modules, workers=1))
+    items = list(resolution.resolve(modules, _PROJ, oracle=oracle))
+
+    callees = {str(e.to_key["id"]) for e in _edges_of(items, "CALLS")
+               if e.from_key["id"] == "python://demo/module/pkg.driver.class.driver.method.run(self)"}
+    assert "python://demo/module/pkg.base.class.base.method.finish(self)" in callees
+    assert len(callees) == count + 1
+
+
+def test_emptying_parsos_memory_between_two_files_loses_no_answer(tmp_path, monkeypatch):
+    """A worker that holds many parsed files empties parso's memory before its next file, and drops the
+    Scripts of alias files with it, which still rely on it. Done before every file, that changes no
+    answer, and no earlier file stays in memory."""
+    import parso.cache
+
+    from auryn.ingestors.python import jedi_engine
+
+    files = {f"pkg/use{i}.py": "from pkg import alias\n\n\ndef go():\n    alias.run()\n" for i in range(3)}
+    files |= {"pkg/__init__.py": "", "pkg/real.py": "def work():\n    pass\n",
+              "pkg/alias.py": "from pkg import real\n\nrun = real.work\n"}
+    modules = _materialize(tmp_path, files)
+    monkeypatch.setattr(jedi_engine, "_PARSED_FILES_LIMIT", 1)
+    oracle = build_precomputed_oracle(str(tmp_path), modules, workers=1)
+
+    assert {oracle.resolve_call(f"pkg/use{i}.py", 5, 10) for i in range(3)} == {"pkg.real.work"}
+    held = {path.name for items in parso.cache.parser_cache.values() for path in items if path}
+    assert "use2.py" in held and not {"use0.py", "use1.py"} & held
+
+
 # -- several candidates: no answer may depend on the order Jedi lists them in (#933) -----------
 
 _SEVERAL = {
