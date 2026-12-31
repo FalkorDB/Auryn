@@ -12,6 +12,7 @@ Each keeps every test when what reads the change can't be told. Real pytest runs
 
 from __future__ import annotations
 
+import ast
 import json
 import shutil
 import sys
@@ -738,3 +739,51 @@ def test_a_load_time_change_passed_on_reaches_every_function_that_may_read_it(se
     a change neither function names, but that reaches what they read, selects it too."""
     sel = selection_for({"pkg/alias.py": change})
     assert sel["run_all"] or "tests/test_alias.py::test_alias" in sel["tests"], sel
+
+
+KEPT = """\
+import os
+from pkg.tool import HINT
+
+
+class Box:
+    size = 1
+
+    def get(self):
+        return self.size
+
+    def put(self, value):
+        return value
+
+
+def place():
+    return os.sep + HINT
+
+
+PLACE = place()
+"""
+
+
+@pytest.mark.parametrize("old, new, readers", [
+    # an import line that gains a name: what reads the new one
+    ("import HINT", "import HINT, find", []),
+    ("from pkg.tool import HINT", "from pkg.other import HINT", ["place"]),
+    ("import os", "import posixpath as os", ["place"]),
+    # an annotation passes the name on to nothing
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool) -> Tool:\n    return 1\n", ["new"]),
+    ("import HINT\n", "import HINT, Tool\n\nALIAS = Tool\n", None),
+    # a method's header: what names the method
+    ("def get(self):", "def get(self, by=None):", ["get"]),
+    ("def get(self):", "@register\n    def get(self):", None),
+    ("def get(self):", "def __len__(self):\n        return 1\n\n    def get(self):", None),
+    ("size = 1", "size = make()", None),
+    ("class Box:", "@register\nclass Box:", None),
+])
+def test_the_readers_of_a_load_time_change_are_those_of_what_it_changes(old, new, readers):
+    """`place()` runs once, as the module loads: a change it doesn't read must not select every test."""
+    after = KEPT.replace(old, new, 1)
+    tree, had = ast.parse(after), KEPT.split("\n")
+    spans = [test_impact.Span(n.name, n.name, "m.py", n.lineno, n.end_lineno, None, None) for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    lines = {k for k, line in enumerate(after.split("\n"), 1) if line not in had}
+    seen = {s.name for s in test_impact._readers_of_change(tree, KEPT, lines, spans)}
+    assert seen == (set(readers) if readers is not None else {s.name for s in spans})
