@@ -49,15 +49,36 @@ _BANNER_RE = re.compile(
 )
 
 
-def _banner(head: bytes) -> str | None:
+# What a Python file holds before a line, one at a time: a comment, a string (its closing quotes missing
+# when it goes on), or the start of a statement.
+_PY_TOKEN_RE = re.compile(
+    r"""#[^\n]*|(?P<open>\"\"\"|\'\'\')(?:\\.|(?!(?P=open))[^\\])*(?P=open)?|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|[^\s#"']+""",
+    re.DOTALL)
+
+
+def _in_python_string(text: str, at: int) -> bool:
+    """Whether offset `at` of a Python file is inside a string that is not its docstring
+    (a sample of a generated file, which makes this one no more generated)."""
+    code = False  # a statement came before: only a string that comes first is the docstring
+    for m in _PY_TOKEN_RE.finditer(text):
+        if m.end() > at:
+            return m.start() < at and code and m[0][0] != "#"
+        code = code or m[0][0] != "#" and m[0].lower() not in ("r", "u", "\ufeff")  # (the docstring's prefix)
+    return False
+
+
+def _banner(head: bytes, python: bool = False) -> str | None:
     """The generator banner at the start of one of the first `_SCAN_LINES` lines, normalized, else
     None. Matching is anchored to the line start (after stripping comment punctuation) so only a
-    real top-of-file banner counts -- never a mid-line prose mention of the word 'generated'."""
+    real top-of-file banner counts -- never a mid-line prose mention of the word 'generated', nor in
+    `python` a line of a string that is not the module's docstring."""
     text = head[:HEAD_BYTES].decode("utf-8", "replace")
-    for line in text.splitlines()[:_SCAN_LINES]:
+    at = 0  # the line's offset
+    for line in text.splitlines(keepends=True)[:_SCAN_LINES]:
         stripped = _COMMENT_LEAD_RE.sub("", line, count=1)
         m = _BANNER_RE.match(stripped)
-        if m:
+        at += len(line)
+        if m and not (python and _in_python_string(text, at - len(stripped))):
             return " ".join(m.group(0).split())[:48]
     return None
 
@@ -115,7 +136,7 @@ def is_generated(rel_path: str, head: bytes) -> str | None:
     # a vendored tree -- node_modules/ etc. -- is still dropped by the dir check above.)
     if parts[-1] == "__init__.py":
         return None
-    marker = _banner(head)
+    marker = _banner(head, parts[-1].endswith((".py", ".pyi")))
     if marker:
         return f'banner "{marker}"'
     return None
