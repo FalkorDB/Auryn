@@ -4135,36 +4135,54 @@ def _plain_binding(st) -> set[str]:
     return {t.id for t in targets} | shared
 
 
-def _imports_of(st) -> set[tuple]:
-    """What an import statement binds: (name, the module or the object it is)."""
+def _imports_of(st) -> list[tuple]:
+    """What an import statement binds: (name, the module or the object it is), in order."""
     module = "." * (getattr(st, "level", 0) or 0) + (getattr(st, "module", None) or "")
-    return {((a.asname or a.name).split(".")[0], module, a.name, a.asname) for a in st.names}
+    return [((a.asname or a.name).split(".")[0], module, a.name, a.asname) for a in st.names]
 
 
-def _methods_changed(new, old) -> set[str] | None:
-    """The methods of a class whose header differs between its two sides, or that one side lacks; None
-    when anything else of the class differs, a special method does (`__enter__`), or something may read its
-    methods as it is made (a class decorator, a metaclass, a method's own decorator)."""
+def _runs_code(e) -> bool:
+    """Whether evaluating an expression calls anything by its look (an operator or an attribute may, too:
+    not seen, as in _plain_binding)."""
+    import ast
+    return any(isinstance(n, (ast.Call, ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr)) for n in ast.walk(e))
+
+
+def _methods_changed(new, old, tree) -> set[str] | None:
+    """The methods of a class of `tree` whose header differs between its two sides, or that one side
+    lacks. None when anything else of the class differs, a special method does (`__enter__`: called by no
+    name), a changed header calls something, or code may read the methods as the class is made: a base,
+    a metaclass, a decorator other than the standard ones."""
     import ast
 
     def rest(c) -> list[str]:
-        return [ast.dump(x) for x in (*c.bases, *(b for b in c.body if not isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef))))]
+        return [ast.dump(b) for b in c.body if not isinstance(b, (ast.FunctionDef, ast.AsyncFunctionDef))]
 
     def headers(c) -> dict[str, list]:
         out: dict[str, list] = defaultdict(list)
         for m in c.body:
             if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
-                out[m.name].append((ast.dump(m.args), m.returns and ast.dump(m.returns), [ast.unparse(d) for d in m.decorator_list]))
+                out[m.name].append((ast.dump(m.args), m.returns and ast.dump(m.returns), [ast.unparse(d) for d in m.decorator_list],
+                                    _runs_code(m.args) or m.returns is not None and _runs_code(m.returns)))
         return out
-    decorators = [[ast.unparse(d) for d in c.decorator_list] for c in (new, old) if c is not None]
-    if old is None or new.keywords or old.keywords or decorators[0] != decorators[1] or rest(new) != rest(old):
+    if old is None or any(c.keywords or c.bases for c in (new, old)) or rest(new) != rest(old):
+        return None
+    decorators = [[ast.unparse(d) for d in c.decorator_list] for c in (new, old)]
+    # (`@dataclass` looks for the special methods only)
+    if decorators[0] != decorators[1] or decorators[0] not in ([], ["dataclass"]):
+        return None
+    bound = [n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)]
+    bound += [n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef))]
+    imported = [i for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom)) for i in _imports_of(n)]
+    if decorators[0] and ("dataclass" in bound or {i[1:3] for i in imported if i[0] == "dataclass"} != {("dataclasses", "dataclass")}):
         return None
     a, b = headers(new), headers(old)
     names = {m for m in a.keys() | b.keys() if a.get(m) != b.get(m)}
-    plain = all(d in ("staticmethod", "classmethod", "property") for m in names for h in (*a.get(m, ()), *b.get(m, ())) for d in h[2])
-    # (a special one is called by no name: `with box:`; `@dataclass` looks for those only)
-    plain &= decorators[0] in ([], ["dataclass"], ["dataclasses.dataclass"]) and not any(m.startswith("__") for m in names)
-    return names if plain else None
+    changed = [h for m in names for h in (*a.get(m, ()), *b.get(m, ()))]
+    standard = {"staticmethod", "classmethod", "property"} - {*bound, *(i[0] for i in imported)}
+    if any(m.startswith("__") for m in names) or any(h[3] or not standard.issuperset(h[2]) for h in changed):
+        return None
+    return names
 
 
 def _readers_of_change(tree, old_text: str | None, lines: set[int], file_spans) -> list[Span]:
@@ -4181,8 +4199,11 @@ def _readers_of_change(tree, old_text: str | None, lines: set[int], file_spans) 
     except (SyntaxError, ValueError):
         return list(file_spans)
     sides_of = [t.body if t is not None else [] for t in (tree, old_tree)]
-    # (a name an import line keeps, beside one added to it, is what it was)
-    imported = [{i for st in body if isinstance(st, (ast.Import, ast.ImportFrom)) for i in _imports_of(st)} for body in sides_of]
+    # (a name an import line keeps, beside one added to it, is what it was: its imports, in order, are the same)
+    imported: list[dict[str, list]] = [defaultdict(list), defaultdict(list)]
+    for binds, body in zip(imported, sides_of, strict=True):
+        for i in (i for st in body if isinstance(st, (ast.Import, ast.ImportFrom)) for i in _imports_of(st)):
+            binds[i[0]].append(i)
     was = {st.name: st for st in sides_of[1] if isinstance(st, ast.ClassDef)}
     read_methods: set[str] = set()  # the classes of which only methods changed
     for st in tree.body:  # (every line of code is some top-level statement's)
@@ -4190,7 +4211,7 @@ def _readers_of_change(tree, old_text: str | None, lines: set[int], file_spans) 
         if not lines & set(range(first, (st.end_lineno or st.lineno) + 1)):
             continue
         if isinstance(st, (ast.Import, ast.ImportFrom)):
-            names |= {i[0] for i in _imports_of(st) - imported[1]}
+            names |= {i[0] for i in _imports_of(st) if imported[0][i[0]] != imported[1][i[0]]}
             if any(a.name == "*" for a in st.names):
                 return list(file_spans)
         elif bound := _plain_binding(st):
@@ -4200,7 +4221,7 @@ def _readers_of_change(tree, old_text: str | None, lines: set[int], file_spans) 
         elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
             headers.add((st.name, st.lineno))
             names.add(st.name)  # (what calls it, or reads it, sees the new header)
-        elif isinstance(st, ast.ClassDef) and (methods := _methods_changed(st, was.get(st.name))) is not None:
+        elif isinstance(st, ast.ClassDef) and (methods := _methods_changed(st, was.get(st.name), tree)) is not None:
             names |= methods
             read_methods.add(st.name)
             headers |= {(m.name, m.lineno) for m in st.body if getattr(m, "name", None) in methods}
@@ -4215,7 +4236,7 @@ def _readers_of_change(tree, old_text: str | None, lines: set[int], file_spans) 
             if ast.dump(st) in kept or getattr(st, "name", None) in read_methods:
                 continue
             if isinstance(st, (ast.Import, ast.ImportFrom)):
-                names |= {i[0] for i in _imports_of(st) - imported[0]}
+                names |= {i[0] for i in _imports_of(st) if imported[0][i[0]] != imported[1][i[0]]}
                 if any(a.name == "*" for a in st.names):
                     return list(file_spans)
             elif bound := _plain_binding(st):
@@ -4229,10 +4250,16 @@ def _readers_of_change(tree, old_text: str | None, lines: set[int], file_spans) 
     # or the namespace reached as a whole (`globals()["HINT"]`)
     in_body = {id(x) for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                for b in n.body for x in ast.walk(b)}
-    # (an annotation passes nothing on, unless a decorator reads it)
-    in_body |= {id(x) for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not n.decorator_list
-                for e in (n.returns, *(a.annotation for a in ast.walk(n.args) if isinstance(a, ast.arg))) if e is not None
-                for x in ast.walk(e)}
+    passed: set[str] = set()
+    # (an annotation passes a name on to its function only, unless a decorator reads it or it calls something)
+    for n in ast.walk(tree):
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not n.decorator_list:
+            for e in (n.returns, *(a.annotation for a in ast.walk(n.args) if isinstance(a, ast.arg))):
+                if e is not None and not _runs_code(e):
+                    in_body |= {id(x) for x in ast.walk(e)}
+                    if any(isinstance(x, ast.Name) and x.id in names or isinstance(x, ast.Constant) and isinstance(x.value, str) for x in ast.walk(e)):
+                        passed.add(n.name)
+    names |= passed
     for x in ast.walk(tree):
         if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Load) and id(x) not in in_body and (
                 x.id in names or x.id in _DYNAMIC_NAMESPACE):
@@ -4240,7 +4267,7 @@ def _readers_of_change(tree, old_text: str | None, lines: set[int], file_spans) 
         if id(x) not in in_body and isinstance(x, ast.Attribute) and x.attr in names:
             return list(file_spans)
         if isinstance(x, ast.Name) and x.id in _DYNAMIC_NAMESPACE or isinstance(x, ast.Attribute) and (
-                x.attr == "__dict__" or x.attr == "modules" and isinstance(x.value, ast.Name) and x.value.id == "sys"):
+                x.attr in ("__dict__", "__annotations__") or x.attr == "modules" and isinstance(x.value, ast.Name) and x.value.id == "sys"):
             return list(file_spans)
         if isinstance(x, ast.Constant) and isinstance(x.value, str) and x.value in names:
             return list(file_spans)  # (`getattr(module, "HINT")`, `__all__`)

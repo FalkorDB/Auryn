@@ -776,6 +776,13 @@ PLACE = place()
     ("def get(self):", "def get(self, by=None):", ["get"]),
     ("def get(self):", "@register\n    def get(self):", None),
     ("def get(self):", "def __len__(self):\n        return 1\n\n    def get(self):", None),
+    ("def get(self):", "def get(self, by=SEEN.append(1)):", None),
+    ("def get(self):", "@property\n    def get(self):", ["get"]),
+    ("def get(self):", "@property\n    def get(self, by=1):\n        pass\n\n    property = 1\n\n    def got(self):", None),
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool(SEEN)):\n    return 1\n", None),
+    # what reads a function may read its annotations
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool):\n    return 1\n\n\ndef describe():\n    return str(new)\n", ["new", "describe"]),
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool):\n    return 1\n\n\nNEW = new\n", None),
     ("size = 1", "size = make()", None),
     ("class Box:", "@register\nclass Box:", None),
 ])
@@ -787,3 +794,19 @@ def test_the_readers_of_a_load_time_change_are_those_of_what_it_changes(old, new
     lines = {k for k, line in enumerate(after.split("\n"), 1) if line not in had}
     seen = {s.name for s in test_impact._readers_of_change(tree, KEPT, lines, spans)}
     assert seen == (set(readers) if readers is not None else {s.name for s in spans})
+
+
+@pytest.mark.parametrize("before, old, new", [
+    # the last of two imports of a name is the one that counts
+    (KEPT.replace("import os\n", "import posixpath as os\nimport ntpath as os\n"),
+     "import posixpath as os\nimport ntpath as os\n", "import ntpath as os\nimport posixpath as os\n"),
+    # a base may read the methods as the class is made, and so may a `dataclass` of the project's
+    (KEPT.replace("class Box:", "class Box(Base):"), "def get(self):", "def get(self, by=None):"),
+    ("from pkg.tool import dataclass\n" + KEPT.replace("class Box:", "@dataclass\nclass Box:"), "def get(self):", "def get(self, by=None):"),
+])
+def test_a_load_time_change_that_may_reach_further_keeps_its_readers(before, old, new):
+    after = before.replace(old, new, 1)
+    tree, had = ast.parse(after), before.split("\n")
+    spans = [test_impact.Span(n.name, n.name, "m.py", n.lineno, n.end_lineno, None, None) for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    lines = {k for k, (a, b) in enumerate(zip(after.split("\n"), had, strict=True), 1) if a != b}
+    assert "place" in {s.name for s in test_impact._readers_of_change(tree, before, lines, spans)}
