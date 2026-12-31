@@ -16,7 +16,6 @@
    "statement": "        raise RuntimeError(\"fault\")",
    "failing": [
     "tests/test_http.py::TestHTTPUtility::test_authorization_ignore_invalid_parameters",
-    "tests/test_http.py::test_authorization_to_header[Basic V2Vya3pldWc6V2VrcnpldWc=]",
     "tests/test_http.py::test_authorization_to_header[value1]",
     "tests/test_test.py::test_auth_object",
     "tests/test_test.py::test_basic_auth"
