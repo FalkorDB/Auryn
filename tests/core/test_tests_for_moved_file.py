@@ -102,6 +102,55 @@ def test_a_listing_beside_an_import_of_another_file_of_its_name_runs(select):
     assert set(sel["tests"]) == {USE, ELSE} and not sel["run_all"], sel
 
 
+TS = {"package.json": '{"name": "r"}\n',
+      "src/kit/first.ts": "export function one() {\n  return 1;\n}\n",
+      "src/kit/deep/user.ts": 'import { one } from "../first";\n\nexport function use() {\n  return one();\n}\n',
+      "src/else.ts": "export function other() {\n  return 2;\n}\n",
+      "test/user.test.ts": 'import { use } from "../src/kit/deep/user";\n\ntest("use", () => {\n  expect(use()).toBe(1);\n});\n',
+      "test/else.test.ts": 'import { other } from "../src/else";\n\ntest("other", () => {\n  expect(other()).toBe(2);\n});\n'}
+TS_RAN = {"test/user.test.ts": {"src/kit/deep/user.ts": {4}}, "test/else.test.ts": {"src/else.ts": {2}}}
+
+
+def test_a_relative_import_need_not_name_the_folder(select):
+    sel = select({"src/kit/first.ts": "src/lib/first.ts"}, files=TS, ran=TS_RAN)
+    assert set(sel["tests"]) == {"test/user.test.ts"} and not sel["run_all"], sel
+
+
+def test_a_folders_index_moved_with_its_folder(select):
+    files = {**TS, "src/kit/first/index.ts": TS["src/kit/first.ts"]}
+    del files["src/kit/first.ts"]
+    sel = select({"src/kit/first/index.ts": "src/lib/first/index.ts"}, files=files, ran=TS_RAN)
+    assert set(sel["tests"]) == {"test/user.test.ts"} and not sel["run_all"], sel
+
+
+def test_a_test_importing_it_runs_though_no_coverage_holds_it(select):
+    files = {**TS, "test/user.test.ts": 'import { one } from "../src/kit/first";\n\ntest("one", () => {\n  expect(one()).toBe(1);\n});\n'}
+    sel = select({"src/kit/first.ts": "src/kit/moved.ts"}, files=files, ran={**TS_RAN, "test/user.test.ts": {"src/else.ts": {2}}})
+    assert "test/user.test.ts" in sel["tests"] and not sel["run_all"], sel
+
+
+def test_a_moved_runner_config_runs_its_folders_tests(select):
+    files = {**TS, "vitest.config.ts": "export default {};\n"}
+    sel = select({"vitest.config.ts": "tools/vitest.config.ts"}, files=files, ran=TS_RAN)
+    assert sel["run_all"] or set(sel["tests"]) == set(TS_RAN), sel
+
+
+def test_every_test_runs_when_a_config_still_names_the_old_file(select):
+    sel = select({OLD: "src/pkg/kit/moved.py"}, files={**PY, "pytest.ini": "[pytest]\naddopts = -p pkg.kit.first\n"})
+    assert any("pytest.ini" in r for r in sel["run_all"]), sel
+
+
+def test_every_test_runs_for_a_file_that_becomes_a_packages_init(select):
+    files = {**PY, "src/pkg/plain/child.py": KIT, "src/pkg/kit/setup_.py": KIT}
+    assert select({"src/pkg/kit/setup_.py": "src/pkg/plain/__init__.py"}, files=files)["run_all"]
+
+
+@pytest.mark.parametrize("synced", [True, False], ids=["synced", "unsynced"])
+def test_a_moved_test_file_runs_by_its_new_path(select, synced):
+    sel = select({"tests/test_user.py": "tests/test_used.py"}, synced=synced)
+    assert set(sel["tests"]) == {"tests/test_used.py::test_use"} and not sel["run_all"], sel
+
+
 def test_a_moved_typescript_file(select):
     files = {"package.json": '{"name": "r"}\n',
              "src/kit/my-comp.ts": "export function one() {\n  return 1;\n}\n",
