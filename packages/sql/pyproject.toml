@@ -35,3 +35,12 @@ build-backend = "hatchling.build"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/auryn"]
+
+# Rebuild when a commit or an edit changes what this package ships. Without it uv watches only
+# pyproject.toml, and `uv tool install --force .` reuses a stale build (tests/test_cache_keys.py).
+[tool.uv]
+cache-keys = [
+    { file = "pyproject.toml" }, { file = "README.md" }, { git = { commit = true } },
+    { file = "src/**/*.py" }, { file = "src/**/*.js" }, { file = "src/**/*.md" }, { file = "src/**/*.cs" }, { file = "src/**/*.html" },
+    { file = "src/**/*.css" }, { file = "src/**/*.csproj" }, { file = "src/**/*.java" }, { file = "src/**/*.lean" }, { file = "src/**/*.txt" }, { file = "src/**/META-INF/services/*" },
+]

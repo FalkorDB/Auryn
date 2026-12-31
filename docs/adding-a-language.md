@@ -117,6 +117,10 @@ build-backend = "hatchling.build"
 packages = ["src/auryn"]
 ```
 
+Also copy the `[tool.uv]` table from another plugin's `pyproject.toml`. Its `cache-keys` make a
+reinstall from a clone rebuild your package after an edit. If the plugin ships a file type that
+isn't listed there, add it (`tests/test_cache_keys.py` checks this).
+
 The entry point is the single most important line. When the umbrella asks
 `discover_git_languages()`, core loads every entry point in the **`auryn.languages`**
 group and imports its target module — running that module's registration side effect. You
