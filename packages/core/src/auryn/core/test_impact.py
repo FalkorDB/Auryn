@@ -8884,7 +8884,7 @@ def names_file(text: str, path: str) -> bool:
 
 
 def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterable[str] | None = None,
-               project: str | None = None, reason: str = "always runs") -> Selection:
+               project: str | None = None, reason: str = "always runs", gone: Iterable[str] = ()) -> Selection:
     """The tests a runner always runs (its `always` patterns, .auryn/tests.toml): ones whose coverage
     a single recording can't bound -- a fuzzer issuing random commands, a test that samples -- run
     on every change, whatever the selection found. Matched against the runner's list when given,
@@ -8901,7 +8901,8 @@ def add_always(graph, sel: Selection, patterns: Iterable[str], test_list: Iterab
         ids = set(test_list)
     else:
         ids = {r for tids in _marked(graph, project) for r in tids}
-        ids |= set(unknown_tests(graph, project))  # (a document's examples: no node in the graph)
+        # (a document's examples: no node in the graph, so not in removed_tests either: `gone`, the files deleted)
+        ids |= {r for r in unknown_tests(graph, project) if r.split("::", 1)[0] not in set(gone)}
         ids = {r for r in ids if r not in sel.removed_tests and r.split("::", 1)[0] not in sel.removed_tests}
 
     def matches(rid: str, pat: str) -> bool:  # the id, without its parameters, or its file

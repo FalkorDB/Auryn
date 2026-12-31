@@ -89,15 +89,27 @@ def test_what_the_project_says_always_runs_does(project):
     assert select(base, "--own-changes") == {EXAMPLES[0]}  # (the settings came after the recording)
 
 
-def test_but_not_those_of_a_document_the_change_deletes(project):
+@pytest.mark.parametrize("tests", ['tests = ["docs/*.rst"]\n', ""])
+def test_but_not_those_of_a_document_the_change_deletes(project, tests):
     _, commit, select = project
     (select.root / ".auryn").mkdir()
     (select.root / ".auryn/tests.toml").write_text(
-        '[[runner]]\nname = "py"\nkind = "pytest"\nalways = ["docs/*.rst"]\ntests = ["docs/*.rst"]\n')
+        '[[runner]]\nname = "py"\nkind = "pytest"\nalways = ["docs/*.rst"]\n' + tests)
     base = commit()
     git.Repo(select.root).git.rm("docs/usage.rst")
     git.Repo(select.root).index.commit("delete")
     assert select(base, "--own-changes") == {"docs/other.rst::line:3,column:1"}
+
+
+def test_a_document_the_project_names_as_a_test_runs_when_it_changes(project, tmp_path):
+    _, commit, select = project
+    (select.root / ".auryn").mkdir()
+    (select.root / ".auryn/tests.toml").write_text('[[runner]]\nname = "py"\nkind = "pytest"\ntests = ["docs/*.rst"]\n')
+    base = commit()
+    commit("docs/usage.rst")
+    listing = tmp_path / "listed.txt"
+    listing.write_text("\n".join([*EXAMPLES, "tests/test_a.py::test_child"]) + "\n")
+    assert select(base, "--own-changes", "--test-list", str(listing)) == {EXAMPLES[0]}
 
 
 @pytest.mark.parametrize("other", ["pkg/a.py", "docs/conftest.py", "tests/data/page.md"])

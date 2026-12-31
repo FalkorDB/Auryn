@@ -2579,9 +2579,12 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         if test_impact.is_ci_workflow(p) and p not in gitlinks and p not in sel.run_all:
             sel.run_all.append(p)
     # documentation alone: no test (those a runner's `always` or `tests` patterns name join below)
-    docs_only = not missing and test_impact.only_docs(impact_mod.git_changed_paths(str(root), base, head, staged=staged))
+    touched = [] if missing else impact_mod.git_changed_paths(str(root), base, head, staged=staged)
+    docs_only = test_impact.only_docs(touched)
     if docs_only:
-        sel = test_impact.Selection(removed_tests=sel.removed_tests)
+        named = test_impact.declared_test_files(touched, test_files)[0]
+        sel = test_impact.Selection(tests={t: why for t, why in sel.tests.items() if t.split("::", 1)[0] in named},
+                                    removed_tests=sel.removed_tests)
     lag_kept = None
     lag_unsafe = lag_entry = None  # --own-changes: why the lag needs every test, and its run_all entry
     if lag_from and not missing and not sel.run_all and not docs_only:  # (no code of the change for the lag's to meet)
@@ -2651,7 +2654,8 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         raise click.ClickException(why) from config_error
     if full_run and not run_all_code:
         sel.run_all = []
-    test_impact.add_always(graph, sel, always, listed, project)
+    test_impact.add_always(graph, sel, always, listed, project,
+                               gone=set(touched) - set(impact_mod.git_new_paths(str(root), base, head, staged=staged)))
     if test_files:
         test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)
     if doc_files:
