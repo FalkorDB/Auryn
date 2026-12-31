@@ -284,6 +284,8 @@ def test_comments_in_a_js_import_hide_none_of_its_names():
     "import { A } from './a' /* was:\nimport { Old } from './old' */",
     "import {\n  A\n} from './a' /*\nimport { Old } from './old'\n*/",
     "import {\n  A\n}\nfrom './a' /*\nimport { Old } from './old'\n*/",
+    "const half = n / 2 /* or\nimport { Old } from './old'\n*/\nimport { A } from './a'",
+    "const all = [/\\/*$/, `\n`] /* was\nimport { Old } from './old'\n*/\nimport { A } from './a'",
 ])
 def test_a_js_import_inside_a_comment_names_nothing(info, code):
     # Regression: each line was read as if no comment were open.
@@ -291,10 +293,15 @@ def test_a_js_import_inside_a_comment_names_nothing(info, code):
     assert doc.sections[0].imports == ("./a::A",)
 
 
-@pytest.mark.parametrize("line", ["const all = `src/*.ts`", "const all = 'src/*.ts'", "// all of src/*", "/* see #12 */"])
-def test_what_only_looks_like_an_open_comment_hides_no_import(line):
+@pytest.mark.parametrize("code", [
+    "const all = `src/*.ts`", "const all = 'src/*.ts'", "// all of src/*", "/* see #12 */",
+    'const all = "\\"src/*.ts\\""', "const all = '\\'src/*.ts\\''", "const all = `\\`src/*.ts\\``",
+    "const all = `\nsrc/*.ts\n`", "const all = `\nsrc/*.ts`",
+    "const dir = path.replace(/\\/*$/, '')", "const isGlob = (path) => /[/*]/.test(path)", "return /[^/*]/", "  /[/*]/",
+])
+def test_what_only_looks_like_an_open_comment_hides_no_import(code):
     for info in ("ts", ""):
-        doc = parse_source(f"# Usage\n```{info}\n{line}\nimport {{ A }} from './a'\n/* the end */\n```\n")
+        doc = parse_source(f"# Usage\n```{info}\n{code}\nimport {{ A }} from './a'\n/* the end */\n```\n")
         assert doc.sections[0].imports == ("./a::A",)
 
 

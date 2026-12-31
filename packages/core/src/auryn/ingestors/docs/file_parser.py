@@ -172,30 +172,36 @@ _PY_IMPORT = re.compile(r"^\s*import\s+([A-Za-z_][\w.]*(?:\s+as\s+\w+)?(?:\s*,\s
 _JS_IMPORT = re.compile(r"""^\s*import\s+(?:type\s+)?(.+?)\s+from\s+['"]([^'"]+)['"]""")
 # The start of a JS import whose `{ ... }` list may run over several lines (`import {`, `import X, {`).
 _JS_IMPORT_OPEN = re.compile(r"^\s*import\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{")
-# A string, kept, or a comment: `// ...` or `/* ... */`, which may go on in the next line.
-_JS_COMMENT = re.compile(r"""("[^"]*"|'[^']*'|`[^`]*`)|//.*|/\*.*?(\*/|$)""")
+# A string or a regular expression, kept, or a comment: `// ...` or `/* ... */`. A template string and a
+# `/* ... */` may go on in the next line. A `/` starts a regular expression only where no division can stand.
+# A string that nothing closes runs to the line's end, so that a long line is read once.
+_JS_COMMENT = re.compile(r"""
+    ( "(?:[^"\\]|\\.?)*(?:"|$) | '(?:[^'\\]|\\.?)*(?:'|$) | `(?:[^`\\]|\\.?)*(`|$)
+    | (?:^|=>|[(,=:\[!&|?{;]|\breturn\b)\s*/(?![/*])(?:[^/\\\[]|\\.?|\[(?:[^\]\\]|\\.?)*(?:\]|$))*(?:/|$) )
+    | //.* | /\*.*?(\*/|$)""", re.VERBOSE)
 _IDENT = re.compile(r"^[A-Za-z_$][\w$]*$")
 # A JS import from one of these is the project's own code: a relative path, or a path alias (`@/lib`,
 # `~/lib`), which no npm package name can start with.
 _JS_OWN_PATHS = (".", "/", "@/", "~/")
 
 
-def _uncommented(line: str, inside: bool) -> tuple[str, bool]:
-    """A line of JavaScript less its comments, and whether it ends in an open `/* ... */`. `inside`: it starts in
-    one."""
-    if inside:
+def _uncommented(line: str, inside: str) -> tuple[str, str]:
+    """A line of JavaScript less its comments, and what it leaves open for the next line: `*/` in a `/* ... */`,
+    a backtick in a template string (its text is kept), else nothing. `inside`: what the line before left open."""
+    if inside == "*/":
         _comment, closed, line = line.partition("*/")
         if not closed:
-            return "", True
-    is_open = False
+            return "", inside
+    start = "`" if inside == "`" else ""  # the string opened again, so that its text is read as one
+    left = ""
 
     def kept(m: re.Match) -> str:
-        nonlocal is_open
-        is_open = m[0].startswith("/*") and not m[2]
+        nonlocal left
+        left = "*/" if m[0].startswith("/*") and not m[3] else "`" if m[0].startswith("`") and not m[2] else ""
         return m[1] or " "
 
-    line = _JS_COMMENT.sub(kept, line)
-    return line, is_open
+    line = _JS_COMMENT.sub(kept, start + line)
+    return line[len(start):], left
 
 
 def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> tuple[str, ...]:
@@ -215,7 +221,7 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
             continue
         body = [line[4:] if line.startswith((">>> ", "... ")) else line for line in code]
         k = 0
-        inside = False  # an open `/* ... */`; one no later line closes is a glob (`rm build/*`), not a comment
+        inside = ""  # what a line leaves open; a `/*` no later line closes is a glob (`rm build/*`), not a comment
         last_close = max((i for i, text in enumerate(body) if "*/" in text), default=-1) if script else -1
         while k < len(body):
             written = body[k]
@@ -243,7 +249,7 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
                         out.setdefault(module, None)
                 continue
             if script:  # one space between words: the import patterns backtrack over a long run of them
-                line, inside = _uncommented(written, inside and k - 1 <= last_close)
+                line, inside = _uncommented(written, "" if inside == "*/" and k - 1 > last_close else inside)
                 line = " ".join(line.split())
             if script and _JS_IMPORT_OPEN.match(line) and "}" not in line:  # a list over several lines
                 listed = [line]
