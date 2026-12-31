@@ -1196,12 +1196,13 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     # one `path::test` line per test, whatever verbosity the project's addopts or PYTEST_ADDOPTS ask
     # for (both go before these arguments): a `-v` there prints a tree instead, a `-q` (pytest's own
     # documented `-ra -q`) per-file counts -- the last --verbosity given wins
-    listing = py + ["-m", "pytest", "--collect-only", "-p", "no:cacheprovider", "--verbosity=-1"]
+    listing = py + ["-m", "pytest", "--collect-only", "-p", "no:cacheprovider", "--verbosity=-1",
+                    *_QUIET_COVERAGE]  # (the project's addopts may hold --cov)
     def run_cmd(junit):
         # --maxfail=0 (no limit) after the project's addopts: a `-x` / `--maxfail` there would stop
         # the run at the first failures, leaving the rest of the suite unrecorded
         return py + ["-m", "pytest", "-p", "no:cacheprovider", "--cov=.", "--cov-context=test",
-                     "--cov-report=", f"--junitxml={junit}", "-q", "--maxfail=0"]
+                     "--cov-report=", f"--junitxml={junit}", "-q", "--maxfail=0", *_QUIET_COVERAGE]
     out.commands += [shlex.join(listing), shlex.join(run_cmd("<tmp>/junit.xml"))]
     if dry:
         return
@@ -1215,7 +1216,6 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         # Python one where coverage.py was installed without its C extension
         has_ctracer = _sh(py + ["-c", "import coverage.tracer"], cwd, env, 60).returncode == 0
         env["COVERAGE_CORE"] = "ctrace" if has_ctracer else "pytrace"
-        run, listing = run + _QUIET_COVERAGE, listing + _QUIET_COVERAGE   # the listing too: a project's addopts may hold --cov
         lst = _sh(listing, cwd, env, r.timeout)
         if lst.returncode not in (0, 5):  # 5: no tests; else collection broke (an import error): the list is partial
             raise ValueError(f"pytest --collect-only exited with code {lst.returncode}: {_tail(lst.stdout + lst.stderr)}")
