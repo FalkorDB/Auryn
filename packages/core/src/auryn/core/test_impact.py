@@ -8229,10 +8229,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 continue
             if fid in class_only:
                 pass
-            elif path not in folded and ((not already_runs[path] or path in called_out) and not imported
-                                         or path in modules and is_new(path) and not test_code(path)):
-                # (a new module, though a test imports it: its own test doesn't show what else loads it -- what
-                # lists its folder, an import of it that failed until now)
+            elif (not already_runs[path] or path in called_out) and not imported and path not in folded:
                 folded.add(path)
                 # (a function of a Python script: code the script runs, which builds or configures nothing
                 # -- unless the script is one a build or a test run loads by its name, setup.py)
@@ -8242,6 +8239,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # Imports and folder fallbacks select candidates without showing the helper runs.
             if fid is not None and path not in directly_runs:
                 sel.uncovered.append(fid)
+        # A new Python module, though a test imports it or runs its code: that test, its own, doesn't show what
+        # else loads it (what lists its folder, an import of it that failed until now). Those not looked at yet.
+        for path in sorted(changed):
+            if (path.endswith(".py") and path in modules and path not in new_module_done and path not in folded and is_new(path)
+                    and not test_code(path) and not untested(path) and _new_module_scope(path, raw_text) and not new_module(path)):
+                by_folder(path, _non_code_scope(path))
         return _drop_unlisted(_settle_cases(_drop_gone(sel, gone), case_lists, listed), listed)
 
     def at_load(path: str, file_spans: list[Span], why: str) -> None:
