@@ -311,7 +311,7 @@ def _suite(cmd: list[str], repo: pathlib.Path, env: dict, limit: float | None) -
     return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
 
-def _failing(repo: pathlib.Path, limit: float | None = None) -> list[str]:
+def _failing(repo: pathlib.Path, limit: float | None = None, pytest_args: tuple[str, ...] = ()) -> list[str]:
     """The tests that fail at the checked-out commit, as Auryn names them (`path::test` for pytest,
     `dir::TestName` for Go, `path/FooTest.java::FooTest::method` for JUnit)."""
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GOTOOLCHAIN="local", GOFLAGS="-count=1")
@@ -334,7 +334,7 @@ def _failing(repo: pathlib.Path, limit: float | None = None) -> list[str]:
             raise RuntimeError(f"go test failed without a failing test (a build error?):\n{res.stderr[-2000:]}")
         return sorted(failed)
     res = _suite([shutil.which("python") or sys.executable, "-m", "pytest", "-q", "-rfE",
-                  "-p", "no:cacheprovider", "--no-header"], repo, env, limit)
+                  "-p", "no:cacheprovider", "--no-header", *pytest_args], repo, env, limit)
     # Failures and errors both: a test that errors in fixture setup or teardown fails too. A collection
     # error names a file, not a test, and pytest exits 2 for it -- that raises below.
     failed = _pytest_failures(res.stdout)

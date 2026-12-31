@@ -11,6 +11,7 @@ import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks" / "tia_projects"))
 import faults
+import gate
 import replay
 import tia
 
@@ -80,3 +81,39 @@ def test_a_hanging_suite_is_stopped_with_what_it_started(tmp_path):
     with pytest.raises(RuntimeError, match="hang"):
         tia._suite([sys.executable, "-c", code], tmp_path, dict(os.environ), 1)
     assert time.monotonic() - began < 30   # the child holding the pipe is gone too
+
+
+GOOD = {"project": "p", "base": "b", "changes": 9, "tests_saved": 0.7, "missed": 0, "failing": 5}
+BEFORE = {"1.9.0": {"p": {"base": "b", "changes": 9, "tests_saved": 0.9}},
+          "1.10.0": {"p": {"base": "b", "changes": 9, "tests_saved": 0.7}}}
+
+
+@pytest.mark.parametrize("change, spec, stops", [
+    ({}, {}, []),                                                       # held to 1.10.0, the newest, not to 1.9.0
+    ({"tests_saved": 0.695}, {}, []),
+    ({"tests_saved": 0.6}, {}, ["saves less than 1.10.0 did"]),
+    ({"missed": 1}, {}, ["1 failing tests were not selected"]),
+    ({"tests_saved": 1.0, "missed": 5}, {}, ["5 failing tests were not selected"]),   # selecting nothing
+    ({"failing": 0}, {}, ["nothing was measured"]),
+    ({"changes": 8}, {}, ["measured over other changes than 1.10.0: measure that release again"]),
+    ({"tests_saved": 0.4}, {}, ["saves less than 1.10.0 did", "under 50%"]),
+    ({"tests_saved": 0.4}, {"under_floor": "why"}, ["saves less than 1.10.0 did"]),   # known, but no worse
+])
+def test_what_stops_a_release(change, spec, stops):
+    assert gate.judge({"p": spec}, {"p": {**GOOD, **change}}, BEFORE)[0]["stops"] == stops
+
+
+def test_a_project_without_a_result_stops_a_release_and_a_new_one_has_no_past():
+    assert gate.judge({"p": {}}, {}, BEFORE)[0]["stops"] == ["no result: the replay failed"]
+    assert gate.judge({"q": {}}, {"q": GOOD}, BEFORE)[0]["stops"] == []
+
+
+def test_every_kept_list_is_of_the_projects_and_whole():
+    root = Path(gate.__file__).parent
+    projects = gate.json.loads((root / "projects.json").read_text())
+    history = gate.json.loads((root / "history.json").read_text())
+    for f in (root / "failing").glob("*.json"):
+        kept = gate.json.loads(f.read_text())
+        assert f.stem in projects and kept["faults"]
+        assert not [t for x in kept["faults"] for t in x["failing"] if "[" in t and not t.endswith("]")]
+        assert all(h.get(f.stem, kept)["base"] == kept["base"] for h in history.values())

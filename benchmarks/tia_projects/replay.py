@@ -32,6 +32,7 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+AS_OF = "2026-12-30T00:00:00Z"   # the projects' dependencies as they were then: a new release of one changes nothing
 sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
 import faults  # noqa: E402
 import tia  # noqa: E402  (benchmarks/ci/tia.py: which tests fail, and whether a selection keeps one)
@@ -73,6 +74,7 @@ def main() -> int:
     work.mkdir(parents=True)
     env = {k: v for k, v in os.environ.items() if not k.startswith(("AURYN_", "PYTEST_", "PYTHONPATH", "VIRTUAL_ENV"))}
     env.update(AURYN_HOME=str(work / "home"), AURYN_AUTO_INSTALL="0", AURYN_EMBED="0",
+               UV_EXCLUDE_NEWER=AS_OF,
                PATH=os.pathsep.join([str(py.parent), env["PATH"]]))
 
     def sh(*cmd, cwd=root, ok=(0,), graph="main", quiet=True):
@@ -188,15 +190,18 @@ def find_failing(a, root, picked, git, log) -> list[dict]:
     test notices, or that lets nothing run or end (a module that no longer loads, a test waiting for ever), says nothing and is left out."""
     touched = {f for sha in picked for f in git("diff", "--name-only", f"{sha}^1", sha).split("\n") if CODE.search(f)}
     files = {f: (root / f).read_text() for f in touched if (root / f).is_file()}
+    has_xdist = subprocess.run(["python", "-c", "import xdist"], cwd=root, capture_output=True).returncode == 0
+    args = ("-n", "auto") if (root / "pyproject.toml").exists() and has_xdist else ()
     began = time.time()
-    before = set(tia._failing(root))
+    before = set(tia._failing(root, None, args))
     limit = 2 * (time.time() - began) + 60   # a fault can leave a test waiting for ever
+    before |= set(tia._failing(root, None, args))   # twice: a flaky test's failure is no fault's
     log(f"finding faults: {len(before)} tests fail with none")
     out = []
     for path, line, statement in faults.pick(files, a.faults, a.project):
         (root / path).write_text(faults.insert(files[path], line, statement))
         try:
-            failing = sorted(set(tia._failing(root, limit)) - before)
+            failing = sorted(set(tia._failing(root, limit, args)) - before)
         except RuntimeError as e:
             failing = []
             log(f"{path}:{line}: {str(e)[:120]}")

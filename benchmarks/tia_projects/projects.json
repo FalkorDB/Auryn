@@ -10,6 +10,7 @@
     ]
   },
   "werkzeug": {
+    "under_floor": "a change to a cached_property selects every test",
     "repo": "pallets/werkzeug",
     "head": "8c997aa1b7b7ebdf837be46896f26e1ac5d57ef9",
     "kind": "pytest",
@@ -37,6 +38,7 @@
     ]
   },
   "scrapy": {
+    "under_floor": "files whose code runs once per process select every test; tests starting processes always run",
     "repo": "scrapy/scrapy",
     "head": "686e4eb6b65b1a3507141a6592f6bdffa7b14576",
     "kind": "pytest",

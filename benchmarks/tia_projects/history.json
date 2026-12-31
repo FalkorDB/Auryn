@@ -1,0 +1,29 @@
+{
+ "1.15.8": {
+  "black": {
+   "base": "68d631f7d1f0ffe4d75fb2d3d6700d6f8dcae204",
+   "changes": 17,
+   "tests_saved": 0.5667
+  },
+  "jsoup": {
+   "base": "a939fca5c4071843256eb51cdb97c28203f81ae5",
+   "changes": 10,
+   "tests_saved": 0.579
+  },
+  "networkx": {
+   "base": "17e5d18f22528d6b2d1e03aceed602a7b429e775",
+   "changes": 17,
+   "tests_saved": 0.8949
+  },
+  "werkzeug": {
+   "base": "0819a2a9b262aceab39d19ef30f3824d6048daf4",
+   "changes": 10,
+   "tests_saved": 0.457
+  },
+  "zap": {
+   "base": "273f9ea8c8870d5f468f33f5026cd2e7ed4bd061",
+   "changes": 16,
+   "tests_saved": 0.6826
+  }
+ }
+}
