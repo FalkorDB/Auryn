@@ -334,7 +334,14 @@ def wire_trigger(
     if prior is not None:
         # A job pinned to its own graph (a pull request's) leaves the checkout's registration as it
         # was -- its graph, project name, trigger and filters -- so a later unpinned sync is unchanged.
-        trigger = trigger or prior.trigger or default_trigger
+        kept = prior.trigger or default_trigger
+        if trigger is not None and trigger != kept:
+            # Setting up another one would change nothing (the hook and the watcher go by the registration)
+            # and report a trigger the repo doesn't have.
+            return {"registered": True, "trigger": kept,
+                    "note": f"AURYN_GRAPH fixes this run's graph, so the repo keeps its own trigger ({kept}, not "
+                            f"{trigger}) -- index it without AURYN_GRAPH to change that"}
+        trigger = kept
     else:
         trigger = trigger or default_trigger
         # Persist only a per-repo override, never the install default (matches the CLI / ADR 0003).

@@ -28,6 +28,7 @@ import os
 import re
 import threading
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Annotated, Any
 from urllib.parse import urlsplit
@@ -165,6 +166,25 @@ def _local_folders(roots: ListRootsResult | None) -> tuple[Path, ...]:
     """The folders of `roots` that are on this machine, each once."""
     paths = (_uri_path(str(root.uri)) for root in (roots.roots if roots is not None else []))
     return tuple(dict.fromkeys(Path(p).resolve() for p in paths if p is not None and Path(p).is_dir()))
+
+
+@contextlib.contextmanager
+def _repo_turn(root: Path, deep: str) -> Iterator[None]:
+    """A turn among the hook / watcher syncs and indexes of the repo at `root`, which write the same
+    project subgraph (core/sync_lock.py)."""
+    with contextlib.ExitStack() as turn:
+        turn.enter_context(sync_lock(root, queue_one=False))
+        others = ingest.deep_threads()  # other repos' background deep passes, still running
+        try:
+            yield
+        finally:
+            if deep == "background":
+                # That pass still writes the subgraph after this call has answered: a thread takes the
+                # lock over, waits for this call's pass (not the others') and only then releases it.
+                for thread in ingest.deep_threads():
+                    if thread not in others:
+                        turn.callback(thread.join)
+                threading.Thread(target=turn.pop_all().close, name="unlock-after-deep", daemon=True).start()
 
 
 def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *, embed: str | None = None,
@@ -563,33 +583,19 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(f"resync must be one of {', '.join(VALID_TRIGGERS)}, got {resync!r}")
         path = _local(path)
         root = resolve_project_root(path)
-        # Its turn among this repo's hook / watcher syncs, which write the same project subgraph
-        # (core/sync_lock.py).
-        with contextlib.ExitStack() as turn:
-            turn.enter_context(sync_lock(root, queue_one=False))
+        # An ad-hoc (`--host`) server connection is one a detached daemon may not match (embed is
+        # forced inline for the same reason) -> deepen inline rather than queue a job it can't reach.
+        _deep = "inline" if deep == "async" and embed == "inline" else deep
+        with _repo_turn(root, _deep):
             # in its turn: an index that waited for another one uses the graph that one registered
             g, gname = _write_graph(graph or _graph_for(root))
-            others = ingest.deep_threads()  # other repos' background deep passes, still running
-            # An ad-hoc (`--host`) server connection is one a detached daemon may not match (embed is
-            # forced inline for the same reason) -> deepen inline rather than queue a job it can't reach.
-            _deep = "inline" if deep == "async" and embed == "inline" else deep
-            try:
-                writer = GraphWriter(g)
-                report = ingest.ingest_directory(writer, path, project_name=project_name, deep=_deep, embed=embed,
-                                                 defer_embed=True)
-                # Shared with the CLI (lifecycle.wire_trigger) so the MCP can't skip the registry/hook setup
-                # the CLI does. The repo's trigger is read and kept in this call's turn: an index that
-                # waited for another one keeps the choice that one made.
-                wired = lifecycle.wire_trigger(str(root), gname, project_name, _trigger(root, resync))
-            finally:
-                if _deep == "background":
-                    # That pass still writes the subgraph after this call has answered: a thread
-                    # takes the lock over, waits for this call's pass (not the others') and only
-                    # then releases it.
-                    for thread in ingest.deep_threads():
-                        if thread not in others:
-                            turn.callback(thread.join)
-                    threading.Thread(target=turn.pop_all().close, name="unlock-after-deep", daemon=True).start()
+            writer = GraphWriter(g)
+            report = ingest.ingest_directory(writer, path, project_name=project_name, deep=_deep, embed=embed,
+                                             defer_embed=True)
+            # Shared with the CLI (lifecycle.wire_trigger) so the MCP can't skip the registry/hook setup
+            # the CLI does. The repo's trigger is read and kept in this call's turn: an index that
+            # waited for another one keeps the choice that one made.
+            wired = lifecycle.wire_trigger(str(root), gname, project_name, _trigger(root, resync))
         # Lock released (or handed to the unlock-after-deep thread) -> the vector pass, which can be slow
         # inline on an ad-hoc --host, no longer blocks this repo's queued resyncs.
         ingest.embed_after_ingest(writer, _deep, embed)
@@ -603,23 +609,26 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         deep: str = "async", graph: str | None = None
     ) -> dict[str, Any]:
         """Like `index_repository` but clones a git `repo_uri` first (`ref` picks a branch/tag/commit); `deep` works the same. Only a local path gets commit/save resync."""
+        root = None
         if not remote_guard.is_remote(repo_uri):
             repo_uri = _local(repo_uri)
-            graph = graph or _graph_for(resolve_project_root(repo_uri))
-        g, gname = _write_graph(graph)
+            root = resolve_project_root(repo_uri)
         _deep = "inline" if deep == "async" and embed == "inline" else deep  # ad-hoc -> daemon can't reach
-        try:
-            # An agent's request: only https/ssh remotes on public hosts (see core/remote_guard.py)
-            with remote_guard.enforced():
-                report = ingest.ingest_repository(GraphWriter(g), repo_uri, ref=ref, project_name=project_name,
-                                                  deep=_deep, embed=embed)
-        except git.GitCommandError as e:
-            raise ValueError(f"couldn't access git repository {repo_uri!r}: {e}") from e
-        # Parity with the CLI: wire the resync trigger onto a local checkout when the URI is one;
-        # a remote clone-to-cache has no working tree to attach hooks/watcher to.
-        local = resolve_project_root(repo_uri) if hooks.is_git_repo(repo_uri) else None
-        wired = lifecycle.wire_trigger(local, gname, report.project_name,  # the name the graph holds
-                                       _trigger(local) if local is not None else None)
+        # A local repo takes its turn, like index_repository: its graph and trigger are the registered ones.
+        with _repo_turn(root, _deep) if root is not None else contextlib.nullcontext():
+            g, gname = _write_graph(graph or (_graph_for(root) if root is not None else None))
+            try:
+                # An agent's request: only https/ssh remotes on public hosts (see core/remote_guard.py)
+                with remote_guard.enforced():
+                    report = ingest.ingest_repository(GraphWriter(g), repo_uri, ref=ref, project_name=project_name,
+                                                      deep=_deep, embed=embed)
+            except git.GitCommandError as e:
+                raise ValueError(f"couldn't access git repository {repo_uri!r}: {e}") from e
+            # Parity with the CLI: wire the resync trigger onto a local checkout when the URI is one;
+            # a remote clone-to-cache has no working tree to attach hooks/watcher to.
+            local = root if root is not None and hooks.is_git_repo(root) else None
+            wired = lifecycle.wire_trigger(local, gname, report.project_name,  # the name the graph holds
+                                           _trigger(local) if local is not None else None)
         return {"graph": gname, "resync": wired, **report.to_dict()}
 
     # -- lookup --------------------------------------------------------------------

@@ -418,3 +418,25 @@ def test_a_repo_inside_the_open_folder_is_a_project_of_its_own(falkordb_connecti
     root = repos["two"]
     done = _call(server, "index_repository", {"path": root.name, "deep": "off"}, root.parent).structured_content
     assert done["graph"] == default_graph_name(root)
+
+
+def test_a_local_ingest_repository_takes_its_turn_too(falkordb_connection, graph, repos, monkeypatch):
+    root = repos["two"]
+    git.Repo(root).git.add(A=True)
+    git.Repo(root).git.execute(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"])
+    registered_in_turn = []
+
+    @contextlib.contextmanager
+    def another_index_first(local_dir, **_kwargs):
+        assert Path(local_dir) == root
+        register_repo(RepoRegistration(local_dir=str(root), graph_name=graph.name, trigger="manual"))
+        yield True
+        registered_in_turn.append(get_repo(str(root)))
+
+    register_repo(RepoRegistration(local_dir=str(root), graph_name=default_graph_name(root)))
+    monkeypatch.setattr("auryn.mcp.server.sync_lock", another_index_first)
+    server = _follower(falkordb_connection, graph, tools="all")
+    done = _call(server, "ingest_repository", {"repo_uri": ".", "deep": "off"}, root).structured_content
+    assert (done["graph"], done["resync"]["trigger"]) == (graph.name, "manual")
+    assert [(r.graph_name, r.trigger) for r in registered_in_turn] == [(graph.name, "manual")]
+    assert _hooks(root) == []

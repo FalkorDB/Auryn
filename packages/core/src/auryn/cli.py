@@ -3535,7 +3535,9 @@ def _echo_trigger(status: dict) -> None:
     """Say what lifecycle.set_up_trigger did, from the status dict it returned."""
     from auryn.core.home import resync_log_path
 
-    if status["trigger"] == "commit":
+    if "note" in status and "hooks_installed" not in status:  # nothing was set up: the repo keeps its trigger
+        click.echo(f"({status['note']})")
+    elif status["trigger"] == "commit":
         if status.get("hooks_installed"):
             click.echo(f"Resync on commit: git hooks installed (a failed resync is logged to {resync_log_path()}).")
         else:
