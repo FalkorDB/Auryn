@@ -197,6 +197,46 @@ MARKED = mark.mark() and mark.note() and mark.alias() and mark.store() and mark.
 def test_mark():
     assert MARKED
 """
+# a probe a `skipif` condition runs as its test module loads: where a tool is, and the tool asked its version
+PROBE = """\
+import shutil
+import sys
+
+HINT = "python3"
+
+
+def _which(name):
+    return shutil.which(name)
+
+
+def tool():
+    path = _which(HINT) or sys.executable
+    return [path]
+"""
+TESTS_PROBE = """\
+import subprocess
+
+import pytest
+
+from pkg import probe
+
+
+def _available():
+    cmd = probe.tool()
+    try:
+        return subprocess.run([*cmd, "--version"], capture_output=True, check=False).returncode == 0
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not _available(), reason="no tool")
+def test_probe():
+    assert True
+
+
+def test_probe_other():
+    assert True
+"""
 TESTS_REGISTRY = """\
 from pkg import registry
 
@@ -270,7 +310,8 @@ def _project(tmp_path):
                       "tests/test_lib.py": TESTS_LIB, "tests/test_tool.py": TESTS_TOOL, "tests/test_run.py": TESTS_RUN, "tests/test_uses.py": TESTS_USES,
                       "tests/test_hidden.py": TESTS_HIDDEN, "tests/test_hidden_direct.py": TESTS_HIDDEN_DIRECT,
                       "pkg/registry.py": REGISTRY, "pkg/mark.py": MARK, "tests/test_mark.py": TESTS_MARK,
-                      "tests/test_registry.py": TESTS_REGISTRY}.items():
+                      "tests/test_registry.py": TESTS_REGISTRY, "pkg/probe.py": PROBE,
+                      "tests/test_probe.py": TESTS_PROBE}.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(textwrap.dedent(text))
     repo = git.Repo.init(str(root), initial_branch="main")
@@ -563,3 +604,45 @@ def test_what_changes_nothing_outside_a_function():
                  "p.x = 1\n", "global G\nG = 1\n", "os.chdir('..')\n", "unknown()\n",
                  "open(p, 'w').close()\n", "open(p, mode=m)\n"):
         assert not test_impact._changes_nothing(fn(body), {"helper"}), body
+
+
+def test_a_read_only_probe_run_at_import_selects_the_tests_that_ran_it(selection_for):
+    """`shutil.which`, and the program it finds asked `--version` with its output captured: a probe that
+    changes nothing outside itself -- the tests of the module whose `skipif` ran it, not every test."""
+    sel = selection_for({"pkg/probe.py": ("    return [path]", "    return [path, ]")})
+    assert not sel["run_all"], sel["run_all"]
+    assert set(sel["tests"]) == {"tests/test_probe.py::test_probe", "tests/test_probe.py::test_probe_other"}, sel
+
+
+@pytest.mark.parametrize("change", [
+    ("import shutil\n", "import shutil\nimport types\n\nshutil = types.SimpleNamespace(which=print)\n"),  # shadowed
+    ("    return shutil.which(name)", "    import subprocess\n    subprocess.run(['touch', 'x'], capture_output=True)\n"
+                                   "    return shutil.which(name)"),                                       # writes a file
+    ("    return shutil.which(name)", "    _setup()\n    return shutil.which(name)\n\n\ndef _setup():\n"
+                                   "    import os\n    os.environ['TOOL'] = '1'"),                      # env, in a helper
+    ("    return shutil.which(name)", "    return shutil.which(name, path=open('p', 'w').name)"),       # opens to write
+], ids=["shadowed", "subprocess-writes", "env-in-a-helper", "open-to-write"])
+def test_a_probe_that_may_change_something_still_runs_every_test(selection_for, change):
+    assert selection_for({"pkg/probe.py": change})["run_all"]
+
+
+def test_what_a_probe_may_run():
+    import ast
+
+    def call(src):
+        return ast.parse(src).body[0].value
+
+    for src in ("subprocess.run([*cmd, '--version'], capture_output=True, check=False)",
+                "subprocess.run(['rustup', 'which', 'rust-analyzer'], capture_output=True, text=True, cwd=root)",
+                "subprocess.check_output(['go', 'env', 'GOPATH'], text=True)",
+                "subprocess.run([tool, '-V'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)"):
+        assert test_impact._probe_run(call(src), {"subprocess"}), src
+    for src in ("subprocess.run(['touch', 'x'], capture_output=True)",                 # not a probe
+                "subprocess.run([*cmd, '--version'])",                                  # output not captured
+                "subprocess.run('git --version', shell=True, capture_output=True)",     # a shell
+                "subprocess.run(argv, capture_output=True)",                            # an argv not written here
+                "subprocess.run([*cmd, 'build', '--version'], capture_output=True)",    # more than its version
+                "subprocess.run([*cmd, '--version'], capture_output=True, input=b'x')",
+                "subprocess.run([*cmd, '--version'], capture_output=True, **kw)"):
+        assert not test_impact._probe_run(call(src), {"subprocess"}), src
+    assert test_impact._std_roots(ast.parse("import os\nimport shutil\nshutil = 1\nimport sys as s\n")) == {"os"}

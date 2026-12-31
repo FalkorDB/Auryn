@@ -4036,7 +4036,17 @@ _SAFE_BUILTINS = {"len", "str", "int", "float", "bool", "bytes", "list", "dict",
 _SAFE_DOTTED = {"os.environ.get", "os.getenv", "os.fspath", "os.getcwd", "shutil.which", "sys.intern",
                 "re.compile", "re.match", "re.search", "re.fullmatch", "re.escape", "re.sub", "re.split",
                 "re.findall", "re.finditer"}
-_SAFE_DOTTED_PREFIXES = ("os.path.", "posixpath.", "ntpath.")
+_SAFE_DOTTED_PREFIXES = ("os.path.", "posixpath.", "ntpath.", "platform.")
+# Read-only probes (#1414's kind): what a `skipif` condition asks of the machine.
+_SAFE_DOTTED |= {"os.access", "importlib.util.find_spec", "sys.getfilesystemencoding"}
+# The standard modules those names are called through: trusted only when the module imports them under
+# their own name and binds that name nowhere else (`subprocess = fake` is not the library).
+_STD_ROOTS = {"os", "shutil", "sys", "re", "posixpath", "ntpath", "platform", "importlib", "subprocess"}
+# A program run as a probe: its output captured, no shell, and either a fixed read-only command or any
+# program asked only for its version.
+_PROBE_COMMANDS = {("rustup", "which"), ("go", "env"), ("go", "version"), ("git", "--version"), ("uname",),
+                   ("which",), ("xcrun", "--find"), ("xcode-select", "-p")}
+_VERSION_FLAGS = {"--version", "-version", "version", "-V", "--help", "-h"}
 _READ_METHODS = {"strip", "lstrip", "rstrip", "split", "rsplit", "join", "startswith", "endswith", "lower",
                  "upper", "format", "partition", "rpartition", "splitlines", "keys", "values",
                  "items", "copy", "count", "index", "find", "rfind", "casefold", "removeprefix", "removesuffix",
@@ -4044,13 +4054,77 @@ _READ_METHODS = {"strip", "lstrip", "rstrip", "split", "rsplit", "join", "starts
 _FRESH_CALLS = {"list", "dict", "set", "tuple", "frozenset", "sorted", "str"}
 
 
-def _changes_nothing(fn, project_calls: set[str]) -> bool:
+def _std_roots(tree) -> set[str]:
+    """The standard modules (_STD_ROOTS) a module imports under their own name and binds nothing else to:
+    the names through which a call is the library's."""
+    import ast
+
+    imported, other = set(), set()
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                top = a.name.split(".")[0]
+                if a.asname is None and top in _STD_ROOTS and n in tree.body:
+                    imported.add(top)
+                else:
+                    other.add(a.asname or top)
+        elif isinstance(n, ast.ImportFrom):
+            other |= {a.asname or a.name for a in n.names}
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            other.add(n.name)
+        elif isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            other.add(n.id)
+        elif isinstance(n, ast.arg):
+            other.add(n.arg)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            other |= set(n.names)
+    return imported - other
+
+
+def _probe_run(call, trusted: set[str]) -> bool:
+    """Whether a `subprocess.run` / `subprocess.check_output` call is a read-only probe: no shell, its
+    output captured (`capture_output=True`, or stdout and stderr to PIPE/DEVNULL; check_output captures
+    stdout), no `input`, and an argv literal that is a fixed read-only command (_PROBE_COMMANDS) or any
+    program asked only for its version (`[*cmd, "--version"]`)."""
+    import ast
+
+    kw = {k.arg: k.value for k in call.keywords if k.arg}
+    if any(k.arg is None for k in call.keywords) or "input" in kw or "stdin" in kw and not (
+            isinstance(kw["stdin"], ast.Attribute) and kw["stdin"].attr == "DEVNULL"):
+        return False
+    if "shell" in kw and not (isinstance(kw["shell"], ast.Constant) and kw["shell"].value is False):
+        return False
+
+    def pipe(v) -> bool:
+        return isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and v.value.id == "subprocess" \
+            and v.attr in ("PIPE", "DEVNULL", "STDOUT")
+
+    name = call.func.attr
+    captured = (isinstance(kw.get("capture_output"), ast.Constant) and kw["capture_output"].value is True) or (
+        (name == "check_output" or pipe(kw.get("stdout"))) and pipe(kw.get("stderr")))
+    if name == "check_output" and "stderr" not in kw:
+        captured = True  # (stderr inherited: the probe's message reaches the log, nothing else)
+    argv = call.args[0] if call.args else kw.get("args")
+    if not captured or not isinstance(argv, (ast.List, ast.Tuple)) or not argv.elts:
+        return False
+    words = [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else None for e in argv.elts]
+    if all(w is not None for w in words):
+        return any(tuple(words[:len(c)]) == c for c in _PROBE_COMMANDS) or (
+            len(words) == 2 and words[1] in _VERSION_FLAGS)
+    # a program not written here (`[*cmd, "--version"]`, `[tool, "-V"]`): only its version asked
+    return len(words) >= 2 and words[-1] in _VERSION_FLAGS and all(w is None for w in words[:-1]) and all(
+        isinstance(e, (ast.Starred, ast.Name, ast.Subscript)) for e in argv.elts[:-1])
+
+
+def _changes_nothing(fn, project_calls: set[str], trusted: set[str] | None = None) -> bool:
     """Whether a function's own body provably changes no state outside itself (what it did as modules
     loaded is then only what it returned): no `global`/`nonlocal`; an attribute or item assigned,
     deleted or changed in place only on an object it made itself (`out = []`, not `out = registry.VALUES`
     nor a parameter); every call one of _SAFE_BUILTINS / _SAFE_DOTTED, a read-only method
     (_READ_METHODS), a method of an object it made, or one named in `project_calls` (the project's
-    functions it calls: the caller checks those). An exception built to be raised is no change."""
+    functions it calls: the caller checks those). An exception built to be raised is no change.
+    `trusted`: the standard modules the file binds to their own names only (_std_roots) -- a library
+    call through any other name is unknown; None trusts the names as written."""
     import ast
 
     def fresh(v) -> bool:
@@ -4112,7 +4186,12 @@ def _changes_nothing(fn, project_calls: set[str]) -> bool:
                 return False
         elif isinstance(f, ast.Attribute):
             name = dotted(f)
-            if (name in _SAFE_DOTTED or name.startswith(_SAFE_DOTTED_PREFIXES) or f.attr in _READ_METHODS
+            std = trusted is None or name.split(".")[0] in trusted
+            if std and name in ("subprocess.run", "subprocess.check_output"):
+                if _probe_run(n, trusted or set()):
+                    continue
+                return False
+            if (std and (name in _SAFE_DOTTED or name.startswith(_SAFE_DOTTED_PREFIXES)) or f.attr in _READ_METHODS
                     or f.attr in project_calls or owned(f.value)
                     or (f.attr == "get" and n.args and isinstance(n.args[0], ast.Constant)  # a mapping's key
                         and isinstance(n.args[0].value, str))
@@ -5817,7 +5896,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.add([r for r in tids or () if live(r)], f"runs code using {path}, which no test runs")
 
     decl_resolved: set[str] = set()  # files whose changes outside any function were read by name
-    const_lines: dict[str, set[int]] = {}  # Python lines of plain data its functions read (resolve_constants)
+    const_lines: dict[str, set[int]] = {}
+    load_readers: dict[str, Span] = {}  # functions a change outside any function reaches (read by them)  # Python lines of plain data its functions read (resolve_constants)
     headers_removed: set[str] = set()  # ... of those, the files whose base had a function's header changed
     decl_texts: dict[str, tuple[str, list[str], list[frozenset[str]]] | None] = {}
 
@@ -6829,8 +6909,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                      and n.name == short]
             if not old and not nodes:
                 return False
+            trusted = _std_roots(lay.tree)
             for node in nodes:  # (every definition of the name on that side: conservative)
-                if not _changes_nothing(node, names):
+                if not _changes_nothing(node, names, trusted):
                     return False
         return depth < 3 and all(effect_free(c, seen, depth + 1) for c in project)
 
@@ -7014,6 +7095,23 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     class_only: set[str] = set()
     called_out: set[str] = set()
     class_why: set[str] = set()  # the reasons it selects them by: they show no other function runs
+
+    def once_per_process(group: dict[str, Span]) -> None:
+        """Of these functions, those that run once per process (`_order_dependent`): their coverage
+        names only the first test to reach them -- the tests of what ran them as modules were imported
+        (import_time_users), else every test."""
+        for fid, at_import, checked in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
+                                                    "WHERE n._order_dependent = true "
+                                                    "RETURN n.id, n._import_time, n._order_check", list(group)):
+            if group[fid].path in sel.run_all:  # once per file, not per function
+                continue
+            # (only run as modules were imported, not flagged by the order check: what it did then is seen
+            # by the code that called it, which its name finds)
+            users = import_time_users(group[fid]) if at_import and not checked else None
+            if users is not None:
+                sel.add(users, f"loads code that runs {group[fid].name} as it is imported")
+            else:
+                sel.run_all.append(group[fid].path)
 
     def finish() -> Selection:
         # Snapshot the selection before these fallbacks run, as one must not affect the next.
@@ -7244,6 +7342,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
                                             "RETURN DISTINCT t.test_ids", [s.id for s in file_spans or ()]):
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function, read by its functions")
+                load_readers.update({s.id: s for s in file_spans or ()})  # (and one run once per process)
             if outside and at_import and not covering and path not in sel.run_all:
                 # its constants ran at import: the tests running the file's functions read them;
                 # none known, every test module may import them (see ingest_coverage)
@@ -7251,6 +7350,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                      "RETURN DISTINCT t.test_ids", [s.id for s in file_spans or ()])
                 for (tids,) in users:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function, read by its functions")
+                load_readers.update({s.id: s for s in file_spans or ()})
                 if not users:
                     # nothing of its own to run (dataclasses, constants): what uses it does -- the
                     # tests importing it, and those running code of the files using it; with no
@@ -7470,6 +7570,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             "starts processes whose coverage wasn't recorded")
     changed_spans.update((s.id, s) for path in changed for s in spans.get(path, ()) if s.id in touched - on_a_line)
     sel.changed = sorted(changed_spans)
+    # (a function reading what changed outside any function of its file, its COVERS selected above:
+    # one run once per process too)
+    once_per_process(load_readers)
     if not changed_spans:
         return finish()
     ids = list(changed_spans)
@@ -7486,18 +7589,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 held[i.id].append(s)
                 affected[i.id] = i
     # code that runs once per process: its coverage names only the first test to reach it
-    for fid, at_import, checked in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
-                                                "WHERE n._order_dependent = true "
-                                                "RETURN n.id, n._import_time, n._order_check", list(affected)):
-        if affected[fid].path in sel.run_all:  # once per file, not per function
-            continue
-        # (only run as modules were imported, not flagged by the order check: what it did then is seen
-        # by the code that called it, which its name finds)
-        users = import_time_users(affected[fid]) if at_import and not checked else None
-        if users is not None:
-            sel.add(users, f"loads code that runs {affected[fid].name} as it is imported")
-        else:
-            sel.run_all.append(affected[fid].path)
+    once_per_process({k: v for k, v in affected.items() if k not in load_readers})
     # setup shared by the tests of a class or module: every test in the files it is credited to
     scoped = dict(_rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
                                "RETURN n.id, n._order_scope", list(affected)))
