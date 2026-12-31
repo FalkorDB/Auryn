@@ -81,6 +81,7 @@ from auryn.core.coverage_graph import (  # noqa: F401
     restore_coverage,
     snapshot_coverage,
     failing_ids,
+    process_cached,
     test_seconds,
 )
 from auryn.core.impact import symbols_in_ranges
@@ -923,7 +924,8 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                     unmeasured: Iterable[str] = (), measured: Iterable[str] = (),
                     unrecorded: Iterable[str] | None = None, skipped_cases: Iterable[str] = (),
                     keep_cases: bool = True, untested_files: Iterable[str] | None = None,
-                    ran_files: Iterable[str] = ()) -> IngestReport:
+                    ran_files: Iterable[str] = (),
+                    per_object: dict[tuple[str, int], set[tuple[str, int]] | None] | None = None) -> IngestReport:
     """Record per-test coverage: {runner_id: {repo-relative path: executed lines}}. Each test node
     gets `is_test` and its runner ids, and its COVERS edges are replaced by what this coverage
     shows -- unless the node also stands for runner ids absent here (an inherited test method
@@ -972,8 +974,19 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     ran): kept as is.
 
     `ran_files`: files the recording saw a line of run, raw (a child's function header too): taken off
-    the untested ones, as is every file this coverage has a line of."""
+    the untested ones, as is every file this coverage has a line of.
+
+    `per_object` (`object_cache.read`): the functions seen to keep their result on the object they are
+    read from. Those of which no object outlived its test are marked `_per_object`: their coverage is
+    trusted, though they are `memoized` (`process_cached`). None: the recording doesn't tell, and no
+    function keeps the mark. A part of the suite only takes marks away: the tests it left out may
+    share an object."""
     spans = callable_spans(graph, project)
+    # taken off before the coverage changes, put back after: a recording cut short leaves none wrongly
+    trusted = {i for (i,) in graph.ro_query("MATCH (n:Entity) WHERE n._per_object = true RETURN n.id").result_set
+               if in_project(i, project)}
+    for chunk in _chunks(sorted(trusted)):
+        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) REMOVE n._per_object", {"ids": chunk})
     modules = module_nodes(graph, project)
     # code run at import (pytest collects every test module first): which test depends on it
     # coverage can't tell. A function there runs every test when it changes; so does a file's own
@@ -1254,6 +1267,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         flush("cases", _ADD_CASE_COVERS, True)
         for chunk in _chunks(marks):  # last: a recording cut short leaves edges without it, never with it wrongly
             writer.put(SET_INNER, {"pairs": chunk})
+    _mark_per_object(graph, spans, per_object, None if complete else trusted, covered)
     cleared = [n for n, rids in ran_only.items() if n in was_skipped and not still_skipped(n, rids)]
     for chunk in _chunks(cleared):
         _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) SET t.last_skipped = false", {"ids": chunk})
@@ -1401,6 +1415,35 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
 
 
 # -- surviving a resync ------------------------------------------------------------------------
+def _mark_per_object(graph, spans: dict[str, list[Span]], seen: dict[tuple[str, int], set[tuple[str, int]] | None] | None,
+                     had: set[str] | None, covered: set[str]) -> None:
+    """Mark `_per_object` (see `ingest_coverage`): the memoized functions `seen` on no shared object.
+    `had`: those marked before a run of part of the suite (None: a whole run); each stays unless
+    this run covered it and saw otherwise."""
+    if seen is None:
+        return
+    owners = _Owners(spans)
+    under: dict[str, set[str]] = defaultdict(set)
+    shared: set[str] = set()  # or read by a test the coverage doesn't name
+    for (path, line), places in seen.items():
+        for f in owners.ids(path, [line]) if line else {s.id for s in spans.get(path, ())}:  # (0: the whole file)
+            if places is None:
+                shared.add(f)
+            else:
+                under[f] |= {c for p, ln in places for c in owners.ids(p, [ln])}
+    own = set(under) - shared
+    if had is not None:
+        own = (own & had) | (had - covered - shared)
+    cached = {i for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n.memoized = true RETURN n.id",
+                                  sorted(own.union(*under.values())))}
+    own &= cached
+    # read under a function whose own result is kept for the process: what that made of it is too
+    while kept := {f for f in own if (under[f] - {f}) & (cached - own)}:
+        own -= kept
+    for chunk in _chunks(sorted(own)):
+        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._per_object = true", {"ids": chunk})
+
+
 def mark_order_dependent(graph, first: dict[str, dict[str, Iterable[int]]],
                          second: dict[str, dict[str, Iterable[int]]], project: str | None = None) -> dict[str, list[str]]:
     """Flag the functions whose coverage depends on the order the tests ran in, from two runs of the
@@ -1655,7 +1698,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                      listed: Iterable[str] | None = None,
                      promoted: dict[str, set[int]] | None = None,
                      compiled: dict[str, dict[str, set[int]]] | None = None,
-                     untested: set[str] | None = None, ran: set[str] | None = None) -> dict[str, dict[str, set[int]]]:
+                     untested: set[str] | None = None, ran: set[str] | None = None,
+                     in_children: dict[str, set[int]] | None = None) -> dict[str, dict[str, set[int]]]:
     """`coverage json --show-contexts` from a `pytest --cov --cov-context=test` run, or the same
     read by Auryn's reader (`coverage_reader`: contexts grouped by the lines they ran, in a file).
     Context `path::name|phase` -> runner id `path::name` (setup and teardown count as the test's own
@@ -1698,7 +1742,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     none a test compiled from source. Only from Auryn's reader reading every context: `coverage json`,
     or a `[report] contexts` setting, may leave out a context that ran the file. `ran`, when given,
     gets the repository files with a line run in the report, before any is left out as a function's
-    header: what takes a file off the untested ones (`ingest_coverage`'s `ran_files`)."""
+    header: what takes a file off the untested ones (`ingest_coverage`'s `ran_files`). `in_children`, when
+    given, gets the lines any child process ran, by file."""
     root = os.path.realpath(repo_root) + os.sep
 
     def files(report, seen: set[str] | None = None, hit: set[str] | None = None):
@@ -1739,6 +1784,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     for rel, groups in itertools.chain(files(path, untested, ran), compiled_groups()):
         for lines, ctxs in groups:
             for ctx in ctxs:
+                if in_children is not None and ctx.endswith((_CHILD_IMPORT, _CHILD_RUN)):
+                    in_children.setdefault(rel, set()).update(lines)
                 if ctx.endswith(_CHILD_IMPORT):
                     child_imports[ctx[:-len(_CHILD_IMPORT)]][rel].update(lines)
                     continue
@@ -1764,6 +1811,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
             headers[key] = (_python_header_lines(_read(repo_root, rel), keep_lambdas)
                             if rel.endswith(".py") else set())
         return headers[key]
+    for rel in in_children or ():
+        in_children[rel] -= header_lines(rel, keep_lambdas=True)
     owners: dict[tuple[str, int], set[str] | None] = {}  # None: every test's
     if imports:
         first_imports = first_imports or {}
@@ -4036,7 +4085,25 @@ _SAFE_BUILTINS = {"len", "str", "int", "float", "bool", "bytes", "list", "dict",
 _SAFE_DOTTED = {"os.environ.get", "os.getenv", "os.fspath", "os.getcwd", "shutil.which", "sys.intern",
                 "re.compile", "re.match", "re.search", "re.fullmatch", "re.escape", "re.sub", "re.split",
                 "re.findall", "re.finditer"}
+# (a function of the module itself, one name past the prefix: `os.path.isfile`, not `os.path.os.remove`)
 _SAFE_DOTTED_PREFIXES = ("os.path.", "posixpath.", "ntpath.")
+# Read-only probes (#1414's kind): what a `skipif` condition asks of the machine.
+_SAFE_DOTTED |= {"os.access", "sys.getfilesystemencoding"} | {
+    "platform." + f for f in ("system", "machine", "release", "version", "platform", "python_version",
+                              "python_implementation", "mac_ver", "node", "processor", "architecture", "uname")}
+# The standard modules those names are called through: trusted only when the module imports them under
+# their own name and binds that name nowhere else (`subprocess = fake` is not the library).
+_STD_ROOTS = {"os", "shutil", "sys", "re", "posixpath", "ntpath", "platform", "importlib", "subprocess"}
+# A program run as a probe: its output captured, no shell, and either a fixed read-only command or any
+# program asked only for its version.
+# command -> what may follow it: names (no leading `-`) and these flags (`go env -w` writes: not a probe)
+_PROBE_COMMANDS = {("rustup", "which"): (True, set()), ("go", "env"): (True, {"-json"}), ("go", "version"): (False, set()),
+                   ("git", "--version"): (False, set()), ("uname",): (False, {"-s", "-m", "-r", "-a", "-p", "-n"}),
+                   ("which",): (True, set()), ("xcrun", "--find"): (True, set()), ("xcode-select", "-p"): (False, set())}
+_VERSION_FLAGS = {"--version", "-version", "-V", "--help"}  # (not `-h`: an option to bash)
+# what a probe's subprocess call may pass: no `executable`, `preexec_fn`, `shell`, `input`, ...
+_PROBE_KEYWORDS = {"capture_output", "text", "universal_newlines", "encoding", "errors", "timeout", "check", "cwd",
+                   "env", "stdout", "stderr", "stdin", "shell"}
 _READ_METHODS = {"strip", "lstrip", "rstrip", "split", "rsplit", "join", "startswith", "endswith", "lower",
                  "upper", "format", "partition", "rpartition", "splitlines", "keys", "values",
                  "items", "copy", "count", "index", "find", "rfind", "casefold", "removeprefix", "removesuffix",
@@ -4044,13 +4111,135 @@ _READ_METHODS = {"strip", "lstrip", "rstrip", "split", "rsplit", "join", "starts
 _FRESH_CALLS = {"list", "dict", "set", "tuple", "frozenset", "sorted", "str"}
 
 
-def _changes_nothing(fn, project_calls: set[str]) -> bool:
+def _plain_binding(st) -> set[str]:
+    """The names a top-level `NAME = value` (or annotated) binds, with the names whose values it may
+    share (`ALIAS = HINTS`: what changes one, readers of the other see); empty when it is anything else
+    -- a value computed by a call, an augmented assignment, an attribute or subscript target."""
+    import ast
+
+    if not isinstance(st, (ast.Assign, ast.AnnAssign)):
+        return set()
+    targets = st.targets if isinstance(st, ast.Assign) else [st.target]
+    if not all(isinstance(t, ast.Name) for t in targets) or any(
+            isinstance(x, (ast.Call, ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr)) for x in ast.walk(st)):
+        return set()
+    shared = {x.id for x in ast.walk(st.value) if isinstance(x, ast.Name)} if st.value is not None else set()
+    return {t.id for t in targets} | shared
+
+
+def _std_roots(tree) -> set[str]:
+    """The standard modules (_STD_ROOTS) a module imports under their own name and binds nothing else to:
+    the names through which a call is the library's."""
+    import ast
+
+    imported, other, alias_of, reached = set(), set(), {}, set()
+    attr_bases = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
+    for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in attr_bases:
+            other.add(n.id)  # (passed on as a value: `runner = subprocess`, then `runner.run = writer`)
+            reached.add(n.id)
+        if isinstance(n, ast.Import):
+            for a in n.names:
+                top = a.name.split(".")[0]
+                if a.asname is None and top in _STD_ROOTS and n in tree.body:
+                    imported.add(top)
+                else:
+                    other.add(a.asname or top)
+                    if top in _STD_ROOTS:
+                        alias_of[a.asname or top] = top
+        elif isinstance(n, ast.ImportFrom):
+            if any(a.name == "*" for a in n.names):
+                return set()  # (what a star import binds isn't known)
+            other |= {a.asname or a.name for a in n.names}
+            top = (n.module or "").split(".")[0]
+            if not n.level and top in _STD_ROOTS:
+                alias_of.update((a.asname or a.name, top) for a in n.names)  # (`from os import path`)
+        elif isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            x = n
+            while isinstance(x, (ast.Attribute, ast.Subscript)):
+                x = x.value
+            if isinstance(x, ast.Name):
+                other.add(x.id)  # (`os.access = os.rename`: patched, no longer the library)
+                reached.add(x.id)
+        elif isinstance(n, ast.Call) and n.args and (n.func.attr if isinstance(n.func, ast.Attribute) else getattr(
+                n.func, "id", "")) in ("patch", "setattr", "delattr", "object", "dict"):
+            # (`mock.patch("os.access", writer).start()`, `patch.object(os.path, "isfile", writer)`)
+            target = n.args[0]
+            while isinstance(target, (ast.Attribute, ast.Subscript)):
+                target = target.value
+            if isinstance(target, ast.Name):
+                other.add(target.id)
+            elif isinstance(target, ast.Constant) and isinstance(target.value, str):
+                other.add(target.value.split(".")[0])
+        elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
+            other.add(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            other.add(n.rest)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            other.add(n.name)
+        elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            other.add(n.name)
+        elif isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            other.add(n.id)
+        elif isinstance(n, ast.arg):
+            other.add(n.arg)
+        elif isinstance(n, (ast.Global, ast.Nonlocal)):
+            other |= set(n.names)
+    # a module reached through another name (`from os import path; path.exists = writer`) is the same
+    # object: patching or passing on the alias patches the library under its own name too
+    other |= {alias_of[a] for a in reached if a in alias_of}
+    return imported - other
+
+
+def _probe_run(call, trusted: set[str]) -> bool:
+    """Whether a `subprocess.run` / `subprocess.check_output` call is a read-only probe: no shell, its
+    output captured (`capture_output=True`, or stdout and stderr to PIPE/DEVNULL; check_output captures
+    stdout), no `input`, and an argv literal that is a fixed read-only command (_PROBE_COMMANDS) or any
+    program asked only for its version (`[*cmd, "--version"]`)."""
+    import ast
+
+    kw = {k.arg: k.value for k in call.keywords if k.arg}
+    if any(k.arg is None or k.arg not in _PROBE_KEYWORDS for k in call.keywords) or "stdin" in kw and not (
+            isinstance(kw["stdin"], ast.Attribute) and kw["stdin"].attr == "DEVNULL") or len(call.args) > 1:
+        return False
+    if "shell" in kw and not (isinstance(kw["shell"], ast.Constant) and kw["shell"].value is False):
+        return False
+
+    def pipe(v) -> bool:
+        return isinstance(v, ast.Attribute) and isinstance(v.value, ast.Name) and v.value.id == "subprocess" \
+            and v.attr in ("PIPE", "DEVNULL", "STDOUT")
+
+    name = call.func.attr
+    captured = (isinstance(kw.get("capture_output"), ast.Constant) and kw["capture_output"].value is True) or (
+        (name == "check_output" or pipe(kw.get("stdout"))) and pipe(kw.get("stderr")))
+    if name == "check_output" and "stderr" not in kw:
+        captured = True  # (stderr inherited: the probe's message reaches the log, nothing else)
+    argv = call.args[0] if call.args else kw.get("args")
+    if not captured or not isinstance(argv, (ast.List, ast.Tuple)) or not argv.elts:
+        return False
+    words = [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else None for e in argv.elts]
+    if all(w is not None for w in words):
+        for c, (names, flags) in _PROBE_COMMANDS.items():
+            if tuple(words[:len(c)]) == c and all(
+                    w in flags or (names and not w.startswith("-")) for w in words[len(c):]):
+                return True
+        return len(words) == 2 and words[1] in _VERSION_FLAGS
+    # a program not written here (`[*cmd, "--version"]`, `[tool, "-V"]`): one element, asked only its version
+    # (more, or a list spread into it, could hold a script and its arguments)
+    return len(argv.elts) == 2 and words[1] in _VERSION_FLAGS and (
+        isinstance(argv.elts[0], (ast.Name, ast.Subscript)) or (
+            isinstance(argv.elts[0], ast.Starred) and isinstance(argv.elts[0].value, ast.Name)))
+
+
+def _changes_nothing(fn, project_calls: set[str], trusted: set[str] | None = None) -> bool:
     """Whether a function's own body provably changes no state outside itself (what it did as modules
     loaded is then only what it returned): no `global`/`nonlocal`; an attribute or item assigned,
     deleted or changed in place only on an object it made itself (`out = []`, not `out = registry.VALUES`
     nor a parameter); every call one of _SAFE_BUILTINS / _SAFE_DOTTED, a read-only method
     (_READ_METHODS), a method of an object it made, or one named in `project_calls` (the project's
-    functions it calls: the caller checks those). An exception built to be raised is no change."""
+    functions it calls: the caller checks those). An exception built to be raised is no change.
+    `trusted`: the standard modules the file binds to their own names only (_std_roots) -- a library
+    call through any other name is unknown; None trusts the names as written."""
     import ast
 
     def fresh(v) -> bool:
@@ -4112,7 +4301,20 @@ def _changes_nothing(fn, project_calls: set[str]) -> bool:
                 return False
         elif isinstance(f, ast.Attribute):
             name = dotted(f)
-            if (name in _SAFE_DOTTED or name.startswith(_SAFE_DOTTED_PREFIXES) or f.attr in _READ_METHODS
+            std = trusted is None or name.split(".")[0] in trusted
+            if std and name in ("subprocess.run", "subprocess.check_output"):
+                if _probe_run(n, trusted or set()):
+                    continue
+                return False
+            if std and name == "importlib.util.find_spec":  # (a top-level name: a dotted one imports its parent)
+                if n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str) \
+                        and "." not in n.args[0].value and len(n.args) == 1 and not n.keywords:
+                    continue
+                return False
+            if not std and name.split(".")[0] in _STD_ROOTS:
+                return False  # (a standard module patched here: `os.path.join = writer`, not str.join)
+            prefixed = any(name.startswith(p) and "." not in name[len(p):] for p in _SAFE_DOTTED_PREFIXES)
+            if (std and (name in _SAFE_DOTTED or prefixed) or f.attr in _READ_METHODS
                     or f.attr in project_calls or owned(f.value)
                     or (f.attr == "get" and n.args and isinstance(n.args[0], ast.Constant)  # a mapping's key
                         and isinstance(n.args[0].value, str))
@@ -5818,7 +6020,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.add([r for r in tids or () if live(r)], f"runs code using {path}, which no test runs")
 
     decl_resolved: set[str] = set()  # files whose changes outside any function were read by name
-    const_lines: dict[str, set[int]] = {}  # Python lines of plain data its functions read (resolve_constants)
+    const_lines: dict[str, set[int]] = {}
+    load_readers: dict[str, Span] = {}  # functions a change outside any function reaches (read by them)  # Python lines of plain data its functions read (resolve_constants)
     headers_removed: set[str] = set()  # ... of those, the files whose base had a function's header changed
     decl_texts: dict[str, tuple[str, list[str], list[frozenset[str]]] | None] = {}
 
@@ -6895,10 +7098,11 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                      and n.name == short]
             if not old and not nodes:
                 return False
+            trusted = _std_roots(lay.tree)
             for node in nodes:  # (every definition of the name on that side: conservative)
-                if not _changes_nothing(node, names):
+                if not _changes_nothing(node, names, trusted):
                     return False
-        return depth < 3 and all(effect_free(c, seen, depth + 1) for c in project)
+        return depth < 6 and all(effect_free(c, seen, depth + 1) for c in project)  # (a chain of helpers: to a depth)
 
     by_id_cache: dict[str, Span] = {}
 
@@ -7082,6 +7286,105 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     class_only: set[str] = set()
     called_out: set[str] = set()
     class_why: set[str] = set()  # the reasons it selects them by: they show no other function runs
+
+    def outside_readers(path: str, outside: list[tuple[int, int]], file_spans) -> list[Span]:
+        """The functions of a Python file that may read what changed outside them: those naming what the
+        changed statements bind (an import, an assignment), and those whose header (a decorator, a
+        default) the change touches. Every function when a changed statement binds nothing knowable (a
+        call run at load, a removal) or the file doesn't parse."""
+        import ast
+
+        lay = layout(path) if path.endswith(".py") else None
+        if lay is None or path in removed_outside:
+            return list(file_spans)
+        lines = {ln for lo, hi in outside for ln in range(lo, hi + 1)}
+        names: set[str] = set()
+        headers: set[tuple[str, int]] = set()
+        for st in lay.tree.body:  # (every line of code is some top-level statement's)
+            first = min([st.lineno] + [d.lineno for d in getattr(st, "decorator_list", ())])
+            if not lines & set(range(first, (st.end_lineno or st.lineno) + 1)):
+                continue
+            if isinstance(st, (ast.Import, ast.ImportFrom)):
+                names |= {(a.asname or a.name).split(".")[0] for a in st.names}
+                if any(a.name == "*" for a in st.names):
+                    return list(file_spans)
+            elif bound := _plain_binding(st):
+                # (not a value computed by calls, which may change what else it touches: `X = HINTS.append(...)`;
+                # nor an augmented one, which may change a value another name holds: `ALIAS += [...]`)
+                names |= bound
+            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                headers.add((st.name, st.lineno))
+                names.add(st.name)  # (what calls it, or reads it, sees the new header)
+            else:  # (a class body -- its methods read what it binds through `self` --, a call run at load)
+                return list(file_spans)
+        # what the old side bound there and binds no more, or bound to something else (`HINT = os.sep`
+        # renamed `HINT_TEXT = os.sep`: what still reads `HINT` fails), by the same rules
+        old_text = _read(old_root, path) if old_root is not None else None
+        if old_text is not None:
+            try:
+                old_tree = ast.parse(old_text)
+            except (SyntaxError, ValueError):
+                return list(file_spans)
+            kept = {ast.dump(st) for st in lay.tree.body}
+            defined = {st.name for st in lay.tree.body if isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef))}
+            for st in old_tree.body:
+                if ast.dump(st) in kept:
+                    continue
+                if isinstance(st, (ast.Import, ast.ImportFrom)):
+                    names |= {(a.asname or a.name).split(".")[0] for a in st.names}
+                    if any(a.name == "*" for a in st.names):
+                        return list(file_spans)
+                elif bound := _plain_binding(st):
+                    names |= bound
+                elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                    if st.name not in defined:
+                        names.add(st.name)  # (gone: what reads it fails; changed: the new side's rules)
+                else:  # (a call run at load that runs no more: `UNUSED = HINTS.append(...)` taken out)
+                    return list(file_spans)
+        # what else may pass those names on: module-level code reading them (`ALIAS = HINT`, a default),
+        # or the namespace reached as a whole (`globals()["HINT"]`)
+        in_body = {id(x) for n in ast.walk(lay.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   for b in n.body for x in ast.walk(b)}
+        for x in ast.walk(lay.tree):
+            if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Load) and id(x) not in in_body and (
+                    x.id in names or x.id in _DYNAMIC_NAMESPACE):
+                return list(file_spans)
+            if id(x) not in in_body and isinstance(x, ast.Attribute) and x.attr in names:
+                return list(file_spans)
+            if isinstance(x, ast.Name) and x.id in _DYNAMIC_NAMESPACE or isinstance(x, ast.Attribute) and (
+                    x.attr == "__dict__" or x.attr == "modules" and isinstance(x.value, ast.Name) and x.value.id == "sys"):
+                return list(file_spans)
+            if isinstance(x, ast.Constant) and isinstance(x.value, str) and x.value in names:
+                return list(file_spans)  # (`getattr(module, "HINT")`, `__all__`)
+        readers = []
+        nodes = [n for n in ast.walk(lay.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        for sp in file_spans:
+            node = next((n for n in nodes if n.name == sp.name.rsplit(".", 1)[-1]
+                         and sp.lo <= n.lineno <= sp.hi), None)
+            if node is None:
+                readers.append(sp)  # (not found: kept)
+            elif (node.name, node.lineno) in headers or any(
+                    (isinstance(x, ast.Name) and x.id in names) or (isinstance(x, ast.Attribute) and x.attr in names)
+                    for x in ast.walk(node)):
+                readers.append(sp)
+        return readers
+
+    def once_per_process(group: dict[str, Span]) -> None:
+        """Of these functions, those that run once per process (`_order_dependent`): their coverage
+        names only the first test to reach them -- the tests of what ran them as modules were imported
+        (import_time_users), else every test."""
+        for fid, at_import, checked in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
+                                                    "WHERE n._order_dependent = true "
+                                                    "RETURN n.id, n._import_time, n._order_check", list(group)):
+            if group[fid].path in sel.run_all:  # once per file, not per function
+                continue
+            # (only run as modules were imported, not flagged by the order check: what it did then is seen
+            # by the code that called it, which its name finds)
+            users = import_time_users(group[fid]) if at_import and not checked else None
+            if users is not None:
+                sel.add(users, f"loads code that runs {group[fid].name} as it is imported")
+            else:
+                sel.run_all.append(group[fid].path)
 
     def finish() -> Selection:
         # Snapshot the selection before these fallbacks run, as one must not affect the next.
@@ -7320,6 +7623,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
                                             "RETURN DISTINCT t.test_ids", [s.id for s in file_spans or ()]):
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function, read by its functions")
+                load_readers.update({s.id: s for s in outside_readers(path, outside, file_spans or ())})
             if outside and at_import and not covering and path not in sel.run_all:
                 # its constants ran at import: the tests running the file's functions read them;
                 # none known, every test module may import them (see ingest_coverage)
@@ -7327,6 +7631,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                      "RETURN DISTINCT t.test_ids", [s.id for s in file_spans or ()])
                 for (tids,) in users:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function, read by its functions")
+                load_readers.update({s.id: s for s in outside_readers(path, outside, file_spans or ())})
                 if not users:
                     # nothing of its own to run (dataclasses, constants): what uses it does -- the
                     # tests importing it, and those running code of the files using it; with no
@@ -7341,7 +7646,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 for tids, _kept, _only in covering:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function")
                 # what a function of it caches may be read by tests its coverage doesn't name
-                for (fid,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n.memoized = true "
+                for (fid,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
+                                           f"WHERE {process_cached('n')} "
                                            "RETURN n.id", [x.id for x in file_spans or ()]):
                     select_memo(fid, f"{path}:{outside[0][0]} outside any function, beside {span_of()[fid].name}, "
                                      "which caches its result")
@@ -7546,6 +7852,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             "starts processes whose coverage wasn't recorded")
     changed_spans.update((s.id, s) for path in changed for s in spans.get(path, ()) if s.id in touched - on_a_line)
     sel.changed = sorted(changed_spans)
+    # (a function reading what changed outside any function of its file, its COVERS selected above:
+    # one run once per process too)
+    once_per_process(load_readers)
+    for fid, files in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
+                                   "RETURN n.id, n._order_scope", [k for k in load_readers if k not in changed_spans]):
+        prefixes = tuple(f + "::" for f in files)  # (setup shared by a class's or module's tests: all of them)
+        sel.add([t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
+                + _tests_in_files(graph, spans, files, listed, project),
+                f"shares {load_readers[fid].name}'s setup with the test that ran it first")
     loading = {i: s for i, s in loading.items() if i not in changed_spans}
     changed_spans.update(loading)
     if not changed_spans:
@@ -7564,18 +7879,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 held[i.id].append(s)
                 affected[i.id] = i
     # code that runs once per process: its coverage names only the first test to reach it
-    for fid, at_import, checked in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
-                                                "WHERE n._order_dependent = true "
-                                                "RETURN n.id, n._import_time, n._order_check", list(affected)):
-        if affected[fid].path in sel.run_all:  # once per file, not per function
-            continue
-        # (only run as modules were imported, not flagged by the order check: what it did then is seen
-        # by the code that called it, which its name finds)
-        users = import_time_users(affected[fid]) if at_import and not checked else None
-        if users is not None:
-            sel.add(users, f"loads code that runs {affected[fid].name} as it is imported")
-        else:
-            sel.run_all.append(affected[fid].path)
+    once_per_process({k: v for k, v in affected.items() if k not in load_readers})
     # setup shared by the tests of a class or module: every test in the files it is credited to
     scoped = dict(_rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
                                "RETURN n.id, n._order_scope", list(affected)))
@@ -7828,15 +8132,15 @@ _MEMO_DEPTH = 4  # CALLS hops searched up from a changed function for the memoiz
 
 def _memo_anchors(graph, ids: list[str]) -> dict[str, set[str]]:
     """The memoized functions (a node marked `memoized`, see the Python ingestor's
-    `file_parser._mark_memoized`) each of `ids` may compute for: itself when memoized, and every one
-    calling it within _MEMO_DEPTH calls, on any path -- another caller, a test's included, doesn't
+    `file_parser._mark_memoized`, and not `_per_object`: process_cached) each of `ids` may compute
+    for: itself when memoized, and every one calling it within _MEMO_DEPTH calls, on any path -- another caller, a test's included, doesn't
     stop a cache from keeping what it computed. A cache keeps that for the rest of the process, so
     its coverage, and that of what runs under it, names only the first test to run it. Walked down
     from the memoized functions (few) rather than up from `ids` (a diff's, maybe thousands); below
     another memoized function, that one stands for them (its callers: _memo_reach)."""
     if not ids:
         return {}
-    memo = [i for (i,) in graph.ro_query("MATCH (n:Entity) WHERE n.memoized = true RETURN n.id").result_set]
+    memo = [i for (i,) in graph.ro_query(f"MATCH (n:Entity) WHERE {process_cached('n')} RETURN n.id").result_set]
     if not memo:
         return {}
     under: dict[str, set[str]] = defaultdict(set)  # function -> the memoized functions above it
@@ -7844,7 +8148,7 @@ def _memo_anchors(graph, ids: list[str]) -> dict[str, set[str]]:
     for _ in range(_MEMO_DEPTH):
         nxt: dict[str, set[str]] = defaultdict(set)
         for f, c, cached in _rows(graph, "UNWIND $ids AS id MATCH (f:Entity {id: id})-[:CALLS]->(c:Entity) "
-                                         "RETURN f.id, c.id, c.memoized = true", sorted(frontier)):
+                                         f"RETURN f.id, c.id, {process_cached('c')}", sorted(frontier)):
             if cached:
                 continue
             new = frontier[f] - under[c]
@@ -7878,7 +8182,7 @@ def _memo_reach(graph, anchors: list[str]) -> dict[str, tuple[list, list[str]]]:
                 break
             callers: dict[str, list] = defaultdict(list)
             for f, c, memo, test, tids in _rows(graph, "UNWIND $ids AS id MATCH (c:Entity)-[:CALLS]->(f:Entity {id: id}) "
-                                                       "RETURN f.id, c.id, c.memoized = true, c.is_test = true, c.test_ids",
+                                                       f"RETURN f.id, c.id, {process_cached('c')}, c.is_test = true, c.test_ids",
                                                 level):
                 callers[f].append((c, bool(memo), bool(test), tids))
             up = []
