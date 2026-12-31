@@ -3095,8 +3095,8 @@ namespace Other
 
 
 def test_dotnet_class_level_ignore_is_read_as_static_skip(tmp_path):
-    """Class-level [Ignore] (and Skip = "...") applies to every test method in the class,
-    partial parts, and derived classes; #if-guarded or unrelated classes are not excused."""
+    """Class-level [Ignore] applies to every test method in the class, partial parts, and derived
+    classes; #if-guarded or unrelated classes are not excused."""
     _write(tmp_path, {"T/Ignored.cs": r"""
 namespace N;
 
@@ -3177,6 +3177,75 @@ public partial class PartialIgnored { }
     assert excused("T/Ignored.cs::PartialIgnored", M={"partial reason": 1}) == {"M"}
     assert excused("T/Ignored.cs::GuardedIgnored", M={"conditional": 1}) == set()
     assert excused("T/Ignored.cs::NormalSuite", M={"class reason": 1}) == set()
+
+
+def test_dotnet_class_level_skip_counts_only_a_sure_unconditional_ignore(tmp_path):
+    """Only an [Ignore] skips a class: another attribute's `Skip` is metadata, an `Until` date ends
+    the skip, a base written only inside `#if` may not be compiled, and a base bound to several
+    projects' types lends only the reasons all of them declare."""
+    _write(tmp_path, {"T/T.csproj": "", "T/A.cs": r"""
+namespace N;
+
+[Metadata(Skip = "offline")]
+public class Tagged
+{
+    [Test]
+    public void M() { }
+}
+
+[Ignore("later", Until = "2099-01-01")]
+public class UntilSuite
+{
+    [Test]
+    public void M() { }
+}
+
+[Ignore("record reason")]
+public record class RecordSuite
+{
+    [Test]
+    public void M() { }
+}
+
+[Ignore("region base")]
+public class RegionBase { }
+
+public partial class Guarded
+{
+    [Test]
+    public void M() { }
+}
+
+#if FEATURE
+public partial class Guarded : RegionBase { }
+#endif
+
+public class Ambiguous : Other.Base
+{
+    [Test]
+    public void M() { }
+}
+""", "P1/P1.csproj": "", "P1/B.cs": r"""
+namespace Other;
+
+[Ignore("only one")]
+public class Base { }
+""", "P2/P2.csproj": "", "P2/B.cs": r"""
+namespace Other;
+
+public class Base { }
+"""})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+
+    def excused(rid, **reasons):
+        out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped=set(reasons), secs=0, reasons=reasons)
+        return static.excused(rid, out)
+
+    assert excused("T/A.cs::Tagged", M={"offline": 1}) == set()
+    assert excused("T/A.cs::UntilSuite", M={"later": 1}) == set()
+    assert excused("T/A.cs::RecordSuite", M={"record reason": 1}) == {"M"}
+    assert excused("T/A.cs::Guarded", M={"region base": 1}) == set()
+    assert excused("T/A.cs::Ambiguous", M={"only one": 1}) == set()
 
 
 def test_dotnet_static_skip_bases_bind_as_the_compiler_binds_them(tmp_path):

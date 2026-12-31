@@ -233,13 +233,13 @@ class Outcomes:
 # attribute, a platform filter, xUnit v3's `SkipWhen` / `SkipUnless`).
 _TEST_ATTR = re.compile(r"(?:Fact|Theory|Test|TestMethod|DataTestMethod|TestCase)(?:Attribute)?$")
 _CASE_ATTR = re.compile(r"(?:InlineData|TestCase|DataRow)(?:Attribute)?$")  # one case of a theory
-_CONDITIONAL = re.compile(r"\b(?:SkipWhen|SkipUnless|SkipType|SkipExceptions)\s*=")
+_CONDITIONAL = re.compile(r"\b(?:SkipWhen|SkipUnless|SkipType|SkipExceptions|Until)\s*=")  # NUnit: Ignore(Until = date)
 _SKIP_ARG = re.compile(r'\bSkip\s*=\s*\x00(\d+)\x00')
 _IGNORE_ARG = re.compile(r'^\s*\(\s*(?:\x00(\d+)\x00)?')
 _TYPE_DECL = re.compile(
     r"((?:\[[^\[\]]*\]\s*)*)"
     r"(?:(?:public|protected|internal|private|static|abstract|sealed|partial|readonly|ref|unsafe|new|file)\s+)*"
-    r"\b(?:class|record|struct)\s+(\w+)\s*(?:<[^{;()]*?>)?\s*(?:\([^)]*\))?\s*"
+    r"\b(?:class|struct|record(?:\s+(?:class|struct))?)\s+(\w+)\s*(?:<[^{;()]*?>)?\s*(?:\([^)]*\))?\s*"
     r"(?::\s*([^{;]+?))?\s*(?:where\b[^{;]*)?\{")
 _METHOD_DECL = re.compile(
     r"((?:\[[^\[\]]*\]\s*)*)"  # the attribute lists
@@ -394,16 +394,14 @@ def _parents(ns: str) -> list[str]:
 
 
 def _type_skip_reasons(attrs: list[tuple[str, str]], strings: list[str]) -> set[str]:
-    """Static skip reasons declared on a class (`[Ignore("...")]`, `Skip = "..."`)."""
+    """Static skip reasons declared on a class: NUnit's and MSTest's `[Ignore("...")]`. No framework
+    skips a class through another attribute's `Skip = "..."` (xUnit has no class-level skip), so a
+    `Skip` on any other class attribute is metadata, not a skip."""
     reasons: set[str] = set()
     for name, args in attrs:
-        if _CONDITIONAL.search(args):
-            continue
-        if re.match(r"Ignore(?:Attribute)?$", name):
+        if re.match(r"Ignore(?:Attribute)?$", name) and not _CONDITIONAL.search(args):
             m = _IGNORE_ARG.match(args)
             reasons.add(strings[int(m.group(1))].strip() if m and m.group(1) else "")
-        else:
-            reasons.update(strings[int(i)].strip() for i in _SKIP_ARG.findall(args))
     return reasons
 
 
@@ -421,6 +419,9 @@ class StaticSkips:
         # (project, container, name) -> bases [(name, scopes)], {method: declaration}
         self.types: dict[tuple[str, str, str], tuple[list[tuple[str, list[list[str]] | None]], dict[str, _Decl]]] = {}
         self.type_skips: dict[tuple[str, str, str], set[str]] = {}
+        # (type, base name): bases written only on a part inside `#if` (compiled or not): no class skip
+        self.region_bases: set[tuple[tuple[str, str, str], str]] = set()
+        self.sure_bases: set[tuple[tuple[str, str, str], str]] = set()
         self.by_name: dict[str, set[tuple[str, str, str]]] = defaultdict(set)
         self.by_file: dict[tuple[str, tuple[str, ...]], tuple[str, str, str]] = {}  # (path, nesting) -> type
         files = []
@@ -506,9 +507,9 @@ class StaticSkips:
             in_region = any(a < m.start(2) < b for a, b in regions)
             has_directive = "#" in code[start + 1:m.start(2)]
             skips = set() if (in_region or has_directive) else _type_skip_reasons(_attributes(m.group(1)), strings)
-            spans.append((o, close.get(o, len(code)), m.group(2), [b for b in bases if b], skips))
+            spans.append((o, close.get(o, len(code)), m.group(2), [b for b in bases if b], skips, in_region))
         owners = []
-        for o, c, name, bases, skips in spans:
+        for o, c, name, bases, skips, in_region in spans:
             nesting = tuple(x[2] for x in spans if x[0] < o < x[1])
             ns, steps = lookup(o, nesting)
             key = (project, ".".join(filter(None, [ns, *nesting])), name)
@@ -519,6 +520,10 @@ class StaticSkips:
             got = self.types.setdefault(key, ([], {}))
             for written in bases:
                 qualifier, _, simple = written.rpartition(".")
+                if in_region:
+                    self.region_bases.add((key, simple))
+                else:
+                    self.sure_bases.add((key, simple))
                 if (qualifier.split(".")[0] if qualifier else simple) in aliases:  # `using Base = X.Base;`
                     got[0].append((simple, None))  # not resolved: unknown
                     continue
@@ -580,16 +585,18 @@ class StaticSkips:
         return found
 
     def _class_skips(self, key: tuple[str, str, str], seen: set[tuple[str, str, str]]) -> set[str]:
-        """Static skip reasons declared on `key` or any resolved base class."""
+        """Static skip reasons declared on `key` or a base it surely extends: a base written only
+        inside `#if` adds none, and one bound to several types adds only the reasons all declare."""
         if key in seen:
             return set()
         seen.add(key)
         reasons = set(self.type_skips.get(key, ()))
         for simple, where in self.types[key][0]:
-            if where is None:
+            if where is None or ((key, simple) in self.region_bases and (key, simple) not in self.sure_bases):
                 continue
-            for base in self._bind(key[0], simple, where):
-                reasons.update(self._class_skips(base, seen))
+            alternatives = [self._class_skips(base, set(seen)) for base in self._bind(key[0], simple, where)]
+            if alternatives:
+                reasons.update(set.intersection(*alternatives))
         return reasons
 
     def excused(self, runner_id: str, outcomes: "Outcomes") -> set[str]:
