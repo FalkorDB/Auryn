@@ -185,16 +185,18 @@ def main() -> int:
 
 def find_failing(a, root, picked, git, log) -> list[dict]:
     """The faults of a project and the tests each makes fail, by running its whole suite with each. A fault no
-    test notices, or that lets nothing run at all (a module that no longer loads), says nothing and is left out."""
+    test notices, or that lets nothing run or end (a module that no longer loads, a test waiting for ever), says nothing and is left out."""
     touched = {f for sha in picked for f in git("diff", "--name-only", f"{sha}^1", sha).split("\n") if CODE.search(f)}
     files = {f: (root / f).read_text() for f in touched if (root / f).is_file()}
+    began = time.time()
     before = set(tia._failing(root))
+    limit = 2 * (time.time() - began) + 60   # a fault can leave a test waiting for ever
     log(f"finding faults: {len(before)} tests fail with none")
     out = []
     for path, line, statement in faults.pick(files, a.faults, a.project):
         (root / path).write_text(faults.insert(files[path], line, statement))
         try:
-            failing = sorted(set(tia._failing(root)) - before)
+            failing = sorted(set(tia._failing(root, limit)) - before)
         except RuntimeError as e:
             failing = []
             log(f"{path}:{line}: {str(e)[:120]}")

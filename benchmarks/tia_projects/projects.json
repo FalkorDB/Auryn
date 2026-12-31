@@ -2,10 +2,11 @@
   "httpx": {
     "repo": "encode/httpx",
     "head": "e347fb5e93b91f7cf63a575f595f33db8d90fe20",
+    "note": "no pytest-xdist: its tests share a server on a fixed port, so parallel workers hang",
     "kind": "pytest",
     "setup": [
       "uv pip install -q -p {py} -e .[brotli,cli,http2,socks,zstd] chardet pytest cryptography trio trio-typing trustme uvicorn",
-      "uv pip install -q -p {py} pytest-cov pytest-xdist"
+      "uv pip install -q -p {py} pytest-cov"
     ]
   },
   "werkzeug": {

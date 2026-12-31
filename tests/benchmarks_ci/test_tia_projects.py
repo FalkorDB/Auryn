@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 import ast
+import os
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -69,3 +71,12 @@ def test_a_java_test_is_named_by_the_folder_its_file_is_in(tmp_path):
         f'<testcase classname="org.{c}" name="t"><failure/></testcase>' for c in ("ATest", "BTest")) + "</testsuite>")
     assert tia._junit_failures(tmp_path, tmp_path) == ["src/test/java/org/ATest.java::ATest::t",
                                                        "src/test/java11/org/BTest.java::BTest::t"]
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="the gate runs on Linux: a process group is stopped")
+def test_a_hanging_suite_is_stopped_with_what_it_started(tmp_path):
+    code = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)"
+    began = time.monotonic()
+    with pytest.raises(RuntimeError, match="hang"):
+        tia._suite([sys.executable, "-c", code], tmp_path, dict(os.environ), 1)
+    assert time.monotonic() - began < 30   # the child holding the pipe is gone too

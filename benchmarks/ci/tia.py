@@ -35,6 +35,7 @@ import os
 import pathlib
 import re
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -297,16 +298,28 @@ def _pytest_failures(out: str) -> list[str]:
     return sorted(set(re.findall(r"^(?:FAILED|ERROR) (\S+?::[^\[\s]+(?:\[.*?\])?)(?= - |\s*$)", out, re.MULTILINE)))
 
 
-def _failing(repo: pathlib.Path) -> list[str]:
+def _suite(cmd: list[str], repo: pathlib.Path, env: dict, limit: float | None) -> subprocess.CompletedProcess:
+    """A whole test run; past `limit` seconds it is stopped with every process it started, a RuntimeError."""
+    with subprocess.Popen(cmd, cwd=repo, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                          start_new_session=True) as p:
+        try:
+            out, err = p.communicate(timeout=limit)
+        except subprocess.TimeoutExpired:
+            with contextlib.suppress(ProcessLookupError):
+                os.killpg(p.pid, signal.SIGKILL)
+            raise RuntimeError(f"the tests hang: stopped after {limit:.0f} s") from None
+    return subprocess.CompletedProcess(cmd, p.returncode, out, err)
+
+
+def _failing(repo: pathlib.Path, limit: float | None = None) -> list[str]:
     """The tests that fail at the checked-out commit, as Auryn names them (`path::test` for pytest,
     `dir::TestName` for Go, `path/FooTest.java::FooTest::method` for JUnit)."""
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GOTOOLCHAIN="local", GOFLAGS="-count=1")
     env.pop("PYTEST_ADDOPTS", None)
     if _kind(repo) == "maven":
-        return _failing_junit(repo, env)
+        return _failing_junit(repo, env, limit)
     if _kind(repo) == "go":
-        res = subprocess.run(["go", "test", "-json", "./..."], cwd=repo, env=env, capture_output=True, text=True,
-                             check=False)  # failing tests are the point
+        res = _suite(["go", "test", "-json", "./..."], repo, env, limit)  # failing tests are the point
         module = re.search(r"^module\s+(\S+)", (repo / "go.mod").read_text(), re.MULTILINE).group(1)
         failed = set()
         for line in res.stdout.splitlines():
@@ -320,9 +333,8 @@ def _failing(repo: pathlib.Path) -> list[str]:
         if res.returncode != 0 and not failed:
             raise RuntimeError(f"go test failed without a failing test (a build error?):\n{res.stderr[-2000:]}")
         return sorted(failed)
-    res = subprocess.run([shutil.which("python") or sys.executable, "-m", "pytest", "-q", "-rfE",
-                          "-p", "no:cacheprovider", "--no-header"], cwd=repo, env=env, capture_output=True, text=True,
-                         check=False)
+    res = _suite([shutil.which("python") or sys.executable, "-m", "pytest", "-q", "-rfE",
+                  "-p", "no:cacheprovider", "--no-header"], repo, env, limit)
     # Failures and errors both: a test that errors in fixture setup or teardown fails too. A collection
     # error names a file, not a test, and pytest exits 2 for it -- that raises below.
     failed = _pytest_failures(res.stdout)
@@ -331,13 +343,13 @@ def _failing(repo: pathlib.Path) -> list[str]:
     return failed
 
 
-def _failing_junit(repo: pathlib.Path, env: dict) -> list[str]:
+def _failing_junit(repo: pathlib.Path, env: dict, limit: float | None = None) -> list[str]:
     """`mvn test` with failures allowed, read from surefire's XML reports. A class `org.ex.A$B` is
     `src/test/java/org/ex/A.java::A::B`; a parameterized test's `name(String)[2]` is its method."""
     reports = repo / "target" / "surefire-reports"
     shutil.rmtree(reports, ignore_errors=True)
-    res = subprocess.run([shutil.which("mvn") or "mvn", "-B", "-q", "test", "-Dmaven.test.failure.ignore=true"],
-                         cwd=repo, env=env, capture_output=True, text=True, check=False)
+    res = _suite([shutil.which("mvn") or "mvn", "-B", "-q", "test", "-Dmaven.test.failure.ignore=true"],
+                 repo, env, limit)
     # failures are allowed: a nonzero exit is a build that broke, and no report is no run at all
     # (0 failing would read as 0 missed)
     if res.returncode != 0 or not any(reports.glob("TEST-*.xml")):
