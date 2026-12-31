@@ -10,6 +10,7 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks" / "tia_projects"))
 import faults
 import replay
+import tia
 
 
 @pytest.mark.parametrize("files, counts", [
@@ -50,3 +51,10 @@ def test_the_same_faults_every_time_and_none_in_tests():
     files = {"src/a.py": "def f():\n    return 1\n\n\ndef g():\n    return 1\n", "tests/test_a.py": "def test_f():\n    pass\n"}
     assert faults.pick(files, 5, "p") == faults.pick(files, 5, "p")
     assert {p for p, *_ in faults.pick(files, 5, "p")} == {"src/a.py"} and len(faults.pick(files, 5, "p")) == 2
+
+
+def test_a_failing_cases_whole_id_is_read():
+    out = ("FAILED tests/a.py::test_d[Sun, 06 Nov 1994 - x] - ValueError: bad [1] - no\nERROR tests/a.py::A::test_b - boom\n"
+           "FAILED tests/a.py::test_c[a[0]-b]\nFAILED tests/a.py::test_e[1] - assert [1] == [2]\n")
+    assert tia._pytest_failures(out) == ["tests/a.py::A::test_b", "tests/a.py::test_c[a[0]-b]",
+                                         "tests/a.py::test_d[Sun, 06 Nov 1994 - x]", "tests/a.py::test_e[1]"]

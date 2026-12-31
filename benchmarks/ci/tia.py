@@ -292,6 +292,11 @@ def _pytest_ids(repo: pathlib.Path) -> list[str]:
     return [line.strip() for line in res.stdout.splitlines() if "::" in line]
 
 
+def _pytest_failures(out: str) -> list[str]:
+    """The ids in pytest's `FAILED id - message` lines; a case's id may hold spaces (`t[Sun, 06 Nov]`)."""
+    return sorted(set(re.findall(r"^(?:FAILED|ERROR) (\S+?::[^\[\s]+(?:\[.*?\])?)(?= - |\s*$)", out, re.MULTILINE)))
+
+
 def _failing(repo: pathlib.Path) -> list[str]:
     """The tests that fail at the checked-out commit, as Auryn names them (`path::test` for pytest,
     `dir::TestName` for Go, `path/FooTest.java::FooTest::method` for JUnit)."""
@@ -320,7 +325,7 @@ def _failing(repo: pathlib.Path) -> list[str]:
                          check=False)
     # Failures and errors both: a test that errors in fixture setup or teardown fails too. A collection
     # error names a file, not a test, and pytest exits 2 for it -- that raises below.
-    failed = sorted(set(re.findall(r"^(?:FAILED|ERROR) (\S+::\S+)", res.stdout, re.MULTILINE)))
+    failed = _pytest_failures(res.stdout)
     if res.returncode not in (0, 1) or (res.returncode == 1 and not failed):
         raise RuntimeError(f"pytest exited {res.returncode} without a failing test:\n{res.stdout[-2000:]}")
     return failed
