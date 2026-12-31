@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+import types
 
 import git
 import pytest
@@ -351,6 +352,17 @@ def test_nothing_is_inferred_beyond_what_the_recording_watched(graph, repo):
     assert _own(graph) == set(FRESH)
 
 
+def test_one_a_child_process_ran_is_not_trusted(graph, repo):
+    """A worker that outlives the test may keep the object: nothing watches it there."""
+    root, r, _ = repo
+    child = "import subprocess, sys\n\n\ndef test_child():\n    code = 'from pkg.v import Fresh; assert Fresh().one == 1'\n" \
+            "    subprocess.run([sys.executable, '-c', code], check=True)\n"
+    head = _commit(r, root, {"tests/test_child.py": child}, "child")
+    ingest.ingest_repository(GraphWriter(graph), str(root), ref=head, project_name="repo", deep="off", embed="off")
+    _collect(root)
+    assert _own(graph) == set(FRESH) - {"one"}
+
+
 def test_the_mark_goes_when_the_cache_becomes_another(graph, repo):
     root, r, _ = repo
     _collect(root)
@@ -505,3 +517,29 @@ def test_a_reader_the_coverage_does_not_name_makes_it_shared(tmp_path):
     assert read() == {("a.py", 4): None}
     ran["t::b", "a.py"].add(4)
     assert read() == {("a.py", 4): set()}
+
+
+@pytest.mark.skipif(not hasattr(os, "register_at_fork"), reason="no fork here")
+def test_an_object_alive_at_a_fork_is_shared(watch):
+    w, lib = watch
+    for _ in range(2):  # as os.fork calls it, without a fork of this process
+        w.settle("t.py::test")
+        kept = lib["Fresh"]()
+        assert kept.one == 1 and kept.two == 2
+        w._fork()
+        del kept
+    w.settle()
+    assert list(_seen(w).values()) == [True, True]
+
+
+def test_a_process_has_told_all_by_the_end_of_its_session(watch, tmp_path, monkeypatch):
+    """pytest-xdist may kill a worker right after: nothing would be told, now and then."""
+    w, lib = watch
+    monkeypatch.setenv(object_cache.OUT, str(tmp_path / "objects"))
+    monkeypatch.setattr(object_cache, "_watch", w)
+    w.settle("t.py::test")
+    assert lib["Fresh"]().one == 1
+    object_cache._write({"start": True})
+    object_cache.pytest_sessionfinish(types.SimpleNamespace(config=w.config))
+    w.tool = 4  # (freed: the fixture looks it up)
+    assert list(object_cache.read(str(tmp_path / "objects"), str(tmp_path)).values()) == [set()]

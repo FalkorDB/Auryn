@@ -19,7 +19,8 @@ garbage collection there is no time for. The tests that read each function's val
 against the coverage: one it doesn't name got the value without running the function (from another cache,
 which the descriptor copied to the new instance), or its coverage was left out (`[report] contexts`, a
 `no_cover` mark). The functions a value was read under are reported too: one that is itself cached for the
-process may keep what it made of the value, after the object is gone. A function not seen this way is not
+process may keep what it made of the value, after the object is gone. Child processes aren't watched: an
+object alive as one is forked is shared, and so is a function one ran. A function not seen this way is not
 reported, and nothing is inferred for it.
 
 Not seen: a copy of the object (`copy.copy`) carrying the kept value along to later tests, where the
@@ -66,6 +67,8 @@ class _Watch:
 
     def begin(self) -> bool:
         mon = getattr(sys, "monitoring", None)
+        if hasattr(os, "register_at_fork"):
+            os.register_at_fork(before=self._fork)
         self.tool = next((t for t in _TOOL_IDS if mon.get_tool(t) is None), None) if mon else None
         if self.tool is None:
             return False
@@ -83,6 +86,10 @@ class _Watch:
         mon.set_events(self.tool, 0)
         mon.free_tool_id(self.tool)
         return True
+
+    def _fork(self) -> None:
+        """A child gets a copy of every object alive, its kept values too, and may outlive the test."""
+        self.shared.update(key for _, key in [*self.held, *(k for k, (ref, _) in list(self.first.items()) if ref() is not None)])
 
     def _start(self, code, _offset):
         # once per code object: all but such a `__get__` are then left alone
@@ -157,7 +164,7 @@ def _function(descriptor):
 def _lines(code) -> list[int]:
     """The lines of its own body (its first line is the `def`'s, or a decorator's)."""
     lines = {ln for _, _, ln in code.co_lines() if ln}
-    return sorted(lines - {code.co_firstlineno} or lines)
+    return sorted(lines - {code.co_firstlineno} or {code.co_firstlineno})
 
 
 def _place(code) -> tuple[str, int]:
@@ -207,8 +214,8 @@ def pytest_runtest_setup(item):
 
 
 @hookimpl(trylast=True)
-def pytest_unconfigure(config):
-    if not _mine(config):
+def pytest_sessionfinish(session):  # not at unconfigure: once this is over, xdist may kill its worker
+    if not _mine(session.config):
         return
     _watch.settle()
     if _watch.end():
@@ -238,8 +245,8 @@ def combine(a: dict[Place, set[Place] | None] | None,
 def read(prefix: str, root: str, ran=None) -> dict[Place, set[Place] | None] | None:
     """The plugin's files -> {(path under `root`, line) of a function seen to keep its result on the
     object: the same of the code it was read under; None if on a shared object}. None: can't tell.
-    `ran(node id, path, lines)`: whether the coverage has that test run any of these lines. A function
-    one of whose readers it doesn't have counts as shared."""
+    `ran(node id, path, lines)`: whether the coverage shows any of these lines run by that test, and by no
+    child process. A function it is false for, for one of its readers, counts as shared."""
     folder, base = os.path.split(prefix)
     root = os.path.realpath(root)
     paths: dict[str, str | None] = {}

@@ -1335,15 +1335,19 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         users = _fixture_users(fixtures_out)
         promoted: dict[str, set[int]] = {}
         untested, ran = set(), set()
+        children: dict[str, set[int]] = {}
         cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every, users, listed, promoted,
-                                                   _compiled(compiled_out), untested, ran), r.root)
+                                                   _compiled(compiled_out), untested, ran, children), r.root)
         out.ran_files.update(_prefix(r.root, p) for p in ran)
         out.untested_files.setdefault(r.name, set()).update(_prefix(r.root, p) for p in untested)
         for p, ls in next(iter(_rebase({"": promoted}, r.root).values())).items():
             out.fixture_everywhere.setdefault(p, set()).update(ls)
 
+        children = next(iter(_rebase({"": children}, r.root).values()))
+
         def ran_lines(test: str, path: str, lines: list[int]) -> bool:
-            return not cov.get(_prefix(r.root, test), {}).get(path, set()).isdisjoint(lines)
+            # (a child process, unwatched, may live on and keep what it computed for a later test)
+            return children.get(path, set()).isdisjoint(lines) and not cov.get(_prefix(r.root, test), {}).get(path, set()).isdisjoint(lines)
         out.per_object = object_cache.combine(out.per_object, None if _contexts_filtered(py, cwd, env)
                                               else object_cache.read(objects_out, repo_root, ran_lines))
         lost = _unrecorded_children(_child_records(children_out)[0], saved, users, combined)

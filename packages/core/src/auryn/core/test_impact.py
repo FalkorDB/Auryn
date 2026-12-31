@@ -1688,7 +1688,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                      listed: Iterable[str] | None = None,
                      promoted: dict[str, set[int]] | None = None,
                      compiled: dict[str, dict[str, set[int]]] | None = None,
-                     untested: set[str] | None = None, ran: set[str] | None = None) -> dict[str, dict[str, set[int]]]:
+                     untested: set[str] | None = None, ran: set[str] | None = None,
+                     in_children: dict[str, set[int]] | None = None) -> dict[str, dict[str, set[int]]]:
     """`coverage json --show-contexts` from a `pytest --cov --cov-context=test` run, or the same
     read by Auryn's reader (`coverage_reader`: contexts grouped by the lines they ran, in a file).
     Context `path::name|phase` -> runner id `path::name` (setup and teardown count as the test's own
@@ -1731,7 +1732,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     none a test compiled from source. Only from Auryn's reader reading every context: `coverage json`,
     or a `[report] contexts` setting, may leave out a context that ran the file. `ran`, when given,
     gets the repository files with a line run in the report, before any is left out as a function's
-    header: what takes a file off the untested ones (`ingest_coverage`'s `ran_files`)."""
+    header: what takes a file off the untested ones (`ingest_coverage`'s `ran_files`). `in_children`, when
+    given, gets the lines any child process ran, by file."""
     root = os.path.realpath(repo_root) + os.sep
 
     def files(report, seen: set[str] | None = None, hit: set[str] | None = None):
@@ -1772,6 +1774,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     for rel, groups in itertools.chain(files(path, untested, ran), compiled_groups()):
         for lines, ctxs in groups:
             for ctx in ctxs:
+                if in_children is not None and ctx.endswith((_CHILD_IMPORT, _CHILD_RUN)):
+                    in_children.setdefault(rel, set()).update(lines)
                 if ctx.endswith(_CHILD_IMPORT):
                     child_imports[ctx[:-len(_CHILD_IMPORT)]][rel].update(lines)
                     continue
