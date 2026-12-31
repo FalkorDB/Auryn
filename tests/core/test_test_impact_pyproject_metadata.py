@@ -234,6 +234,13 @@ def test_a_conftest_fixture_reading_installed_metadata_selects_the_tests_below_i
                                           None if p == "tests/sub/conftest.py" else disk(p)),
                                       old_root={"pyproject.toml": PEP621}.get)
     assert unread.run_all == ["pyproject.toml"]
+    (root / "tests" / "reader.js").write_text("const fs = require('fs');\nfs.readFileSync('pyproject.toml');\n")
+    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
+    unread_js = test_impact.select_tests(graph, {"pyproject.toml": [(1, 1)]},
+                                         source_root=lambda p: new if p == "pyproject.toml" else (
+                                             None if p.endswith(".js") else disk(p)),
+                                         old_root={"pyproject.toml": PEP621}.get)
+    assert unread_js.run_all == ["pyproject.toml"]  # (one of another language, too)
 
 
 def test_a_pyproject_in_test_data_selects_as_before(graph, tmp_path):

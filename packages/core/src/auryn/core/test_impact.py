@@ -6476,8 +6476,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if (posixpath.basename(path) == "pyproject.toml" and old_root is not None
                 and not any(d.lower() in _DATA_DIRS for d in path.split("/")[:-1])  # (test data: as before)
                 and pyproject_metadata_only(_read(old_root, path), _read(source_root, path))
-                and all(raw_text(f) is not None for f in sorted(set(spans) | set(modules)) if f.endswith(".py"))):
-            # (a file of the graph's that can't be read may read it: as before)
+                and all(raw_text(f) is not None for f in sorted(set(spans) | set(modules)))):
+            # (a file of the graph's that can't be read, in any language, may read it: as before)
             # its description, classifiers, urls...: what an index shows, as documentation -- but for
             # what may read it: the tests whose files name it (a check that each summary fits PyPI),
             # and those running code that names it (a helper reading the manifest for them)
