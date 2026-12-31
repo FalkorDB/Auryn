@@ -3424,4 +3424,18 @@ def test_a_case_after_a_bracketed_folder_comes_off_as_its_test_s():
     assert strip("tests/[one]/test_x.py::test_plain") == "tests/[one]/test_x.py::test_plain"
     assert strip("a/test_x.py::test_ip[ff::aa:1::2]") == "a/test_x.py::test_ip"
     assert strip("test_x[t::u[v]]") == "test_x" and strip("test_x[1]") == "test_x"
+    assert strip("test_x[a]::b]") == "test_x" and strip("adds[a::b[c]]") == "adds"
+    assert strip("tests/[one/test_x.py::t[1]") == "tests/[one/test_x.py::t"
+    # a command runner's path-less id is timed under the key the graph keeps it by
+    assert test_collect._family_times(["adds[a::b[c]]"], {"adds[a::b[c]]": 0.5}) == {"adds": 0.5}
     assert test_impact._case_of("tests/[one]/test_x.py::test_one[a::b]") == "a::b"
+
+
+def test_a_failure_in_a_dotted_bracketed_folder_is_read_from_pytest_92s_report(tmp_path):
+    """pytest 9.2 names `tests/[one.two]/test_x.py::test_a` `tests.[one.two].test_x`: the `.` in the
+    folder's brackets is no module separator, so the failure is still found (not dropped)."""
+    _write(tmp_path, {"tests/[one.two]/test_x.py": "def test_a(): assert 0\n"})
+    report = tmp_path / "junit.xml"
+    report.write_text('<testsuite tests="1"><testcase classname="tests.[one.two].test_x" name="test_a">'
+                      '<failure message="boom"/></testcase></testsuite>')
+    assert test_collect._junit_failures(str(report), str(tmp_path)) == ["tests/[one.two]/test_x.py::test_a"]

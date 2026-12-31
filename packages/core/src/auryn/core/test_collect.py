@@ -213,10 +213,10 @@ def _family_times(listed: list[str], measured) -> dict[str, float]:
     module built into a library and a binary): each run is counted.)"""
     want: dict[str, int] = defaultdict(int)
     for rid in listed:
-        want[_bare_id(rid)] += 1
+        want[test_impact._PARAMS.sub("", rid)] += 1  # (as the graph keys durations: a command's id has no path)
     got: dict[str, list[float]] = defaultdict(list)
     for rid, secs in (measured.items() if isinstance(measured, dict) else measured):
-        got[_bare_id(rid)].append(secs)
+        got[test_impact._PARAMS.sub("", rid)].append(secs)
     return {bare: sum(ts) for bare, ts in got.items() if len(ts) == want.get(bare)}
 
 
@@ -1437,7 +1437,7 @@ def _junit_module_id(case, cwd: str) -> str | None:
         before, bracket, after = head.partition("[")
         mod = before.replace(".", "/") + bracket + after
         return f"{mod}::{rest}" if os.path.exists(os.path.join(cwd, mod)) else None
-    parts = classname.split(".")
+    parts = re.split(r"\.(?![^\[\]]*\])", classname)  # (not at a `.` inside a folder's `[...]`: `[a.b]`)
     for k in range(len(parts), 0, -1):
         mod = "/".join(parts[:k]) + ".py"
         if os.path.exists(os.path.join(cwd, mod)):
