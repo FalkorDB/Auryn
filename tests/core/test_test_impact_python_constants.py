@@ -816,6 +816,13 @@ def test_the_readers_of_a_load_time_change_are_those_of_what_it_changes(old, new
     (KEPT + "\n\ndef visit(box, kind):\n    return builtins.getattr(box, 'visit_' + kind)()\n", "def get(self):", "def get(self, by=None):"),
     (KEPT + "\n\nREG = register(Box)\n", "def get(self):", "def get(self, by=None):"),
     (KEPT.replace("import HINT", "import HINT, Tool").replace("value)", "value: Tool)"), "import HINT, Tool", "import HINT"),
+    # what a class binds to a method's name, before it or after
+    (KEPT.replace("class Box:", "class Box:\n    put = 1\n") + "\n\ndef use(box):\n    return place(box.put)\n", "    put = 1\n\n    size = 1\n\n    def get(self):\n        return self.size\n",
+     "    size = 1\n    put = 1\n\n    def get(self):\n        return self.size\n\n"),
+    # a star import may bind the name
+    (KEPT.replace("import os\n", "from ntpath import sep as HINT\nfrom a import *\n").replace("from pkg.tool import HINT\n", ""), "from ntpath import sep as HINT\nfrom a import *\n",
+     "from a import *\nfrom ntpath import sep as HINT\n"),
+    ("def property(f):\n    return f\n\n\n" + KEPT.replace("    def get(", "    @property\n    def get("), "return self.size\n", "return self.size + 1\n"),
     # a decorator may read a method's body
     (KEPT.replace("    def get(", "    @register\n    def get("), "return self.size\n", "return self.size + 1\n"),
     # the class's decorator may read the annotation
