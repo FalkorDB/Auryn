@@ -15,7 +15,9 @@ for those). Callers apply this at the source listing seam so every language hono
 from __future__ import annotations
 
 import os
+import io
 import re
+import tokenize
 
 from auryn.core.dep_policy import ingest_deps_enabled
 
@@ -49,22 +51,22 @@ _BANNER_RE = re.compile(
 )
 
 
-# What a Python file holds before a line, one at a time: a comment, a string (its closing quotes missing
-# when it goes on), or the start of a statement.
-_PY_TOKEN_RE = re.compile(
-    r"""#[^\n]*|(?P<open>\"\"\"|\'\'\')(?:\\.|(?!(?P=open))[^\\])*(?P=open)?|"(?:\\.|[^"\\\n])*"?|'(?:\\.|[^'\\\n])*'?|[^\s#"']+""",
-    re.DOTALL)
-
-
 def _in_python_string(text: str, at: int) -> bool:
-    """Whether offset `at` of a Python file is inside a string that is not its docstring
-    (a sample of a generated file, which makes this one no more generated)."""
-    code = False  # a statement came before: only a string that comes first is the docstring
-    for m in _PY_TOKEN_RE.finditer(text):
-        if m.end() > at:
-            return m.start() < at and code and m[0][0] != "#"
-        code = code or m[0][0] != "#" and m[0].lower() not in ("r", "u", "\ufeff")  # (the docstring's prefix)
-    return False
+    """Whether offset `at` of a Python file is inside a string that is not its docstring (a sample of a
+    generated file, which makes this one no more generated). False when it can't be told."""
+    row, docstring, before = text.count("\n", 0, at) + 1, True, ("(", ")")
+    try:
+        for t in tokenize.generate_tokens(io.StringIO(text).readline):
+            if t.type == tokenize.COMMENT and t.start[0] == row:
+                return False
+            if t.start[0] > row or t.end[0] > row and t.type != tokenize.STRING:
+                break
+            if t.type == tokenize.NEWLINE and t.start[0] < row or not (
+                    t.type in (tokenize.STRING, tokenize.COMMENT, tokenize.NL, tokenize.NEWLINE) or t.string in before):
+                docstring = False  # (the first statement ended, or holds more than strings)
+    except (tokenize.TokenError, SyntaxError) as e:  # (the file goes on past its head: in a string, maybe)
+        return not docstring and bool(re.search("multi-line string|triple-quoted", str(e)))
+    return not docstring
 
 
 def _banner(head: bytes, python: bool = False) -> str | None:
@@ -73,6 +75,8 @@ def _banner(head: bytes, python: bool = False) -> str | None:
     real top-of-file banner counts -- never a mid-line prose mention of the word 'generated', nor in
     `python` a line of a string that is not the module's docstring."""
     text = head[:HEAD_BYTES].decode("utf-8", "replace")
+    if python:
+        text = text.removeprefix("\ufeff").replace("\r\n", "\n").replace("\r", "\n")
     at = 0  # the line's offset
     for line in text.splitlines(keepends=True)[:_SCAN_LINES]:
         stripped = _COMMENT_LEAD_RE.sub("", line, count=1)
