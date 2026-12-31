@@ -6482,7 +6482,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         its code (under its old path, or the new one a resync gave it), those importing it by its new path,
         and those running unchanged code that still names the old one, which is gone: an import, a string.
         A conftest or a build script: those of both its folders."""
-        if any(posixpath.basename(p) in _BUILD_SCRIPTS or _RUNNER_CONFIG.search(p) for p in (path, old)):
+        if any(posixpath.basename(p) in _BUILD_SCRIPTS or _RUNNER_CONFIG.search(p) or _SETTINGS.search(p) for p in (path, old)):
             for p in (old, path):
                 by_folder(p, _non_code_scope(p))
         for f in (path, old):
@@ -6494,13 +6494,23 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             sel.add([r for r in tids or () if live(r)], f"ran {path}, moved from {old}")
         sel.add(live_importers(path), f"imports {path}, moved from {old}")
         select_naming(old, f"names {old}, moved to {path}", f"run code naming {old}, moved to {path}", any_language=True)
-        if not {path, old} & (set(spans) | set(modules)):
-            return  # (no source file)
+        defined = _tests_in_files(graph, spans, [path, old], listed, project)
+        sel.add([r for r in defined if live(r)], f"in {path}, moved from {old}")
+        if old.endswith(".go"):  # (its ids name its package's folder: see `finish`)
+            moved_go.update((r, (posixpath.dirname(path) or ".") + "::" + r.split("::", 1)[1])
+                            for r in _tests_in_files(graph, spans, [old], None, project) if "::" in r)
+        source = bool({path, old} & (set(spans) | set(modules)))
+        if not source and not _CONFIG_FILE.search(old):
+            return
+        # (a package by its folder's name)
+        named = old.removesuffix("/__init__.py") + ".py" if old.endswith("/__init__.py") else old
         for f in inventory_files():  # (a runner's options, a plugin list: read before any test)
             if _CONFIG_FILE.search(f) and not _CI_CONFIG.search(f) and f not in changed and (
-                    _names_module(text_of(f), old) if old.endswith(".py") else names_file(text_of(f), old)):
+                    _names_module(text_of(f), named) if old.endswith(".py") else names_file(text_of(f), old)):
                 sel.run_all.append(f"{path} ({f} names it {old})")
                 return
+        if not source:
+            return
         base = posixpath.basename(path)
         if path.endswith(".py") and not test_module(path) and base not in _BUILD_SCRIPTS and (
                 base != "__init__.py" or posixpath.basename(old) != base):  # (a package renamed: its importers are)
@@ -7367,6 +7377,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                     f"ran {fid}, since removed from {path}")
     changed_spans: dict[str, Span] = {}
     loading: dict[str, Span] = {}  # unchanged functions that may load a file new in the change
+    moved_go: dict[str, str] = {}  # the ids of the Go tests in a file the change moved -> those they have now
     moved_ids: set[str] = set()  # those of `loading` in a file the change moved
     loaders_known: set[str] = set()  # the new files select_loaders accounts for
     dropped: set[tuple[Span, Span]] = set()  # see _changed_inside
@@ -7506,11 +7517,14 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 sel.uncovered.append(fid)
         for path, old in _moves(sides.diff).items() if sides is not None else ():
             if _read(source_root, old) is None:  # (its tests, by the path they have now)
-                for rid in [r for r in sel.tests if r.split("::", 1)[0] == old]:
+                for rid in [r for r in sel.tests if r.split("::", 1)[0] == old or r in moved_go]:
+                    now = moved_go.get(rid) or path + rid[len(old):]
+                    if now == rid:  # (a Go file renamed in its package)
+                        continue
                     for why in sel.tests.pop(rid):
-                        sel.add([path + rid[len(old):]], why)
+                        sel.add([now], why)
                     if rid in sel.measured_cases:
-                        sel.measured_cases.setdefault(path + rid[len(old):], sel.measured_cases.pop(rid))
+                        sel.measured_cases.setdefault(now, sel.measured_cases.pop(rid))
         return _drop_unlisted(_settle_cases(_drop_gone(sel, gone), case_lists, listed), listed)
 
     def at_load(path: str, file_spans: list[Span], why: str) -> None:
@@ -8523,6 +8537,9 @@ _BY_NAME = {"import_module", "__import__", "find_spec", "run_module", "run_path"
 _LISTS_FILES = _BY_NAME | {"iter_modules", "walk_packages", "spec_from_file_location", "SourceFileLoader", "autodiscover",
                            "autodiscover_tasks", "glob", "iglob", "rglob", "listdir", "scandir", "iterdir", "walk", "fwalk", "ls-files"}
 _LISTS_WORD = re.compile(rf"\b({'|'.join(sorted(_LISTS_FILES))})\b")
+# a test runner's or a build's settings, read for every test of their folder
+_SETTINGS = re.compile(r"(^|/)(\.?pytest\.ini|tox\.ini|setup\.cfg|pyproject\.toml|package\.json|[jt]sconfig[\w.-]*\.json|"
+                       r"Cargo\.toml|go\.mod|pom\.xml|build\.gradle(\.kts)?|CMakeLists\.txt|Makefile)$")
 _CONFIG_FILE = re.compile(r"\.(toml|cfg|ini|ya?ml|json|pyx|pxd|pxi)$")
 
 

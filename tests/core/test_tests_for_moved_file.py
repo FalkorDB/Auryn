@@ -140,6 +140,41 @@ def test_every_test_runs_when_a_config_still_names_the_old_file(select):
     assert any("pytest.ini" in r for r in sel["run_all"]), sel
 
 
+def test_every_test_runs_when_a_config_still_names_a_moved_package(select):
+    sel = select({"src/pkg/kit/__init__.py": "src/pkg/kits/__init__.py"}, files={**PY, "pytest.ini": "[pytest]\naddopts = -p pkg.kit\n",
+                                                                               "src/pkg/kit/__init__.py": "X = 1\n"})
+    assert any("pytest.ini" in r for r in sel["run_all"]), sel
+
+
+def test_every_test_runs_when_a_config_still_names_a_moved_config(select):
+    files = {**TS, "tsconfig.base.json": '{"compilerOptions": {}}\n', "tsconfig.json": '{"extends": "./tsconfig.base.json"}\n'}
+    assert select({"tsconfig.base.json": "conf/tsconfig.base.json"}, files=files, ran=TS_RAN)["run_all"]
+
+
+@pytest.mark.parametrize("name", ["pytest.ini", "pyproject.toml"])
+def test_a_moved_settings_file_runs_its_folders_tests(select, name):
+    text = {"pytest.ini": "[pytest]\nxfail_strict = true\n", "pyproject.toml": "[tool.pytest.ini_options]\nxfail_strict = true\n"}
+    sel = select({name: "tools/" + name}, files={**PY, name: text[name]})
+    assert sel["run_all"] or set(sel["tests"]) == {USE, ELSE}, sel
+
+
+@pytest.mark.parametrize("synced", [True, False], ids=["synced", "unsynced"])
+def test_a_moved_typescript_test_runs_by_its_new_path(select, synced):
+    sel = select({"test/user.test.ts": "test/deep/user.test.ts"}, files=TS, ran=TS_RAN, synced=synced)
+    assert set(sel["tests"]) == {"test/deep/user.test.ts"} and not sel["run_all"], sel
+
+
+@pytest.mark.parametrize("synced", [True, False], ids=["synced", "unsynced"])
+def test_a_moved_go_test_runs_by_its_new_package(select, synced):
+    files = {"go.mod": "module example.com/r\n\ngo 1.22\n",
+             "user/user.go": "package user\n\nfunc Use() int {\n\treturn 1\n}\n",
+             "user/user_test.go": 'package user_test\n\nimport (\n\t"testing"\n\n\t"example.com/r/user"\n)\n\nfunc TestUse(t *testing.T) {\n'
+                                  '\tif user.Use() != 1 {\n\t\tt.Fatal()\n\t}\n}\n'}
+    ran = {"user::TestUse": {"user/user.go": {4}, "user/user_test.go": {10}}}
+    sel = select({"user/user_test.go": "lib/user_test.go"}, files=files, ran=ran, synced=synced)
+    assert "lib::TestUse" in sel["tests"] and "user::TestUse" not in sel["tests"], sel
+
+
 def test_every_test_runs_for_a_file_that_becomes_a_packages_init(select):
     files = {**PY, "src/pkg/plain/child.py": KIT, "src/pkg/kit/setup_.py": KIT}
     assert select({"src/pkg/kit/setup_.py": "src/pkg/plain/__init__.py"}, files=files)["run_all"]
