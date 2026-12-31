@@ -826,6 +826,7 @@ def pytest_make_collect_report(collector):
 _FIXTURES_PLUGIN = """\
 import itertools, json, os
 import pytest
+import auryn_childcov
 _s = {"phase": None, "item": None, "stack": [], "active": {}, "users": {}, "deps": {}, "n": itertools.count()}
 def _cov(config):  # the Coverage pytest-cov switches per test (`--cov-context=test`), while started
     ctx = config.pluginmanager.getplugin("_cov_contexts")
@@ -841,7 +842,7 @@ def _cov(config):  # the Coverage pytest-cov switches per test (`--cov-context=t
 def _switch(config, context):
     cov = _cov(config)
     if cov is not None and context:
-        os.environ["AURYN_COV_CONTEXT"] = context  # a child process started now records under it
+        auryn_childcov.under(context)  # a child process started now records under it
         try:
             cov.switch_context(context)
         except Exception:  # coverage stopped already (session teardown): nothing to record
@@ -850,7 +851,7 @@ def _back(config):
     _switch(config, _s["stack"][-1] if _s["stack"] else _s["phase"])
 def _phase(item, when):  # the context pytest-cov switches to for each phase of a test
     _s["item"], _s["phase"] = item.nodeid, item.nodeid + "|" + when
-    os.environ["AURYN_COV_CONTEXT"] = _s["phase"]
+    auryn_childcov.under(_s["phase"])
 @pytest.hookimpl(hookwrapper=True, tryfirst=True)
 def pytest_runtest_setup(item):
     _phase(item, "setup")
