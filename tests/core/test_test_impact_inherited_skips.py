@@ -1,5 +1,6 @@
 """A test method several classes inherit is one node with a runner id per class. One class skipping it
-marks that id to run on every change, not the classes it ran under. Real pytest recordings."""
+marks that id to run on every change, not the classes it ran under -- when a whole recording saw the
+outcome of each. In any other case every class is marked. Real pytest recordings."""
 
 from __future__ import annotations
 
@@ -31,7 +32,7 @@ class Base:
         assert size("a") == 1
 
     @pytest.mark.parametrize("word", ["a", "bb"])
-    def test_case(self, word):
+    def test_late(self, word):  # skips after running code
         assert size(word)
         if self.skipped and word == "bb" and os.environ.get("RUN_ALL") != "1":
             pytest.skip("not here")
@@ -49,7 +50,9 @@ def test_other():
     assert other() == 2
 """
 T = "test_lib.py::"
-SKIPPED = {T + "TestSkipped::test_whole", T + "TestSkipped::test_case"}
+LATE = {T + "TestSkipped::test_late", T + "TestRan::test_late"}
+WHOLE = {T + "TestSkipped::test_whole", T + "TestRan::test_whole"}
+SKIPPED = LATE | {T + "TestSkipped::test_whole"}
 WHY = ["skipped when recorded"]
 
 
@@ -86,10 +89,10 @@ def _selected(graph, line=None) -> dict:
 
 
 def test_only_the_class_that_skipped_runs_on_every_change(graph, project):
-    assert _selected(graph) == {t: WHY for t in SKIPPED}
+    assert {t: set(why) for t, why in _selected(graph).items()} == {t: set(WHY) for t in SKIPPED}
     assert set(_selected(graph, 6)) == SKIPPED | {T + "test_other"}
     # what the test runs changes: every class of it
-    assert set(_selected(graph, 2)) == SKIPPED | {T + "TestRan::test_whole", T + "TestRan::test_case"}
+    assert set(_selected(graph, 2)) == WHOLE | LATE
 
 
 def test_a_recording_that_runs_it_clears_the_mark(graph, project, monkeypatch):
@@ -99,25 +102,46 @@ def test_a_recording_that_runs_it_clears_the_mark(graph, project, monkeypatch):
     assert set(_selected(graph)) == SKIPPED
 
 
-def test_a_class_the_recording_never_saw_is_not_taken_to_have_run(graph, project):
+def test_a_part_of_the_suite_marks_every_class(graph, project):
+    one = T + "TestSkipped::test_whole"
+    test_impact.ingest_coverage(graph, {one: {}}, unmeasured=[one])
+    assert set(_selected(graph)) == WHOLE | LATE
+
+
+def test_a_class_listed_since_marks_every_class(graph, project):
     listed = [t for ids in test_impact._marked(graph, None) for t in ids]
-    test_impact.mark_tests(graph, [*listed, T + "TestSkipped::test_whole"], str(project))
+    test_impact.mark_tests(graph, listed, str(project))
     assert set(_selected(graph)) == SKIPPED  # the same list: nothing new
     with open(os.path.join(project, "test_lib.py"), "a", encoding="utf-8") as fh:
         fh.write("\n\nclass TestNew(Base):\n    pass\n")
     ingest.ingest_directory(GraphWriter(graph), str(project), project_name="proj", deep="off", embed="off")
     test_impact.mark_tests(graph, [*listed, T + "TestNew::test_whole"], str(project))
-    assert T + "TestNew::test_whole" in _selected(graph)
+    assert set(_selected(graph)) == WHOLE | LATE | {T + "TestNew::test_whole"}
 
 
-def test_the_marks_survive_a_resync(graph, project):
-    snap = test_impact.snapshot_coverage(graph)
-    graph.query("MATCH (t:Entity) WHERE t.is_test = true REMOVE t.is_test, t.test_ids, t.last_skipped, t._skipped_ids")
-    assert _selected(graph) == {}
-    test_impact.restore_coverage(graph, snap)
-    assert set(_selected(graph)) == SKIPPED
+@pytest.mark.parametrize("complete", [True, False])
+@pytest.mark.parametrize("case", ["", "[bb]"])
+def test_a_class_the_recording_did_not_see_stays_marked(graph, project, complete, case):
+    """No earlier outcome, and the other class skipped it (whole, or a case after running code)."""
+    graph.query("MATCH (t:Entity) REMOVE t.last_skipped, t._skipped_ids, t._skipped_cases, t._cases")
+    name = "test_late" if case else "test_whole"
+    one = T + "TestSkipped::" + name
+    coverage = {one + case: {"lib.py": {2}} if case else {}}
+    test_impact.ingest_coverage(graph, coverage, complete=complete, unmeasured=[] if case else [one],
+                                measured=[one] if case else [], skipped_cases=[one + case] if case else [])
+    assert T + "TestRan::" + name in _selected(graph)
+
+
+def test_a_case_passing_in_one_class_does_not_clear_the_others(graph, project):
+    """TestSkipped's `bb` skipped after running code. TestRan's `bb` passes, then TestSkipped runs again,
+    skipping `bb` before any code: it is still pending."""
+    ran, late = T + "TestRan::test_late", T + "TestSkipped::test_late"
+    lines = {"lib.py": {2}}
+    test_impact.ingest_coverage(graph, {ran + "[bb]": lines}, measured=[ran])
+    test_impact.ingest_coverage(graph, {late + "[a]": lines}, measured=[late], skipped_cases=[late + "[bb]"])
+    assert late in _selected(graph)
 
 
 def test_a_recording_from_before_the_ids_were_kept_marks_every_class(graph, project):
     graph.query("MATCH (t:Entity) REMOVE t._skipped_ids")
-    assert set(_selected(graph)) == SKIPPED | {T + "TestRan::test_whole", T + "TestRan::test_case"}
+    assert set(_selected(graph)) == WHOLE | LATE
