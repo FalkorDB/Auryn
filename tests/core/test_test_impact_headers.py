@@ -246,6 +246,7 @@ def test_what_counts_as_a_change_to_a_header_evaluated_at_import(tmp_path, old, 
 
 
 HINTS = """import ast
+import collections.abc
 import functools
 from collections.abc import Hashable, Iterator
 from contextlib import contextmanager
@@ -289,8 +290,11 @@ class Repo:
 @pytest.mark.parametrize("header, counts", [
     ("line: Line", False),                                    # names bound above
     ("x: dict[str, tuple[Line, int]], y: list = ()", False),  # built-in generics of those
-    ("x: Line | None, y: int | str", False),
-    ("n: ast.AST, w=WriteBack.NO, c: Callable[[int], str] = None", False),  # what the file's headers evaluated
+    ("x: int | None, y: int | str", False),
+    ("i: collections.abc.Iterator[int]", False),
+    ("n: ast.AST", True),                                     # an attribute: it may not be there, or run code
+    ("w=WriteBack.NO", True),
+    ("c: Callable[[int], str] = None", True),
     ("x: Lien", True),                                        # nothing binds it: the import fails
     ("x: Later", True),                                       # bound below
     ("n: ast.ATS", True),                                     # never evaluated here
@@ -323,7 +327,7 @@ def test_a_new_functions_hints_count_unless_they_can_do_nothing(tmp_path, header
 
 
 @pytest.mark.parametrize("decorator, header, counts", [
-    ("contextmanager", "line: Line, n: ast.AST", False),       # the standard library's, wrapping it only
+    ("contextmanager", "line: Line, n: list[Line]", False),       # the standard library's, wrapping it only
     ("functools.lru_cache(maxsize=8)", "x=None", False),
     ("staticmethod", "", False),
     ("contextmanager", "x: Lien", True),
@@ -346,13 +350,13 @@ def test_so_do_those_of_one_a_plain_decorator_wraps(tmp_path, decorator, header,
     assert (new, deleted) == ((at, at - 1) if counts else (None, None))
 
 
-@pytest.mark.parametrize("header, counts", [("line: Line, n: ast.AST", False), ("x=print()", True)])
+@pytest.mark.parametrize("header, counts", [("line: Line, n: list[Line]", False), ("x=print()", True)])
 def test_so_do_a_deleted_functions(tmp_path, header, counts):
     for side, content in (("old", f"{HINTS}def gone({header}):\n    return 1\n"), ("new", HINTS)):
         (tmp_path / side).mkdir()
         (tmp_path / side / "m.py").write_text(content)
-    got = test_impact._definition_change("m.py", [(18, 18)], str(tmp_path / "new"), str(tmp_path / "old"))
-    assert got == (18 if counts else None)
+    got = test_impact._definition_change("m.py", [(19, 19)], str(tmp_path / "new"), str(tmp_path / "old"))
+    assert got == (19 if counts else None)
 
 
 def test_a_header_edit_selects_the_same_once_the_graph_is_resynced(monkeypatch, graph, project):

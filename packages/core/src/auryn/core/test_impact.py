@@ -4613,30 +4613,27 @@ def _bindings(text: str) -> dict[str, int]:
     return times
 
 
-def _evaluates_harmlessly(fn, text: str, old_text: str) -> bool:
+def _evaluates_harmlessly(fn, text: str) -> bool:
     """Whether defining the function `fn` (its node in `text`: new, or deleted since) can neither fail nor
     reach other code. Its defaults and annotations are made of names bound once in the file, above it, of
-    built-in types and generics of these, and of expressions a header in `old_text` evaluated already, before
-    the change (reading an attribute again is taken to do nothing); its one decorator, if any, is a
+    built-in types and of generics of these (_GENERICS); its one decorator, if any, is a
     _PLAIN_DECORATORS. Any doubt is a no."""
     import ast
     import builtins
-
-    def imports(tree) -> dict[str, tuple[int, str]]:  # name -> the line of its top-level import, what it is
-        return {a.asname or a.name: (n.lineno, "." * (getattr(n, "level", 0) or 0) + (f"{n.module}." if isinstance(n, ast.ImportFrom) else "") + a.name)
-                for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom)) for a in n.names}
 
     def header(f, evaluated=True) -> list:
         a = f.args
         params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
         notes = [*(p.annotation for p in params if p), f.returns] if evaluated else []
         return [e for e in (*a.defaults, *a.kw_defaults, *notes) if e is not None]
-    tree, old, times = _parsed(text), _parsed(old_text), _bindings(text)
+    tree, times = _parsed(text), _bindings(text)
     if "*" in times:
         return False
     first = min([fn.lineno, *(d.lineno for d in fn.decorator_list)])
-    imported, before = imports(tree), imports(old)
-    above = {name.split(".")[0] for name, (at, _) in imported.items() if at < first}
+    # a name -> what it was imported as
+    imported = {a.asname or a.name: "." * (getattr(n, "level", 0) or 0) + (f"{n.module}." if isinstance(n, ast.ImportFrom) else "") + a.name
+                for n in tree.body if isinstance(n, (ast.Import, ast.ImportFrom)) and n.lineno < first for a in n.names}
+    above = {name.split(".")[0] for name in imported}
     for n in tree.body:
         if n.end_lineno < first and isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Assign, ast.AnnAssign)):
             targets = n.targets if isinstance(n, ast.Assign) else [getattr(n, "target", n)] if getattr(n, "value", n) else []
@@ -4645,14 +4642,12 @@ def _evaluates_harmlessly(fn, text: str, old_text: str) -> bool:
     types = {n for n, v in vars(builtins).items() if isinstance(v, type) and n not in times}
     lazy = any(isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
                for n in tree.body)
-    known = {ast.unparse(e) for n in old.body for f in (n.body if isinstance(n, ast.ClassDef) else [n])
-             if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) for e in header(f, not lazy)}
 
     def named(e) -> str:  # what a name is: a built-in's own, an import's with its module
         module, _, name = ast.unparse(e).rpartition(".")
         root = module or name
-        if root in bound and root in imported:
-            return f"{imported[root][1]}.{name}" if module else imported[root][1]
+        if root.split(".")[0] in bound and root in imported:
+            return f"{imported[root]}.{name}" if module else imported[root]
         return name if not module and name in types else ""
 
     def joined(e) -> list:  # the operands of `a | b | c`
@@ -4669,17 +4664,8 @@ def _evaluates_harmlessly(fn, text: str, old_text: str) -> bool:
             return harmless(e.slice)
         # `int | str | None`: built-in types, the first one of them (`None | None` fails)
         none = [isinstance(x, ast.Constant) and x.value is None for x in joined(e)]
-        if len(none) > 1 and sum(none) < 2 and all(o or isinstance(x, ast.Name) and x.id in types for x, o in zip(joined(e), none, strict=True)):
-            return True
-        # evaluated before, with the same names from the same imports: a name's attribute, a union, typing's generics
-        nodes = list(ast.walk(e))
-        names = {n.id for n in nodes if isinstance(n, ast.Name)}
-        return (ast.unparse(e) in known and names <= types | bound
-                and all(imported.get(n, (0, n))[1] == before.get(n, (0, n))[1] for n in names)
-                and all(isinstance(n, (ast.Name, ast.Attribute, ast.Constant, ast.Tuple, ast.List, ast.expr_context, ast.operator))
-                        or isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr)
-                        or isinstance(n, ast.Subscript) and (named(n.value) in _GENERICS or named(n.value).startswith(("typing.", "collections.abc.")))
-                        for n in nodes))
+        return len(none) > 1 and sum(none) < 2 and all(
+            o or isinstance(x, ast.Name) and x.id in types for x, o in zip(joined(e), none, strict=True))
 
     def plain(e) -> bool:
         if isinstance(e, ast.Call):  # `@lru_cache(maxsize=8)`
@@ -4710,11 +4696,11 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
     old = _python_definitions(old_text := _read(old_root, path)) if old_root is not None else None
     found: list[int] = []
 
-    def _harmless(lines: list[int], text: str, before: str) -> bool:
+    def _harmless(lines: list[int], text: str) -> bool:
         import ast
         fn = next((n for n in ast.walk(_parsed(text)) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                    and min([n.lineno, *(d.lineno for d in n.decorator_list)]) == lines[0]), None)
-        return fn is not None and _evaluates_harmlessly(fn, text, before)
+        return fn is not None and _evaluates_harmlessly(fn, text)
     for qualname, defs in new.items():
         before = (old or {}).get(qualname)
         for k, (what, lines) in enumerate(defs):
@@ -4722,7 +4708,7 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
             if not touched:
                 continue
             if before is None:  # nothing to compare with: all it evaluates is new
-                changed = bool(what) and not (old is not None and _harmless(lines, new_text, old_text))
+                changed = bool(what) and not (old is not None and _harmless(lines, new_text))
             elif len(before) != len(defs):  # no sure match: what it evaluates now, or did before
                 changed = bool(what) or any(w for w, _ in before)
             else:
@@ -4731,7 +4717,7 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
                 found.append(touched[0])
     # a function gone (deleted or renamed) whose header evaluated code: a registration it made at
     # import is gone too. Its range is where it was (code_changes: the line before a deletion).
-    if ranges and old and any(w and not _harmless(lines, old_text, old_text)
+    if ranges and old and any(w and not _harmless(lines, old_text)
                               for qn, defs in old.items() if qn not in new for w, lines in defs):
         found.append(min(lo for lo, _ in ranges))
     return min(found) if found else None
