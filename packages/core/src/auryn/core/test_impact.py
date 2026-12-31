@@ -4375,6 +4375,34 @@ _PLAIN_DECORATORS = {"staticmethod", "classmethod", "property", "contextlib.cont
                      "functools.lru_cache", "functools.cache", "functools.cached_property"}
 
 
+_GENERICS = {"dict", "frozenset", "list", "set", "tuple", "type", *("collections.abc." + n for n in (
+    "AsyncGenerator", "AsyncIterable", "AsyncIterator", "Awaitable", "Collection", "Container", "Coroutine", "Generator",
+    "Iterable", "Iterator", "Mapping", "MutableMapping", "MutableSequence", "MutableSet", "Reversible", "Sequence", "Set"))}
+
+
+@lru_cache(maxsize=4)
+def _parsed(text: str):
+    import ast
+    return ast.parse(text)
+
+
+@lru_cache(maxsize=4)
+def _bindings(text: str) -> dict[str, int]:
+    """How often a Python file binds (or deletes) each name, in any scope; `*` for a star import."""
+    import ast
+    times: dict[str, int] = defaultdict(int)
+    for n in ast.walk(_parsed(text)):
+        if isinstance(n, ast.alias):
+            times[(n.asname or n.name).split(".")[0]] += 1
+        elif isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
+            times[n.id] += 1
+        else:  # a class, a function, an `except ... as`, a `case` capture
+            for name in (getattr(n, "name", None), getattr(n, "rest", None)):
+                if isinstance(name, str):
+                    times[name] += 1
+    return times
+
+
 def _evaluates_harmlessly(fn, text: str, old_text: str) -> bool:
     """Whether defining the function `fn` (its node in `text`: new, or deleted since) can neither fail nor
     reach other code. Its defaults and annotations are made of names bound once in the file, above it, of
@@ -4393,40 +4421,32 @@ def _evaluates_harmlessly(fn, text: str, old_text: str) -> bool:
         params = [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg]
         notes = [*(p.annotation for p in params if p), f.returns] if evaluated else []
         return [e for e in (*a.defaults, *a.kw_defaults, *notes) if e is not None]
-    tree, old = ast.parse(text), ast.parse(old_text)
-    times: dict[str, int] = defaultdict(int)  # how often the file binds (or deletes) a name, in any scope
-    for n in ast.walk(tree):
-        if isinstance(n, (ast.Import, ast.ImportFrom)):
-            for a in n.names:
-                times[(a.asname or a.name).split(".")[0]] += 1
-        elif isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef)) or (
-                isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load)):
-            times[getattr(n, "name", None) or n.id] += 1
+    tree, old, times = _parsed(text), _parsed(old_text), _bindings(text)
     if "*" in times:
         return False
     first = min([fn.lineno, *(d.lineno for d in fn.decorator_list)])
     imported, before = imports(tree), imports(old)
     above = {name.split(".")[0] for name, (at, _) in imported.items() if at < first}
     for n in tree.body:
-        if n.end_lineno < first and isinstance(n, (ast.ClassDef, ast.Assign, ast.AnnAssign)):
+        if n.end_lineno < first and isinstance(n, (ast.ClassDef, ast.FunctionDef, ast.AsyncFunctionDef, ast.Assign, ast.AnnAssign)):
             targets = n.targets if isinstance(n, ast.Assign) else [getattr(n, "target", n)] if getattr(n, "value", n) else []
             above |= {getattr(t, "name", None) or getattr(t, "id", "") for t in targets}
-    bound = {n for n in above if times[n] == 1}
-    types = {n for n, v in vars(builtins).items() if isinstance(v, type) and not times[n]}
+    bound = {n for n in above if times.get(n) == 1}
+    types = {n for n, v in vars(builtins).items() if isinstance(v, type) and n not in times}
     lazy = any(isinstance(n, ast.ImportFrom) and n.module == "__future__" and any(a.name == "annotations" for a in n.names)
                for n in tree.body)
     known = {ast.unparse(e) for n in old.body for f in (n.body if isinstance(n, ast.ClassDef) else [n])
              if isinstance(f, (ast.FunctionDef, ast.AsyncFunctionDef)) for e in header(f, not lazy)}
 
-    def is_type(e) -> bool:  # an operand `|` takes
-        if isinstance(e, ast.BinOp):
-            return isinstance(e.op, ast.BitOr) and is_type(e.left) and is_type(e.right)
-        return isinstance(e, ast.Name) and e.id in types or isinstance(e, ast.Subscript) and generic(e.value) and harmless(e)
+    def named(e) -> str:  # what a name is: a built-in's own, an import's with its module
+        module, _, name = ast.unparse(e).rpartition(".")
+        root = module or name
+        if root in bound and root in imported:
+            return f"{imported[root][1]}.{name}" if module else imported[root][1]
+        return name if not module and name in types else ""
 
-    def generic(e) -> bool:  # one that takes any parameters
-        name = getattr(e, "id", "")
-        return name in types & {"dict", "frozenset", "list", "set", "tuple", "type"} or name in bound and (
-            imported.get(name, (0, ""))[1].startswith("collections.abc.") and not imported[name][1].endswith(".Callable"))
+    def joined(e) -> list:  # the operands of `a | b | c`
+        return joined(e.left) + joined(e.right) if isinstance(e, ast.BinOp) and isinstance(e.op, ast.BitOr) else [e]
 
     def harmless(e) -> bool:
         if isinstance(e, ast.Constant):
@@ -4435,37 +4455,31 @@ def _evaluates_harmlessly(fn, text: str, old_text: str) -> bool:
             return e.id in types | bound
         if isinstance(e, (ast.Tuple, ast.List)):
             return all(map(harmless, e.elts))
-        if isinstance(e, ast.Subscript) and generic(e.value):
+        if isinstance(e, ast.Subscript) and named(e.value) in _GENERICS:
             return harmless(e.slice)
-        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.BitOr) and not is_type(e):
-            none = [isinstance(x, ast.Constant) and x.value is None for x in (e.left, e.right)]
-            if any(none) and is_type(e.left if none[1] else e.right):
-                return True
-        elif isinstance(e, ast.BinOp):
-            return is_type(e)
-        # evaluated before: the same names, from the same imports
-        names = {n.id for n in ast.walk(e) if isinstance(n, ast.Name)}
-        root = e.value if isinstance(e, ast.Subscript) else None
+        # `int | str | None`: built-in types, the first one of them (`None | None` fails)
+        none = [isinstance(x, ast.Constant) and x.value is None for x in joined(e)]
+        if len(none) > 1 and sum(none) < 2 and all(o or isinstance(x, ast.Name) and x.id in types for x, o in zip(joined(e), none, strict=True)):
+            return True
+        # evaluated before, with the same names from the same imports: a name's attribute, a union, typing's generics
+        nodes = list(ast.walk(e))
+        names = {n.id for n in nodes if isinstance(n, ast.Name)}
         return (ast.unparse(e) in known and names <= types | bound
                 and all(imported.get(n, (0, n))[1] == before.get(n, (0, n))[1] for n in names)
-                and not any(isinstance(n, (ast.Call, ast.Lambda)) for n in ast.walk(e))
-                and (root is None or imported.get(getattr(root, "id", ""), (0, ""))[1].startswith(("typing.", "collections.abc."))))
+                and all(isinstance(n, (ast.Name, ast.Attribute, ast.Constant, ast.Tuple, ast.List, ast.expr_context, ast.operator))
+                        or isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr)
+                        or isinstance(n, ast.Subscript) and (named(n.value) in _GENERICS or named(n.value).startswith(("typing.", "collections.abc.")))
+                        for n in nodes))
 
     def plain(e) -> bool:
         if isinstance(e, ast.Call):  # `@lru_cache(maxsize=8)`
             given = [*e.args, *(k.value for k in e.keywords if k.arg == "maxsize")]
             if len(e.args) + len(e.keywords) != len(given) or len(given) > 1 or not all(
-                    isinstance(a, ast.Constant) and (a.value is None or type(a.value) is int) for a in given):
+                    isinstance(a, ast.Constant) and (a.value is None or type(a.value) is int and a.value < 2**31) for a in given):
                 return False
             return named(e.func) == "functools.lru_cache"
         return named(e) in _PLAIN_DECORATORS
 
-    def named(e) -> str:
-        module, _, name = ast.unparse(e).rpartition(".")
-        root = module or name
-        if root in bound and root in imported:
-            return f"{imported[root][1]}.{name}" if module else imported[root][1]
-        return name if not module and name in types else ""
     return (len(fn.decorator_list) < 2 and all(map(plain, fn.decorator_list)) and all(map(harmless, header(fn, not lazy))))
 
 
@@ -4488,7 +4502,7 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
 
     def _harmless(lines: list[int], text: str, before: str) -> bool:
         import ast
-        fn = next((n for n in ast.walk(ast.parse(text)) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+        fn = next((n for n in ast.walk(_parsed(text)) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                    and min([n.lineno, *(d.lineno for d in n.decorator_list)]) == lines[0]), None)
         return fn is not None and _evaluates_harmlessly(fn, text, before)
     for qualname, defs in new.items():

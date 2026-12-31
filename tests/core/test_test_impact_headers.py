@@ -247,6 +247,7 @@ def test_what_counts_as_a_change_to_a_header_evaluated_at_import(tmp_path, old, 
 
 HINTS = """import ast
 import functools
+from collections.abc import Hashable, Iterator
 from contextlib import contextmanager
 from registry import register
 from typing import Callable, Optional
@@ -271,8 +272,10 @@ def used(node: ast.AST, back=WriteBack.NO, after: Callable[[int], str] = None) -
     return node
 
 
-def joined(line: Line | None, later=lambda: ast.ATS, flags=FLAGS | 2):
-    return line
+def joined(line: Line | None, later=lambda: ast.ATS, flags=FLAGS | 2, text=f"{FLAGS}"):
+    match line:
+        case frozenset:
+            return line
 
 
 class Repo:
@@ -301,6 +304,12 @@ class Repo:
     ("x: Twice", True),                                       # bound twice
     ("x: set[int]", True),                                    # a method's name, in its class
     ("w: WriteBack[int]", True),
+    ("x: Iterator[Line], y: int | str | None", False),
+    ("x: Hashable[int]", True),                               # takes no parameters
+    ("x: list[Line] | None", True),
+    ("x: frozenset[int]", True),                              # a `case` binds the name
+    ('x=f"{FLAGS}"', True),                                   # formatting runs its class's code
+    ("x=used", False),
 ])
 def test_a_new_functions_hints_count_unless_they_can_do_nothing(tmp_path, header, counts):
     after = "class Later:\n    pass\n"
@@ -322,6 +331,7 @@ def test_a_new_functions_hints_count_unless_they_can_do_nothing(tmp_path, header
     ("functools.singledispatch", "x", True),
     ("register", "x", True),
     ("functools.lru_cache(maxsize='8')", "x", True),
+    ("functools.lru_cache(9223372036854775808)", "x", True),
     ("contextmanager()", "x", True),
     ("functools.lru_cache\n@property", "self", True),          # one that takes no property
     ("cache", "x", True),                                      # not the one of functools: nothing binds it
