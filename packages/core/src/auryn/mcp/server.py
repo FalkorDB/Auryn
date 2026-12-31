@@ -226,7 +226,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         folders = open_folders.get()
         if graph_per_folder and not (len(folders) == 1 and folders[0] in chosen):
             part = len(folders) == 1 and root.is_relative_to(folders[0]) and get_repo(str(root)) is None
-            return _graph_of(folders[0]) if part else _folder_graph(root)
+            return _graph_of(folders[0] if part else root)
         return _default_graph()
 
     def _graph_of(folder: Path) -> str:

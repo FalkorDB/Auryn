@@ -393,3 +393,12 @@ def test_a_part_of_the_open_folder_goes_to_the_folders_graph(falkordb_connection
     register_repo(RepoRegistration(local_dir=str(root / "own"), graph_name=graph.name))
     own = _call(server, "index_repository", {"path": "own", "deep": "off"}, root).structured_content
     assert own["graph"] == graph.name
+
+
+def test_a_graph_chosen_for_a_folder_is_kept_when_several_are_open(falkordb_connection, graph, repos):
+    server = _follower(falkordb_connection, graph, tools="all", resync="manual")
+    root = repos["two"]
+    _call(server, "index_repository", {"deep": "off", "graph": graph.name}, repos["one repo"])
+    _call(server, "use_graph", {"name": graph.name}, root)
+    done = _call(server, "index_repository", {"path": str(root), "deep": "off"}, *repos.values()).structured_content
+    assert done["graph"] == graph.name
