@@ -5612,7 +5612,7 @@ _PROCESS_STATE_CALL = re.compile(r"(?:set\w*|install\w*|register\w*|enable|disab
                                  r"|reload|simplefilter|filterwarnings|add_\w+|start|patch|addaudithook)$")
 # How a module names its own folder (`select_tests`' folder loaders)
 _OWN_FOLDER = re.compile(r"__path__|(?<![\"'.\w])(?:__package__|__name__\s*[+,])"
-                         r"|Path\(\s*__file__\s*\)(?:\.\w+\(\))*\.parent\b|dirname\((?:[^()]|\([^()]*)*__file__")
+                         r"|Path\(\s*__file__\s*\)(?:\.\w+\(\))*\.parent\b|dirname\(\s*(?:[\w.]+\(\s*)*__file__")
 # ...and what imports what it finds (a glob alone may only read the files: a corpus, a linter)
 _IMPORTS_BY_NAME = re.compile(r"\b(?:import_module|__import__|load_module|spec_from_file_location|exec_module|run_path"
                               r"|run_module|autodiscover\w*|walk_packages|entry_points)\b")
