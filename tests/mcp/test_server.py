@@ -1382,8 +1382,8 @@ def test_tools_answer_about_the_code_a_heading_is_named_after(falkordb_connectio
         return _call_tool(server, tool, arguments)
 
     for name, node_id in (("Ledger.post", "p"), ("ledger", "c"), ("config", "f")):
-        related = answer("related", node_id=name).structured_content
-        assert related == answer("related", node_id=node_id).structured_content, name
+        related = answer("related", node_id=name, format="json").structured_content
+        assert related == answer("related", node_id=node_id, format="json").structured_content, name
     path = answer("path_between", from_id="config", to_id="Ledger.post").structured_content
     assert path == answer("path_between", from_id="f", to_id="p").structured_content
     assert "ambiguous" not in path
@@ -1394,7 +1394,7 @@ def test_tools_answer_about_the_code_a_heading_is_named_after(falkordb_connectio
     assert answer("ask", query="who calls Ledger.post").content[0].text.startswith("callers of app.billing.Ledger.post")
     section = "docs://demo/doc/api.md#ledgerpost"
     assert section in answer("get_entities", ids=[section]).content[0].text
-    assert "ambiguous" not in answer("related", node_id=section).structured_content
+    assert "ambiguous" not in answer("related", node_id=section, format="json").structured_content
 
 
 @pytest.mark.parametrize(("second", "hint"), [
