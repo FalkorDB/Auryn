@@ -237,6 +237,7 @@ def ingest_repository(
     auto_install: bool | None = None,
     deep: str = "async",
     embed: str | None = None,
+    defer_embed: bool = False,
     include_dirs: tuple[str, ...] = (),
     exclude_dirs: tuple[str, ...] = (),
     include_suffixes: tuple[str, ...] = (),
@@ -251,7 +252,8 @@ def ingest_repository(
     ("inline"|"background"|"off"; see DEEP_MODES). `embed` overrides how the post-ingest
     embedding pass runs ("inline"|"background"|"off"; None -> resolve from env/config, default
     background -- see embeddings.embedder.embed_mode); callers on an ad-hoc connection a separate
-    process couldn't reach (serverless/quickstart, explicit --host) must pass "inline". The
+    process couldn't reach (serverless/quickstart, explicit --host) must pass "inline".
+    `defer_embed=True` leaves the vector pass to the caller's `embed_after_ingest`, as in ingest_directory. The
     include_/exclude_ dir and suffix lists are an optional allow/deny filter (see
     core/source_filter.SourceFilter). See the module docstring for logging/error behavior."""
     started = time.monotonic()
@@ -280,6 +282,7 @@ def ingest_repository(
         # working-tree replay would index HEAD + uncommitted changes instead, so never async here.
         async_eligible=False,
         embed=embed,
+        defer_embed=defer_embed,
         enrichment_only=enrichment_only,
         enrichment_skip=enrichment_skip,
     )

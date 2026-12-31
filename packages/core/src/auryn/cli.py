@@ -223,6 +223,9 @@ def view(
 @click.option("--username", default=None, help="FalkorDB username, if auth is enabled.")
 @click.option("--password", default=None, help="FalkorDB password, if auth is enabled.")
 @click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
+@click.option("--resync", type=click.Choice(["manual", "commit", "save"]), default=None,
+              help="How a repo indexed for the first time is kept fresh, unless the agent says otherwise. "
+                   "Default: the install-time choice.")
 def mcp_serve(
     graph_name: str | None,
     host: str | None,
@@ -230,6 +233,7 @@ def mcp_serve(
     username: str | None,
     password: str | None,
     ssl: bool,
+    resync: str | None,
 ) -> None:
     """Serve an MCP server exposing curated tools over one graph (stdio transport).
 
@@ -240,7 +244,9 @@ def mcp_serve(
     import threading
 
     from auryn.core import lifecycle
-    from auryn.core.project import default_graph_name, enter_editor_workspace, resolve_project_root
+    from auryn.core.project import (
+        default_graph_name, enter_editor_workspace, pinned_graph, resolve_project_root, started_in_plugin_folder,
+    )
     from auryn.core.session_hook import graph_name_for
     from auryn.mcp.server import create_server
 
@@ -257,10 +263,12 @@ def mcp_serve(
     config = _resolve_connection(host, port, username, password, ssl)
     # The repo's registered graph first: a linked worktree (or a subdirectory) of an indexed repo
     # uses the graph its main checkout was indexed into, and a custom --graph-name ingest is found.
+    fixed_graph = graph_name is not None or pinned_graph() is not None
     graph_name = graph_name or graph_name_for(resolve_project_root()) or default_graph_name()
     # An explicit --host is an ad-hoc connection the background embed daemon (which reconnects via
     # the configured backend) might not match, so force inline embedding for this server's ingests.
-    server = create_server(connect_client(config), graph_name, embed=("inline" if host else None))
+    server = create_server(connect_client(config), graph_name, embed=("inline" if host else None),
+                           follow_open_folder=started_in_plugin_folder(), fixed_graph=fixed_graph, resync=resync)
     server.run("stdio")
 
 
@@ -3531,7 +3539,9 @@ def _echo_trigger(status: dict) -> None:
     """Say what lifecycle.set_up_trigger did, from the status dict it returned."""
     from auryn.core.home import resync_log_path
 
-    if status["trigger"] == "commit":
+    if "note" in status and "hooks_installed" not in status:  # nothing was set up: the repo keeps its trigger
+        click.echo(f"({status['note']})")
+    elif status["trigger"] == "commit":
         if status.get("hooks_installed"):
             click.echo(f"Resync on commit: git hooks installed (a failed resync is logged to {resync_log_path()}).")
         else:
