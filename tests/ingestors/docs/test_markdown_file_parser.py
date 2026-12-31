@@ -277,6 +277,53 @@ def test_comments_in_a_js_import_hide_none_of_its_names():
     assert doc.sections[0].imports == ("./x::A",)
 
 
+@pytest.mark.parametrize("info", ["ts", ""])
+@pytest.mark.parametrize("code", [
+    "/*\nimport { Old } from './old'\n*/\nimport { A } from './a'",
+    "/* two\nlines */ import { A } from './a'",
+    "import { A } from './a' /* was:\nimport { Old } from './old' */",
+    "import {\n  A\n} from './a' /*\nimport { Old } from './old'\n*/",
+    "import {\n  A\n}\nfrom './a' /*\nimport { Old } from './old'\n*/",
+    "import { A/* was\nOld */ } from './a'",
+    "const half = n! / 2 /* or\nimport { Old } from './old'\n*/\nimport { A } from './a'",
+    "const half = n\n  / 2;/* or\nimport { Old } from './old'\n*/\nimport { A } from './a'",
+    "<p>Don't</p> {/* was\nimport { Old } from './old'\n*/}\nimport { A } from './a'",
+    "start()/* was\nimport { Old } from './old'\n*/\nimport { A } from './a'",
+    "/* was\nimport { Old } from './old'\nconst all = 'src/*.ts' // or lib/*\n*/\nimport { A } from './a'",
+    "/*\nimport { Old } from './old'\n * Files: src/*.ts\n*/\nimport { A } from './a'",
+    "/**\nimport { Old } from './old' /* disabled */\nimport { A } from './a'",
+    "const all = [/\\/*$/, `\n`] /* was\nimport { Old } from './old'\n*/\nimport { A } from './a'",
+])
+def test_a_js_import_inside_a_comment_names_nothing(info, code):
+    # Regression: each line was read as if no comment were open.
+    doc = parse_source(f"# Usage\n```{info}\n{code}\n```\n")
+    assert doc.sections[0].imports == ("./a::A",)
+
+
+@pytest.mark.parametrize("code", [
+    "const all = `src/*.ts`", "const all = 'src/*.ts'", "// all of src/*", "/* see #12 */",
+    'const all = "\\"src/*.ts\\""', "const all = '\\'src/*.ts\\''", "const all = `\\`src/*.ts\\``",
+    "const all = `\n/*.ts\n`", "const all = `\nsrc/*.ts`", "const all = `in ${`src/*.ts`}`",
+    "const all = `in ${`${dir}/*`}`", "const all = 'in \\\nsrc/*.ts'", 'const all = "in \\\nsrc/*.ts"',
+    "const part = obj.return / 'a/b/*'.length",
+    "const dir = path.replace(/\\/*$/, '')", "const isGlob = (path) => /[/*]/.test(path)", "return /[^/*]/", "  /[/*]/",
+    "if (ready) /[/*]/.test(path)", "const all = 'in ' + /[/*]/.source", "const re = /[ /*]/",
+    "const re = /[{/*]/", "rm build/*", "const all = 'in \\\n /*'", 'const all = "in \\\n /*"',
+])
+@pytest.mark.parametrize("end", [
+    "/* the end */", "// it ends with */", "const end = '*/'", "glob('**/*.ts')", "ls **/*.ts",
+])
+def test_what_only_looks_like_an_open_comment_hides_no_import(code, end):
+    for info in ("ts", ""):
+        doc = parse_source(f"# Usage\n```{info}\n{code}\nimport {{ A }} from './a'\n{end}\n```\n")
+        assert doc.sections[0].imports == ("./a::A",)
+
+
+def test_a_backtick_in_a_regular_expression_hides_no_import():
+    doc = parse_source("# Usage\n```ts\nconst tick = /`/\nimport { A /* one */ } from './a'\n```\n")
+    assert doc.sections[0].imports == ("./a::A",)
+
+
 def test_a_js_import_from_a_package_names_none_of_the_projects_code():
     doc = parse_source(
         "# Usage\n"
