@@ -3325,3 +3325,88 @@ def test_a_bug_failing_most_of_a_subset_is_a_result_not_the_wrong_environment():
     assert errors(True, 34, 34) and "34 of 34 tests failed" in errors(True, 34, 34)[0]
     assert errors(False, 34, 19)  # a whole recording mostly failing: still the environment
     assert errors(True, 8, 6) == [] and errors(False, 8, 6)  # few tests: more than 5 must fail
+
+
+
+def test_junit_keys_and_module_ids_match_pytest_pre_and_post_92_in_bracketed_folders(tmp_path):
+    nodeid = "tests/[one]/test_x.py::TestC::test_one[a::1]"
+    assert test_collect._junit_key(nodeid) == ("tests.[one].test_x.TestC", "test_one[a::1]")
+    assert test_collect._junit_keys(nodeid) == (
+        ("tests.[one].test_x.TestC", "test_one[a::1]"),
+        ("", "tests.[one]/test_x.py::TestC::test_one[a::1]"),
+    )
+    assert test_collect._junit_keys("tests/plain/test_x.py::test_one[1]") == (("tests.plain.test_x", "test_one[1]"),)
+
+    _write(tmp_path, {"tests/[one]/test_x.py": "def test_one(): pass\n", "tests/[two]/test_x.py": "def test_two(): pass\n"})
+    report = tmp_path / "junit.xml"
+    report.write_text(
+        '<testsuite tests="4">'
+        '<testcase classname="tests.[one].test_x" name="test_one[1]" time="0.25"/>'
+        '<testcase classname="tests.[one].test_x" name="test_skip[2]"><skipped message="s"/></testcase>'
+        '<testcase classname="" name="tests.[two]/test_x.py::test_two[1]"><failure message="boom"/></testcase>'
+        '<testcase classname="" name="tests.[two]/test_x.py::test_all_skip"><skipped message="s"/></testcase>'
+        '</testsuite>'
+    )
+    assert test_collect._junit_failures(str(report), str(tmp_path)) == ["tests/[two]/test_x.py::test_two[1]"]
+    assert test_collect._junit_skipped_cases(str(report), str(tmp_path)) == ["tests/[one]/test_x.py::test_skip[2]"]
+    skipped, ran = test_collect._junit_skipped(str(report), str(tmp_path))
+    assert skipped == ["tests/[one]/test_x.py::test_skip", "tests/[two]/test_x.py::test_all_skip"]
+    assert ran == ["tests/[one]/test_x.py::test_one", "tests/[two]/test_x.py::test_two"]
+    assert test_collect._family_times(
+        ["tests/[one]/test_x.py::test_one[1]", "tests/[one]/test_x.py::test_one[2]"],
+        {"tests/[one]/test_x.py::test_one[1]": 0.25, "tests/[one]/test_x.py::test_one[2]": 0.75},
+    ) == {"tests/[one]/test_x.py::test_one": 1.0}
+
+
+def test_pytest_collects_bracketed_folder_under_both_legacy_and_pytest_92_junit_names(tmp_path, monkeypatch):
+    """Issue #1195: collecting tests in `tests/[one]/` succeeds whether pytest emits pre-9.2 mangled
+    JUnit names or pytest >= 9.2 `(tests.[one].test_x, test_one[1])` names."""
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pytest.ini": "[pytest]\naddopts = --import-mode=importlib\n",
+        "pkg/__init__.py": "",
+        "pkg/lib.py": "def double(v):\n    return v * 2\n",
+        "conftest.py": """\
+            import os
+            import re
+            import _pytest.junitxml as jx
+
+            def _mangle(address):
+                if os.environ.get("SIMULATE_PYTEST_92_JUNIT") == "0":
+                    path, bracket, params = address.partition("[")
+                else:
+                    i = address.find("::")
+                    j = address.find("[", i + 2) if i >= 0 else -1
+                    path, bracket, params = (address[:j], "[", address[j + 1:]) if j >= 0 else (address, "", "")
+                names = path.split("::")
+                names[0] = re.sub(r"\\.py$", "", names[0].replace("/", "."))
+                names[-1] += bracket + params
+                return names
+            jx.mangle_test_address = _mangle
+        """,
+        "tests/[one]/test_x.py": """\
+            import pytest
+            from pkg.lib import double
+
+
+            @pytest.mark.parametrize("x", [1, 2])
+            def test_one(x):
+                assert double(x) == x * 2
+
+
+            def test_plain():
+                assert double(3) == 6
+        """,
+    })
+    for sim_92 in ("0", "1"):
+        monkeypatch.setenv("SIMULATE_PYTEST_92_JUNIT", sim_92)
+        runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+        out = test_collect.Collected()
+        test_collect._pytest(str(tmp_path), runner, out, False, lambda m: None)
+        assert out.errors == [], f"sim_92={sim_92}: {out.errors}"
+        assert "tests/[one]/test_x.py::test_one[1]" in out.coverage
+        assert "tests/[one]/test_x.py::test_one[2]" in out.coverage
+        assert "tests/[one]/test_x.py::test_plain" in out.coverage
+        assert "tests/[one]/test_x.py::test_one" in out.durations
+        assert "tests/[one]/test_x.py::test_plain" in out.durations
