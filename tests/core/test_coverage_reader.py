@@ -143,7 +143,7 @@ def test_the_reader_says_when_there_is_nothing_to_report(tmp_path):
     assert res.returncode == 2 and not (tmp_path / "o.json").exists()
 
 
-@pytest.mark.parametrize("setting", ["omit = pkg/*", "include = tests/*"])
+@pytest.mark.parametrize("setting", ["omit = pkg/*", "include = tests/*", "omit = pkg/*\nfail_under = 100"])
 @pytest.mark.parametrize("by", ["the reader", "coverage json"])
 def test_what_the_report_leaves_out_is_read_all_the_same(tmp_path, monkeypatch, setting, by):
     """[report] include/omit choose what people are shown: the file was measured, and a change to it
