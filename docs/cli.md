@@ -706,9 +706,8 @@ which a test was skipped or wrote no report, or one of only part of the suite or
 file untested; a test that failed doesn't stop it, its report counted (it runs on every change, "failed
 last run") (pytest's coverage tells its own: the files of its `source` that no test ran a
 line of); a file no report has at all (not built with coverage) still widens to the folders above it.
-A file renamed or moved without an edit runs every test, as no changed line shows what it breaks. Two
-exceptions: moved documentation runs none, and a moved test file (`test_*.py`, `*_test.go`, `*.test.ts`) no
-other source file names runs its own tests.
+A file renamed or moved without an edit runs every test, as no changed line shows what it breaks; moved
+documentation runs none.
 The coverage is that of the build and platform it was recorded on: code only another feature set or
 architecture runs looks untested there, as code they alone run in a measured file looks unrun. Record
 each in a shard of its own and `--merge` them, and only what every shard saw unrun counts; a CI

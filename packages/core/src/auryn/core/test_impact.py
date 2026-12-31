@@ -8287,20 +8287,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
     for old, path in _only_moved(sides.diff) if sides is not None else ():
         # moved with no edit: no changed line shows what it breaks (an import of its old path, a config
-        # naming it, a tool finding it by its place), so every test -- but for documentation, none, and for
-        # a test file no other source file names, its own tests
-        if only_docs([old, path]) or path in declared:  # (a declared test file runs itself: add_test_files)
-            continue
-        own: list[str] = []
-        word = _words([posixpath.splitext(posixpath.basename(old))[0]])
-        if (all(_TEST_FILE_NAME.search(p) or looks_like_test_file(p) for p in (old, path))
-                and not any(word.search(text_of(f)) for f in sorted(set(spans) | set(modules) | set(test_files_of())) if f not in (old, path))):
-            own = _tests_in_files(graph, spans, [path], None, project)
-            if not own and not path.endswith(".go"):  # (the graph is not synced to the move: by its old path)
-                own = [path + t[len(old):] for t in _tests_in_files(graph, spans, [old], None, project) if t.split("::", 1)[0] == old]
-        if own:
-            sel.add(own, f"in {path}, moved from {old}")
-        else:
+        # naming it, a tool finding it by its place), so every test -- but for documentation, none
+        if not only_docs([old, path]):
             sel.run_all.append(f"{path} (moved from {old})")
 
     for path, ranges in changed.items():

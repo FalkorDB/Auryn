@@ -1,6 +1,5 @@
 """A file the change renames or moves without an edit has no changed line, so it selected nothing, and a test
-running code that still imports its old name was missed. It runs every test, but for documentation (none) and
-a test file no other file imports (its own tests)."""
+running code that still imports its old name was missed. It runs every test, but for documentation (none)."""
 
 from __future__ import annotations
 
@@ -81,7 +80,8 @@ synced_or_not = pytest.mark.parametrize("synced", [True, False], ids=["synced", 
 @pytest.mark.parametrize("old, new, files, ran", [
     ("src/pkg/kit/first.py", "src/pkg/kit/moved.py", PY, RAN), ("kit/first.go", "lib/first.go", GO, GO_RAN),
     ("plugins.toml", "conf/plugins.toml", CONFIG, RAN), ("tests/conftest.py", "tests/unit/conftest.py", CONFIG, RAN),
-], ids=["python", "go", "config", "conftest"])
+    ("tests/test_user.py", "tests/test_used.py", PY, RAN), ("kit/first_test.go", "kit/one_test.go", GO, GO_RAN),
+], ids=["python", "go", "config", "conftest", "python-test", "go-test"])
 def test_a_file_moved_without_an_edit_runs_every_test(select, old, new, files, ran, synced):
     assert select({old: new}, files=files, ran=ran, synced=synced)["run_all"] == [f"{new} (moved from {old})"]
 
@@ -97,31 +97,6 @@ def test_moved_documentation_adds_nothing_to_another_change(select):
     files = {**PY, "docs/guide.md": "# Guide\n\nIt has one page.\n"}
     sel = select({"docs/guide.md": "docs/start.md"}, {"src/pkg/user.py": PY["src/pkg/user.py"].replace("one()\n", "one() + 0\n")}, files)
     assert set(sel["tests"]) == {USE} and not sel["run_all"], sel
-
-
-@synced_or_not
-@pytest.mark.parametrize("old, new, files, ran, test", [
-    ("tests/test_user.py", "tests/unit/test_used.py", PY, RAN, "tests/unit/test_used.py::test_use"),
-    ("kit/first_test.go", "kit/one_test.go", GO, GO_RAN, "kit::TestOne"),
-], ids=["python", "go"])
-def test_a_moved_test_file_runs_its_own_tests(select, old, new, files, ran, test, synced):
-    sel = select({old: new}, files=files, ran=ran, synced=synced)
-    assert set(sel["tests"]) == {test} and not sel["run_all"] or sel["run_all"] and old.endswith(".go") and not synced, sel
-
-
-@synced_or_not
-def test_a_moved_test_file_another_file_imports_runs_every_test(select, synced):
-    files = {**PY, "tests/__init__.py": "", "tests/test_more.py": "from tests.test_user import test_use as again\n\n\ndef test_more():\n    again()\n"}
-    assert select({"tests/test_user.py": "tests/test_used.py"}, files=files, synced=synced)["run_all"]
-
-
-@synced_or_not
-@pytest.mark.parametrize("moves, files", [
-    ({"test_user.py": "test_used.py"}, {"test_user.py": "def test_one():\n    pass\n", "test_more.py": "from test_user import test_one as again\n\n\ndef test_more():\n    again()\n"}),
-    ({"web/kit.test.ts": "web/used.test.ts"}, {"web/kit.test.ts": "export const one = 1;\ntest('one', () => {});\n", "web/more.test.ts": "import { one } from './kit.test';\ntest('more', () => { one; });\n"}),
-], ids=["python-at-the-root", "typescript"])
-def test_other_moved_test_files_that_run_every_test(select, moves, files, synced):
-    assert select(moves, files={**PY, **files}, synced=synced)["run_all"]
 
 
 def test_the_files_a_diff_moves_without_an_edit():
