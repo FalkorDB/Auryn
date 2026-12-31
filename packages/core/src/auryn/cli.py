@@ -3896,7 +3896,7 @@ def ingest_repo(
                 deep=_effective_deep(deep, ctx.obj.get("host")),
                 embed=("inline" if ctx.obj.get("host") else None), **_filters
             )
-    except (ValueError, git.GitCommandError) as e:  # bad ref / unreachable repo -> clean CLI error
+    except (ValueError, RuntimeError, git.GitCommandError) as e:  # bad ref / corrupt / unreachable repo -> clean CLI error
         raise click.ClickException(str(e)) from e
     failed = _echo_ingest_report(report, background_failures=bg["failed"])
     local_dir = str(resolve_project_root(repo_uri)) if hooks.is_git_repo(repo_uri) else None

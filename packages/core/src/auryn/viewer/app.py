@@ -568,6 +568,9 @@ def create_app(client: FalkorDB, host: str = "127.0.0.1", *, public: bool = Fals
         except git.GitCommandError as e:
             _logged("git sync failed", e)
             return jsonify({"error": _unreachable(props["repo_uri"])}), 502
+        except RuntimeError as e:
+            _logged("git sync failed", e)
+            return jsonify({"error": "sync failed: the details are in the viewer's log"}), 500
         return jsonify(
             {
                 "commit_sha": stats.commit_sha,
