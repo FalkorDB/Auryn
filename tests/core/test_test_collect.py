@@ -1038,6 +1038,29 @@ def test_pytest_fail_fast_in_addopts_still_runs_every_test(tmp_path, monkeypatch
     assert out.failed == ["tests/test_a.py::test_1"]
 
 
+@pytest.mark.parametrize("addopts", ["", "--cov=."])
+def test_pytest_coverages_own_warning_does_not_stop_a_recording(tmp_path, monkeypatch, addopts):
+    # httpx: warnings are errors, and its coverage `include` beside our --cov makes coverage.py warn at start-up
+    pytest.importorskip("pytest_cov")
+    monkeypatch.setenv("AURYN_PROGRESS_EVERY", "0")
+    _write(tmp_path, {
+        "pyproject.toml": f"""\
+            [tool.pytest.ini_options]
+            addopts = "{addopts}"
+            filterwarnings = ["error"]
+            [tool.coverage.run]
+            include = ["lib/*", "tests/*"]
+        """,
+        "tests/test_a.py": "import warnings\n\n\ndef test_1():\n    pass\n\n\ndef test_2():\n    warnings.warn('mine')\n",
+    })
+    runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+    out, said = test_collect.Collected(), []
+    test_collect._pytest(str(tmp_path), runner, out, False, said.append)
+    assert sorted(out.coverage) == ["tests/test_a.py::test_1", "tests/test_a.py::test_2"]
+    assert out.failed == ["tests/test_a.py::test_2"]   # the project's own warnings stay errors
+    assert not any("couldn't tell" in m for m in said)   # nor does it stop the import pass
+
+
 def test_pytest_a_run_that_stops_early_is_an_error(tmp_path, monkeypatch):
     # however it stopped (a --stepwise, a plugin): tests it listed but never ran have no coverage
     pytest.importorskip("pytest_cov")

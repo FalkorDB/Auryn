@@ -1077,6 +1077,12 @@ def _fixture_users(prefix: str) -> dict[str, tuple[str, set[str]]]:
     return out
 
 
+# Our `--cov=.` beside a project's coverage `include` makes coverage.py warn as it starts; in a project that
+# makes warnings errors (`filterwarnings = error`) that ended the run with nothing recorded. This warning
+# only: its others (conflicting dynamic contexts) mean a recording under the wrong test ids.
+_QUIET_COVERAGE = ["-W", "ignore:--include is ignored because --source is set"]
+
+
 def _import_contexts(py, cwd, env, r, tmp, xdist: bool, log) -> tuple[str | None, dict[str, set[str]]]:
     """A `--collect-only` run (seconds: it only imports the test modules) recording what each test
     module's import ran: (its coverage report, the modules first imported by each). (None, {}) if
@@ -1086,7 +1092,7 @@ def _import_contexts(py, cwd, env, r, tmp, xdist: bool, log) -> tuple[str | None
     prefix, data, js = (os.path.join(tmp, n) for n in ("imports", ".coverage-imports", "import-coverage.json"))
     ienv = dict(env, COVERAGE_FILE=data, AURYN_IMPORTS_OUT=prefix)
     cmd = py + ["-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-q", "--cov=.", "--cov-context=test",
-                "--cov-report=", "-p", "auryn_imports",
+                "--cov-report=", "-p", "auryn_imports", *_QUIET_COVERAGE,
                 # in this process, whatever the project's addopts say (`-n auto --dist loadgroup`):
                 # with any xdist distribution left on, pytest-cov sets up for workers that never
                 # start and records no import contexts at all
@@ -1190,12 +1196,13 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
     # one `path::test` line per test, whatever verbosity the project's addopts or PYTEST_ADDOPTS ask
     # for (both go before these arguments): a `-v` there prints a tree instead, a `-q` (pytest's own
     # documented `-ra -q`) per-file counts -- the last --verbosity given wins
-    listing = py + ["-m", "pytest", "--collect-only", "-p", "no:cacheprovider", "--verbosity=-1"]
+    listing = py + ["-m", "pytest", "--collect-only", "-p", "no:cacheprovider", "--verbosity=-1",
+                    *_QUIET_COVERAGE]  # (the project's addopts may hold --cov)
     def run_cmd(junit):
         # --maxfail=0 (no limit) after the project's addopts: a `-x` / `--maxfail` there would stop
         # the run at the first failures, leaving the rest of the suite unrecorded
         return py + ["-m", "pytest", "-p", "no:cacheprovider", "--cov=.", "--cov-context=test",
-                     "--cov-report=", f"--junitxml={junit}", "-q", "--maxfail=0"]
+                     "--cov-report=", f"--junitxml={junit}", "-q", "--maxfail=0", *_QUIET_COVERAGE]
     out.commands += [shlex.join(listing), shlex.join(run_cmd("<tmp>/junit.xml"))]
     if dry:
         return
