@@ -6251,11 +6251,20 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if not again:
                 load_sites[f] = None if text is None or config else _load_sites(text, f)
             found = load_sites[f]
+<<<<<<< HEAD
             unread, sites = found is None, [x for x in found or () if not (x[2] or again) or not other and any(map(word.search, x[2]))]
             named = named or any(runs_site(f, at) for at in {at for _, at, names in sites if any(
                 _names_module(n, path) for n in names)})
             defs = {at for lines, at, _ in sites if not any(
                 r[0] <= ln <= r[1] for ln in lines for r in changed.get(f, ()) if isinstance(r, tuple))}
+=======
+            unread, sites = found is None, [x for x in found or () if not (x[2] or again) or any(map(word.search, x[2]))]
+            edited = {ln for lines, _, _ in sites for ln in lines if any(
+                r[0] <= ln <= r[1] for r in changed.get(f, ()) if isinstance(r, tuple))}
+            named = named or any(runs_site(f, at, new) for at, new in {
+                (at, not edited.isdisjoint(lines)) for lines, at, names in sites if any(_names_module(n, path) for n in names)})
+            defs = {at for lines, at, _ in sites if edited.isdisjoint(lines)}
+>>>>>>> fix/tia-new-file-unseen-loader
             if not (defs or unread) or untested(f):
                 continue
             own = [s for s in spans.get(f, ()) if s.lo in defs]
@@ -6345,10 +6354,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         return any(posixpath.normpath(posixpath.join(here, rel)).split(".")[0] == target.split(".")[0]
                    for rel in re.findall(r"""["'](\.{1,2}/[^"'\s]+)["']""", text_of(f)))
 
-    def runs_site(f: str, at: int) -> bool:
+    def runs_site(f: str, at: int, edited: bool) -> bool:
         """Whether tests are known to run file `f`'s function at line `at` (0: what it does as it loads)."""
-        if test_module(f) and (at == 0 or f in changed):
-            return True  # (its tests, or a changed function's own rules)
+        if test_module(f) and (at == 0 or edited):
+            return True  # (its tests, or the changed function's own rules)
         return bool(ran_of(s for s in spans.get(f, ()) if s.lo == at) if at else live_importers(f))
 
     def ran_of(own: Iterable[Span]) -> list[Span]:
