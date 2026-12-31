@@ -2587,7 +2587,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     at_new = read(new_rev)
     selected = [t for t in sel.tests if (f := t.split("::", 1)[0]) not in touched or at_new(f) is not None]
     if docs_only:  # (those a runner's `always` or `tests` patterns name join below)
-        named = test_impact.declared_test_files(touched, test_files)[0]
+        named = test_impact.declared_test_files(new_paths if test_files else [], test_files)[0]
         sel = test_impact.Selection(tests={t: why for t, why in sel.tests.items() if t.split("::", 1)[0] in named},
                                     removed_tests=sel.removed_tests)
     lag_kept = None

@@ -98,8 +98,8 @@ _DOC_SUFFIXES = (".md", ".rst", ".adoc")
 _DOC_DIRS = ("doc", "docs")
 _DOC_NAME = re.compile(r"^(README|CHANGELOG|CHANGES|HISTORY|NEWS|CONTRIBUTING|CODE_OF_CONDUCT|SECURITY"
                        r"|SUPPORT|MAINTAINERS)([.-].*)?$", re.IGNORECASE)
-_DATA_DIRS = frozenset({"test", "tests", "testing", "testdata", "test_data", "fixtures", "__fixtures__",
-                        "data", "snapshots", "__snapshots__", "golden", "goldens", "resources", "samples"})
+_DATA_DIRS = frozenset({"test", "tests", "__tests__", "testing", "testdata", "test_data", "fixtures",
+                        "__fixtures__", "data", "snapshots", "__snapshots__", "golden", "goldens", "resources", "samples"})
 # A dependency lock or spec, wherever it is: the environment the tests run in is installed from it
 # (scikit-learn's build_tools/github/*_conda.lock, a CI job's requirements file), so a change may
 # break any test -- not only those of its folder, the rule for other non-code files.

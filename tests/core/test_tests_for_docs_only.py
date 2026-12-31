@@ -109,6 +109,16 @@ def test_but_not_those_of_a_document_the_change_deletes(project, tests):
     assert select(base, "--own-changes") == {"docs/other.rst::line:3,column:1"}
 
 
+def test_nor_those_of_one_it_only_renames(project):
+    _, commit, select = project
+    (select.root / ".auryn").mkdir()
+    (select.root / ".auryn/tests.toml").write_text('[[runner]]\nname = "py"\nkind = "pytest"\ntests = ["docs/*.rst"]\n')
+    base = commit()
+    git.Repo(select.root).git.mv("docs/usage.rst", "docs/renamed.rst")
+    git.Repo(select.root).index.commit("rename")
+    assert EXAMPLES[0] not in select(base, "--own-changes")
+
+
 def test_a_document_the_project_names_as_a_test_runs_when_it_changes(project, tmp_path):
     _, commit, select = project
     (select.root / ".auryn").mkdir()
@@ -118,6 +128,11 @@ def test_a_document_the_project_names_as_a_test_runs_when_it_changes(project, tm
     listing = tmp_path / "listed.txt"
     listing.write_text("\n".join([*EXAMPLES, "tests/test_a.py::test_child"]) + "\n")
     assert select(base, "--own-changes", "--test-list", str(listing)) == {EXAMPLES[0]}
+
+
+def test_a_document_among_the_tests_is_their_data():
+    assert test_impact.only_docs(["README.md", "docs/a.rst"])
+    assert not any(test_impact.only_docs([p]) for p in ("tests/a.md", "web/__tests__/page.md", "a/fixtures/b.md"))
 
 
 @pytest.mark.parametrize("other", ["pkg/a.py", "docs/conftest.py", "tests/data/page.md"])
