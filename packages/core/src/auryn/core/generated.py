@@ -55,10 +55,11 @@ def _in_python_string(text: str, at: int) -> bool:
     """Whether offset `at` of a Python file is inside a string that is not its docstring (a sample of a
     generated file, which makes this one no more generated). False when it can't be told."""
     pos = (text.count("\n", 0, at) + 1, at - text.rfind("\n", 0, at) - 1)
+    strings = (tokenize.STRING, tokenize.FSTRING_MIDDLE, getattr(tokenize, "TSTRING_MIDDLE", None))  # (3.14's)
     inside, docstring = False, True  # (docstring: the first statement so far is strings alone)
     try:
         for t in tokenize.generate_tokens(io.StringIO(text).readline):
-            inside = inside or t.type in (tokenize.STRING, tokenize.FSTRING_MIDDLE) and t.start < pos < t.end
+            inside = inside or t.type in strings and t.start < pos < t.end
             if docstring and (t.type == tokenize.NEWLINE or t.string == ";"):
                 if inside:
                     return False

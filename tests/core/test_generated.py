@@ -1,6 +1,8 @@
 """Generated/vendored-file detection (core.generated). High precision: banners in the head,
 known generated names, vendored dirs -- never a bare size threshold."""
 
+import sys
+
 import pytest
 
 from auryn.core.generated import detection_enabled, is_generated
@@ -120,6 +122,11 @@ def test_a_banner_in_a_python_string_is_a_sample(head):
         "concatenated", "cut-docstring", "nested-f-string", "not-python", "semicolon", "slashes"])
 def test_a_python_docstring_or_comment_banner_is_still_one(head):
     assert is_generated("pkg/bindings.py", head.encode())
+
+
+@pytest.mark.skipif(sys.version_info < (3, 14), reason="template strings are Python 3.14's")
+def test_a_banner_in_a_template_string_is_a_sample():
+    assert is_generated("pkg/samples.py", f'X = t"""\n{SAMPLE}"""\n'.encode()) is None
 
 
 def test_banner_below_license_header_is_flagged():
