@@ -10,6 +10,7 @@ import os
 import runpy
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 
@@ -268,6 +269,19 @@ def test_first_search_naming_a_graph_symbol_gets_one_nudge(indexed):
         assert nudge_hook.pre_tool_use(_event(repo, "Grep", tin), graph_provider=provider) == ""
 
 
+def test_a_search_for_a_documents_heading_is_not_nudged(indexed, graph):
+    repo, provider = indexed
+    graph.query("CREATE (:Document {id: 'd', name: 'Installation', path: 'docs/install.md'}), "
+                "(:Section {id: 's', name: 'Installation', path: 'docs/install.md'})")
+    assert nudge_hook.pre_tool_use(_event(repo, "Grep", {"pattern": "Installation"}), graph_provider=provider) == ""
+
+    graph.query("UNWIND range(1, 60) AS i CREATE (:Section {id: 's' + toString(i), name: 'refresh', path: 'docs/a.md'})")
+    graph.query("MATCH (m:Module {id: 'm'}) CREATE (m)-[:HAS_FUNCTION]->(:Function {id: 'r', name: 'refresh', "
+                "qualified_name: 'pkg.util.refresh', line_start: 12})")
+    out = nudge_hook.pre_tool_use(_event(repo, "Grep", {"pattern": "refresh"}, session="many"), graph_provider=provider)
+    assert "`refresh` is at pkg/util.py:12" in _context(out)
+
+
 def test_bash_grep_and_find_and_glob_files_are_nudged(indexed):
     repo, provider = indexed
     out = nudge_hook.pre_tool_use(
@@ -317,15 +331,21 @@ def test_only_the_first_few_searches_are_looked_up(indexed):
 
 def test_a_slow_graph_is_abandoned_within_the_budget(indexed):
     repo, provider = indexed
+    over = threading.Event()
 
     def slow(name):
-        time.sleep(3)
-        return provider(name)
+        # The abandoned lookup outlives the test: once it is over, it queries no graph, or the next
+        # test on this worker would see the query (test_delta_batched_deletes counted it, #1405).
+        over.wait(3)
+        return None if over.is_set() else provider(name)
 
     t0 = time.monotonic()
-    assert nudge_hook.pre_tool_use(
-        _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=slow, budget_s=0.3) == ""
-    assert time.monotonic() - t0 < 1.5
+    try:
+        assert nudge_hook.pre_tool_use(
+            _event(repo, "Grep", {"pattern": "sanitize_label"}), graph_provider=slow, budget_s=0.3) == ""
+        assert time.monotonic() - t0 < 1.5
+    finally:
+        over.set()
 
 
 def test_a_failing_graph_fails_open(indexed):

@@ -88,13 +88,15 @@ def test_the_base_branchs_lockfile_and_workflow_dont_run_every_test(history):
     assert own["coverage_commit_lag"]["kept"] == 0, own
 
 
-def test_the_base_branchs_unrelated_change_is_left_out(history):
-    """The base branch edited h (another file, which nothing of the change's reaches): tested there."""
+def test_the_base_branchs_unrelated_change_still_runs_its_tests(history):
+    """The base branch edited h (another file, which nothing static links to the change): test_h's
+    run at the base differs from its recording from h on, and nothing proves it can't reach g from
+    there (a dispatch table, a getattr): it runs."""
     _, run = history
     own, wide = run({"other.py": OTHER.replace("x - 1", "x - 1 + 0")}, {"lib.py": LIB.replace("x * 2", "x * 2 + 0")})
     assert "test_h" in _tests(wide), wide
-    assert _tests(own) == {"test_g"}, own
-    assert own["coverage_commit_lag"] == {"from": own["coverage_commit_lag"]["from"], "kept": 0, "left_out": 1}, own
+    assert _tests(own) == {"test_g", "test_h"} and not own["run_all"], own
+    assert own["coverage_commit_lag"] == {"from": own["coverage_commit_lag"]["from"], "kept": 1, "left_out": 0}, own
 
 
 def test_a_function_the_base_branch_made_call_the_change_runs_its_tests(history):
@@ -129,16 +131,15 @@ def test_a_test_the_base_branch_added_runs_when_the_change_renames_what_it_calls
     assert "test_g_again" in _tests(own), own
 
 
-def test_code_the_base_branch_removed_doesnt_select_the_tests_that_ran_it(history):
-    """The base branch renamed h to new code (and its test with it): the sync marks test_h as having
-    run removed code. That removal was tested where it landed; the pull request's edit to g doesn't
-    select test_h for it."""
+def test_a_test_the_base_branch_changed_runs(history):
+    """The base branch renamed h to new code, and its test with it: test_h runs, as everything the
+    base's changes select does; the pull request's edit to g selects test_g."""
     _, run = history
     own, wide = run({"other.py": "def h2(x):\n    return x - 2\n",
                      "tests/test_lib.py": TESTS.replace("from other import h", "from other import h2 as h")},
                     {"lib.py": LIB.replace("x * 2", "x * 2 + 0")})
     assert "test_h" in _tests(wide), wide
-    assert "test_h" not in _tests(own) and "test_g" in _tests(own), own
+    assert {"test_h", "test_g"} <= _tests(own) and not own["run_all"], own
 
 
 def test_a_test_the_base_branch_added_runs_when_the_change_edits_it_to_call_what_the_base_removed(history):
@@ -243,63 +244,3 @@ def test_own_changes_needs_base_and_head(history):
     root, _ = history
     res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--json", "--own-changes"])
     assert res.exit_code == 2 and "--own-changes needs --base and --head" in res.output, res.output
-
-
-def test_definitions_found_by_name_in_any_language():
-    from auryn.core import test_impact_lag as lag
-
-    ruby = ["def k", "  g(1)", "end", "", "def other", "  1", "end"]
-    assert lag._block(ruby, "k")[:2] == ["def k", "  g(1)"]
-    java = ["  public static int k(", "      int x)", "  {", "    return g(x);", "  }", "  void other() {}"]
-    assert "    return g(x);" in lag._block(java, "k")
-    assert lag._definition_name("static int g(int x) {") == "g"
-    assert lag._definition_name("func (s *S) Run(x int) {") == "Run"
-    assert lag._definition_name("    y += g(1)") is None
-    assert lag.removed_definitions("--- a/x.c\n+++ b/x.c\n@@ -1 +1 @@\n-int g(int x) {\n+int g2(int x) {\n") == {"g"}
-
-
-SHAPES = ("from calc.ops import scale\n\n\n"
-          "class A:\n    def run(self):\n        return scale(1)\n\n\n"
-          "class B:\n    def run(self):\n        return 2\n\n\n"
-          "class C:\n    def run(self):\n        return 3\n\n\n"
-          "def make(name):\n    return globals()[name.upper()]()\n")
-
-
-@pytest.mark.parametrize("by_commit", [True, False])
-def test_a_test_the_base_branch_added_runs_when_it_reaches_the_change_through_a_factory(graph, tmp_path, monkeypatch,
-                                                                                         by_commit):
-    """The POC audit's case (PR #5 of the scratch repo): the base branch added test_a, which reaches
-    scale only through a `getattr`-style factory and a method name (`run`) three classes share. No
-    CALLS edge and no unique name ties it to the change, and it has no recorded coverage: it never ran
-    against anything. A test new since the recording runs, unless it provably can't reach the change."""
-    root = tmp_path / "proj"
-    repo = git.Repo.init(str(root), initial_branch="main")
-    covered = _commit(repo, root, {"calc/__init__.py": "", "calc/ops.py": "def scale(x):\n    return x * 2\n",
-                                   "calc/shapes.py": SHAPES, "tests/__init__.py": "",
-                                   "tests/test_b.py": ("from calc.shapes import make\n\n\n"
-                                                       "def test_b():\n    assert make('b').run() == 2\n"),
-                                   "tests/test_ops.py": ("from calc.ops import scale\n\n\n"
-                                                         "def test_scale():\n    assert scale(1) == 2\n")},
-                      "recorded")
-    ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
-    coverage = {"tests/test_b.py::test_b": {"calc/shapes.py": {11, 20}, "tests/test_b.py": {5}},
-                "tests/test_ops.py::test_scale": {"calc/ops.py": {2}, "tests/test_ops.py": {5}}}
-    test_impact.mark_tests(graph, list(coverage), str(root))
-    test_impact.ingest_coverage(graph, coverage, complete=True)
-    test_impact.set_coverage_commit(graph, covered)
-    monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
-    base = _commit(repo, root, {"tests/test_a.py": ("from calc.shapes import make\n\n\n"
-                                                    "def test_a():\n    assert make('a').run() == 2\n")}, "test_a")
-    repo.git.checkout("-b", "pr")
-    head = _commit(repo, root, {"calc/ops.py": "def scale(x):\n    return x * 3\n"}, "the pull request")
-    if by_commit:
-        ingest.ingest_repository(GraphWriter(graph), str(root), ref=head, project_name="proj", deep="off",
-                                 embed="off")
-    else:
-        ingest.ingest_directory(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off")
-    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json",
-                                       "--own-changes"])
-    assert res.exit_code == 0, (res.output, repr(res.exception))
-    own = json.JSONDecoder().raw_decode(res.stdout[res.stdout.index("{"):])[0]
-    assert _tests(own) == {"test_scale", "test_a"}, own
-    assert own["coverage_commit_lag"]["left_out"] == 0, own

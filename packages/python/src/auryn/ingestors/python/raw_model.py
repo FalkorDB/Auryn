@@ -100,6 +100,8 @@ class RawFunction:
     source: str = ""  # the def's source text (shared `source` property, as C/C#/PL-SQL store it)
     doc: str = ""  # shared `doc` property: leading `#` comment block above the def, cleaned
     nested: list["RawFunction"] = field(default_factory=list)  # defs declared inside this def's body
+    # a call may answer from a cache instead of running it: see file_parser._mark_memoized
+    memoized: bool = False
 
 
 @dataclass
@@ -132,4 +134,8 @@ class RawModule:
     # from `imports` (which drives call resolution) -- used only to publish linkage aliases so a
     # consumer's `from pkg import Z` placeholder can link to Z's real definition (cross-repo).
     reexports: list[RawImport] = field(default_factory=list)
+    # The code the module runs at import outside its imports, defs and classes (settings dicts,
+    # `app = Celery()`, `send = app.task(fn)`, script statements), for the hooks that read stored source
+    # (a Module/Package has no `source`). None when there is none. See file_parser._toplevel_source.
+    toplevel_source: str | None = None
     parse_ok: bool = True  # False if the file failed to parse (SyntaxError) -- see file_parser

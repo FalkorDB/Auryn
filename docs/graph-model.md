@@ -74,7 +74,7 @@ without re-reading the file.
 | Edge | From → To | Notes |
 |---|---|---|
 | `HAS_*` | container → contained | Structural backbone: `HAS_PACKAGE`, `HAS_TYPE`, `HAS_METHOD`, `HAS_PARAMETER`, `HAS_FIELD`, … |
-| `DEFINED_IN` | type → `File` | Provenance of where a type is declared. |
+| `DEFINED_IN` | type → `File` | Provenance of where a type is declared (also a PHP or Kotlin function, a Julia method). |
 | `COVERS` | test callable or test class → callable | A test ran this function (from `auryn coverage ingest`); a runner that measures coverage per class (one fixture per class) records it from the `Class`. The test's node carries `is_test` and `test_ids` (its runner ids). Survives resyncs; follows renames and moves. |
 | **`CALLS`** | callable → callable | **Always carries a `resolution` property** (see below), and `lines`: the sorted 1-based lines of its call sites (at most 20; missing when they aren't known: the caller's id is defined in more than one file, or the parser records no positions, e.g. the PL/SQL accelerator). Module-scope code with no enclosing callable (Python top-level statements, TS/JS top-level statements and test callbacks) calls from its `Module`. A TS/JS JSX element is a call of its component. |
 | **`EXTENDS`** | class→class, interface→interface | Inheritance. |
@@ -82,6 +82,7 @@ without re-reading the file.
 | **`DEPENDS_ON`** | member → type | A type reference (parameter/return/field type, construction site). |
 | `READS` / `WRITES` | code → `Table` | Data access (`WRITES` carries an `operation`: `INSERT`/`UPDATE`/`DELETE`). |
 | `REFERENCES` | column → column | Foreign keys. |
+| `LINKS_TO` | doc → doc or code | What a doc section links to or names (see "Documentation"). Never followed by call queries. |
 
 ### Git provenance labels (opt-in)
 
@@ -315,4 +316,29 @@ CALL db.labels()               // every node label present
 CALL db.relationshipTypes()    // every edge type present
 MATCH (n) RETURN labels(n)[0] AS label, count(*) ORDER BY count(*) DESC
 ```
-</content>
+
+### Documentation (Markdown)
+
+The docs layer ([ADR 0009](adr/0009-documentation-layer.md)): the `docs` ingestor built into `auryn-core`
+reads each doc file, and the `docs` stitch links what it names to the code.
+
+```
+(Project)-[:HAS_DOCUMENT]->(Document)-[:HAS_SECTION]->(Section)-[:HAS_SECTION]->(Section)
+(Document|Section)-[:LINKS_TO]->(Document|Section)      # a relative link to another doc or heading
+(Document|Section)-[:LINKS_TO]->(code)                   # what the text names (provenance: docs-stitch)
+(Document|Section)-[:LINKS_TO]->(CodeRef)                # a name the code does not define: a placeholder
+```
+
+`code` is a File, a named type, a callable, a member (`Field`, `Property`, `EnumMember`, `Const`), a
+module or package, or a C/C++ `Macro`. A Section keeps its text in `doc`. The docs `Project` keeps the
+`AURYN_DOC_COPIES` mode it read the docs with (`doc_copies`: `skip` or `keep`). Each `LINKS_TO` says how
+its target was written (`via`: `link`, `code_span`, `import`) and how it matched (`resolution`: `declared`
+for a link between docs; into code `path`, `line`, `name`, `variable`, `import`, or `several` with the
+number of `candidates`; `placeholder` on an edge to a `CodeRef`). The `docs` stitch owns the edges into
+code and placeholders (`provenance: docs-stitch`); the ingestor owns the links between docs.
+A `CodeRef` (`extern://doc/<project>/<name>`, `resolved: false`, `reason: not_found`) is a name the docs
+write as code that the code does not define: a possible stale doc. It links by itself when the code
+appears. These link to nothing and leave no node; the stitch log counts them: a name held back by default (a
+bare name or one several symbols share, which link only with `AURYN_DOC_LINKS=all`, set for every sync), a
+constant written with its Python module, a JS/TS import of anything but what its module defines and exports in
+one statement, a library's name, and a name more than 20 symbols share.

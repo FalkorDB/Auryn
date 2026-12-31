@@ -15,6 +15,9 @@ dependencies = [
     # errors reach the agent as ToolError (mcp/server.py), which mcp passes through.
     "mcp>=2.2",
     "tomli-w>=1.0",  # write ~/.auryn/config.toml (install manifest); reads use stdlib tomllib
+    # The docs ingestor's Markdown parser: pulldown-cmark, the CommonMark engine rustdoc uses. Young
+    # binding: pin the minor.
+    "pyromark>=0.10.9,<0.11",
     # `coverage collect --save/--merge` (#1232): a shard's coverage is a coverage.py data file, and
     # shards combine with coverage.py's own API. Imported lazily, only there
     "coverage>=7.4",
@@ -110,6 +113,12 @@ all = [
 
 [project.scripts]
 auryn = "auryn.cli:cli"
+
+[project.entry-points."auryn.languages"]
+docs = "auryn.ingestors.docs.plugin"
+
+[project.entry-points."auryn.enrichments"]
+docs = "auryn.ingestors.docs.enrichment"
 
 [build-system]
 requires = ["hatchling"]

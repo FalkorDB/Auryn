@@ -61,12 +61,13 @@ DEFAULT_QUERY_TIMEOUT_MS = 15000
 # request/response seam) so blast radius and reachability span repos and languages
 # in one traversal instead of dying at the first HTTP boundary. The GraphQL seam writes it too
 # (`via: "graphql"`), and the message-bus stitch writes it across a topic (publisher -> subscriber,
-# `via: "message-bus"`): the next step of the same flow, so the reachability walks follow it. A
-# publisher does not wait on or depend on its subscribers, though, so a dependency walk leaves the
-# ASYNC_VIA hops out (see impact.impact_of_diff).
+# `via: "message-bus"`, or `via: "celery"` from a task's sender to the task): the next step of the same
+# flow, so the reachability walks follow it. A publisher does not wait on or depend on its subscribers,
+# though, so a dependency walk leaves the ASYNC_VIA hops out (see impact.impact_of_diff).
 DEFAULT_IMPACT_EDGE_TYPES = ("CALLS", "INVOKES", "DEPENDS_ON", "READS", "WRITES", "REFERENCES")
 DEFAULT_CLOSURE_CALL_EDGE_TYPES = ("CALLS", "INVOKES")
-ASYNC_VIA = ("message-bus",)  # INVOKES `via` values that are not a dependency (fire-and-forget)
+ASYNC_VIA = ("message-bus", "celery")  # INVOKES `via` values that are not a dependency (fire-and-forget)
+# (a Celery `.apply()` runs the task in-process: its `via: "celery-eager"` is a dependency, so not here)
 DEFAULT_CLOSURE_DATA_EDGE_TYPES = ("READS", "WRITES")
 
 _SAFE_REL_TYPE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -543,20 +544,30 @@ def locate_matches(
     answer hides), a second try leaves `_` and `-` out of both sides (loose_name) and its answer
     stands: `search_and_geocode_tool` finds `SearchAndGeocodeTool`, and `search_and_geocode` finds
     a class `SearchAndGeocode` past a hidden test `test_search_and_geocode`. A name with a match to
-    show is answered as typed, so the second read is paid only by an answer that would be empty."""
+    show is answered as typed, so the second read is paid only by an answer that would be empty -- or
+    that holds only documents and sections: a heading `search_and_geocode` never hides the class."""
 
     def read(loose: bool) -> Callable[[tuple | None, int], list[tuple[Node, tuple]]]:
-        return lambda after, size: name_search(graph, q, label, size, after, loose=loose)
+        # A docs placeholder (`CodeRef`) is not code: listed only when asked for by its label.
+        return lambda after, size: name_search(
+            graph, q, label, size, after, loose=loose, placeholders=label == "CodeRef")
 
-    size = locate_candidates(limit)
-    found = read_past_tests(read(False), classify, limit, size, include_tests=include_tests)
-    kept, _hidden, capped = found
+    def answer(loose: bool) -> tuple[tuple[list[Any], int, bool], bool]:
+        """The kept items, and whether one is what was asked for: code, or a document asked for by its label."""
+        kept, hidden, capped = read_past_tests(
+            read(loose), lambda nodes: [((item, n), test) for n, (item, test) in zip(nodes, classify(nodes))],
+            limit, locate_candidates(limit), include_tests=include_tests)
+        wanted = any(label in DOC_LABELS or not set(DOC_LABELS) & set(n.labels) for _item, n in kept)
+        return ([item for item, _n in kept], hidden, capped), wanted
+
+    found, wanted = answer(False)
     # A `q` of only `_` and `-` would match every name; an owned `q` whose last part is only `_` and
     # `-` (`Store.__`) would match every member of its owner.
     bare = owned_name(q)
-    if kept or capped or not loose_name(q) or (bare is not None and not loose_name(bare)):
+    if wanted or found[2] or not loose_name(q) or (bare is not None and not loose_name(bare)):
         return found
-    return read_past_tests(read(True), classify, limit, size, include_tests=include_tests)
+    again, wanted = answer(True)
+    return again if wanted or not found[0] else found
 
 
 def locate_nodes(
@@ -568,8 +579,10 @@ def locate_nodes(
     (serialize_node_compact) with `file_path` filled from the defining module when the node lacks
     it. search_nodes itself keeps its lean shape for the web viewer. `include_tests=False` drops
     test symbols (is_test, on each node's full path and name -- before the reply trims them) before
-    the limit applies, reading past them as the text answer does (read_past_tests). Returns the
-    nodes and whether the read cap stopped the search with nothing kept."""
+    the limit applies, reading past them as the text answer does (read_past_tests). A docs placeholder
+    (`CodeRef`, a name a document writes that links to no one symbol) is not code: it shows only when
+    asked for by its label. Returns the nodes and whether the read cap stopped the search with nothing
+    kept."""
 
     def read(cursor: tuple | None, size: int) -> list[tuple[Node, tuple]]:
         # No name: the first read is unordered, so its LIMIT stops the scan early. An unordered LIMIT is an
@@ -580,6 +593,7 @@ def locate_nodes(
             f"""
             MATCH (n)
             WHERE ($label IS NULL OR $label IN labels(n))
+              AND ($label = 'CodeRef' OR NOT n:CodeRef)
               AND ($q IS NULL OR (n.name IS NOT NULL AND toLower(n.name) CONTAINS toLower($q)))
               {page}
             RETURN n
@@ -2200,12 +2214,15 @@ def detect_communities(graph: Graph, ids: Sequence[str] | None = None) -> dict:
 # Attribute / Module of the same name resolves to the callable.
 CALLABLE_LABELS = ("Function", "Method", "Procedure", "Constructor", "Trigger", "Theorem")  # Theorem: Lean
 # Labels never offered as a symbol match: a parameter called `label` is not what "who calls label"
-# means.
-_UNRESOLVABLE_LABELS = ("Parameter",)
+# means, and a docs placeholder (`CodeRef`) is a name no code defines.
+_UNRESOLVABLE_LABELS = ("Parameter", "CodeRef")
 # The same exclusion as a Cypher predicate, so a name tier drops these labels BEFORE `LIMIT` rather
 # than after -- else 50 Parameters named `config` can starve the row budget and hide a `config`
 # Function beyond it (#889 review). `first_semantic_label(n.labels) == "Parameter"` iff `n:Parameter`.
 _LABEL_EXCLUSION = " AND ".join(f"NOT n:{lbl}" for lbl in _UNRESOLVABLE_LABELS)
+# The docs layer's nodes, named after a file or a heading (ingestors/docs/schema.py). A heading is often a
+# symbol's own name ("### Ledger.post"), so every name lookup takes code first.
+DOC_LABELS = ("Document", "Section")
 _FILE_PROPS = ("file_path", "path", "file", "source_file")
 _LINE_PROPS = ("line_start", "start_line", "line", "lineno")
 
@@ -2279,10 +2296,10 @@ def name_match(q: str, props: dict) -> int:
 
 
 def locate_rank(q: str, props: dict, label: str | None, path: str | None) -> tuple:
-    """`locate`'s order, shared by its text and JSON answers: real definitions before external
-    placeholders and Parameter/Attribute nodes, then an exact name, a prefix, a substring
-    (name_match); then callables/types before modules before the rest; then by file and line."""
-    return (is_external(props), label in ("Parameter", "Attribute"),
+    """`locate`'s order, shared by its text and JSON answers: code before documents and sections, real
+    definitions before external placeholders and Parameter/Attribute nodes, then an exact name, a prefix,
+    a substring (name_match); then callables/types before modules before the rest; then by file and line."""
+    return (label in DOC_LABELS, is_external(props), label in ("Parameter", "Attribute"),
             name_match(q, props),
             _LOCATE_LABEL_RANK.get(label, 1 if label in ("Module", "Package") else 2),
             path or "~", node_line(props) or 0)
@@ -2372,11 +2389,12 @@ def lookup_truncated(total: int) -> bool:
     return total >= SYMBOL_LOOKUP_LIMIT
 
 
-def _symbol_rows(graph: Graph, where: str, params: dict, limit: int = SYMBOL_LOOKUP_LIMIT) -> list[Node]:
+def _symbol_rows(graph: Graph, where: str, params: dict, limit: int = SYMBOL_LOOKUP_LIMIT,
+                 label: str = "Entity", order: str = "") -> list[Node]:
     return [
         row[0]
         for row in graph.ro_query(
-            f"MATCH (n:Entity) WHERE {where} RETURN n LIMIT $limit",
+            f"MATCH (n:{label}) WHERE {where} RETURN n {order} LIMIT $limit",
             {**params, "limit": limit},
             timeout=DEFAULT_QUERY_TIMEOUT_MS,
         ).result_set
@@ -2387,7 +2405,9 @@ def find_symbol(graph: Graph, ref: str, limit: int = SYMBOL_LOOKUP_LIMIT) -> lis
     """Nodes a caller-supplied reference names, best tier first: an exact `id`, else an exact
     `qualified_name`, else an exact `name`, else a qualified name ending in `.ref`/`:ref`/`::ref`
     (so "GraphRAG.completion" finds `graphrag_sdk.api.main.GraphRAG.completion`), else a
-    case-insensitive name. Returns the first non-empty tier (callers rank within it)."""
+    case-insensitive name. Returns the first non-empty tier (callers rank within it). A document or a
+    section answers only a name nothing else has in any tier ("### Ledger.post" never hides the method):
+    by its qualified name (`docs/setup.md#install`), else its name, else its name in another case."""
     ref = (ref or "").strip().strip("`")
     if not ref:
         return []
@@ -2407,12 +2427,16 @@ def find_symbol(graph: Graph, ref: str, limit: int = SYMBOL_LOOKUP_LIMIT) -> lis
          {"dot": "." + ref, "colon": ":" + ref}),
         ("toLower(n.name) = toLower($ref)", {"ref": ref}),
     ]
+    exclusion = " AND ".join([_LABEL_EXCLUSION, *(f"NOT n:{label}" for label in DOC_LABELS)])
     for where, params in tiers:
-        clause = f"({where}) AND {_LABEL_EXCLUSION}" if _LABEL_EXCLUSION else where
-        rows = _symbol_rows(graph, clause, params, limit)
+        rows = _symbol_rows(graph, f"({where}) AND {exclusion}", params, limit)
         if rows:
             return rows
-    return []
+    docs = [n for label in DOC_LABELS for n in _symbol_rows(
+        graph, "n.qualified_name = $ref OR toLower(n.name) = toLower($ref)", {"ref": ref}, limit, label,
+        order="ORDER BY CASE WHEN n.qualified_name = $ref THEN 0 WHEN n.name = $ref THEN 1 ELSE 2 END")]
+    return ([n for n in docs if n.properties.get("qualified_name") == ref]
+            or [n for n in docs if n.properties.get("name") == ref] or docs)[:limit]
 
 
 def symbols_named(graph: Graph, refs: Sequence[tuple[str, str]]) -> dict[str, set[str]]:
@@ -2420,10 +2444,11 @@ def symbols_named(graph: Graph, refs: Sequence[tuple[str, str]]) -> dict[str, se
     find for the reference, external placeholders left out as resolve_hits does -- unless the lookup
     would be cut at its row cap, which no narrowing makes unique (lookup_truncated). None for a reference
     that doesn't end in the name (a Go root package `main`, qualified `demo`): `qualified_name` has no
-    index to find the others by."""
+    index to find the others by. Nor a document or a section: find_symbol takes code of that name, in any
+    case, before it."""
     names = sorted({name for name, _ref in refs if name})
     # `name` is indexed per kind, not on the shared label: a seek per kind instead of one full scan
-    kinds = [k for k in node_kinds(graph) if k not in _UNRESOLVABLE_LABELS] if names else []
+    kinds = [k for k in node_kinds(graph) if k not in (*_UNRESOLVABLE_LABELS, *DOC_LABELS)] if names else []
     rows = graph.ro_query(
         " UNION ALL ".join(
             f"MATCH (n:`{kind}`) WHERE n.name IN $names "
@@ -2543,13 +2568,15 @@ _LOOSE_NAME = "replace(replace({}, '_', ''), '-', '')"
 
 def name_search(
     graph: Graph, q: str, label: str | None = None, limit: int = 200, after: tuple | None = None,
-    *, loose: bool = False,
+    *, loose: bool = False, placeholders: bool = True,
 ) -> list[tuple[Node, tuple]]:
-    """search_nodes' substring match for compact ranking: (node, key) rows, exact names first, then
-    by id; `key` is (0 for an exact name else 1, id), and `after` (a key) reads the next page.
+    """search_nodes' substring match for compact ranking: (node, key) rows, code before documents and
+    sections (a page of headings must not use up the read), exact names first, then by id; `key` is
+    (that rank, id), and `after` (a key) reads the next page.
     A `q` with an owner in front (`Store::commit`) also matches a qualified name holding it, on a node
     whose own name holds the last part -- so `pkg.util` doesn't list everything in that module.
-    `loose` compares every name and `q` in loose_name form instead (locate_matches' second try)."""
+    `loose` compares every name and `q` in loose_name form instead (locate_matches' second try).
+    `placeholders=False` leaves out the docs layer's `CodeRef` placeholders (locate_matches)."""
 
     def low(expr: str) -> str:
         return _LOOSE_NAME.format(f"toLower({expr})") if loose else f"toLower({expr})"
@@ -2561,22 +2588,22 @@ def name_search(
         matches = f"({matches} OR ({name} CONTAINS {low('$bare')} AND {qualified} CONTAINS {q_}))"
         dot, colon = low("'.' + $q"), low("':' + $q")
         exact = f"({exact} OR {qualified} = {q_} OR {qualified} ENDS WITH {dot} OR {qualified} ENDS WITH {colon})"
-    page = "" if after is None else (
-        f"AND (CASE WHEN {exact} THEN 0 ELSE 1 END > $rank"
-        f" OR (CASE WHEN {exact} THEN 0 ELSE 1 END = $rank AND id(n) > $after))"
-    )
+    docs = " OR ".join(f"'{lbl}' IN labels(n)" for lbl in DOC_LABELS)
+    rank = f"(CASE WHEN {docs} THEN 2 ELSE 0 END) + (CASE WHEN {exact} THEN 0 ELSE 1 END)"
+    page = "" if after is None else f"AND ({rank} > $rank OR ({rank} = $rank AND id(n) > $after))"
     rows = graph.ro_query(
         f"""
         MATCH (n:Entity)
         WHERE ($label IS NULL OR $label IN labels(n))
+          {"" if placeholders else "AND NOT n:CodeRef"}
           AND n.name IS NOT NULL AND {matches}
           {page}
-        RETURN n, {exact} AS exact
-        ORDER BY exact DESC, id(n)
+        RETURN n, {rank} AS rank
+        ORDER BY rank, id(n)
         LIMIT $limit
         """,
         {"label": label, "q": q, "bare": bare, "limit": limit,
          "rank": after[0] if after else None, "after": after[1] if after else None},
         timeout=DEFAULT_QUERY_TIMEOUT_MS,
     ).result_set
-    return [(node, (0 if exact else 1, node.id)) for node, exact in rows]
+    return [(node, (rank, node.id)) for node, rank in rows]

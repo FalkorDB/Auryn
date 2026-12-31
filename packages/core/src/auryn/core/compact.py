@@ -86,6 +86,8 @@ class Hit:
 
     @property
     def qualified(self) -> str:
+        if self.label == "CodeRef":  # a docs placeholder answers no lookup by name: its id is what to pass on
+            return self.id
         return str(self.props.get("qualified_name") or self.props.get("name") or self.id)
 
     def short(self) -> str:
@@ -204,8 +206,9 @@ def center_line(hit: Hit) -> str:
 
 
 def resolve_hits(graph, ref: str, *, prefer_callable: bool = True) -> tuple[list[Hit], int]:
-    """The symbols an id OR a name refers to, narrowed by preferring callables, then project
-    code, then non-test code. Returns (pool, total matches before narrowing). Raises SymbolNotFound
+    """The symbols an id OR a name refers to, narrowed by preferring callables, then code over a doc
+    section named by its heading ("## Ledger" next to `class Ledger`), then project code, then
+    non-test code. Returns (pool, total matches before narrowing). Raises SymbolNotFound
     when nothing matches. A `total` at the lookup cap means the rows may be truncated (see
     gq.lookup_truncated), so callers must not read a pool of one as the only candidate."""
     nodes = gq.find_symbol(graph, ref)
@@ -217,6 +220,7 @@ def resolve_hits(graph, ref: str, *, prefer_callable: bool = True) -> tuple[list
     pool = hits
     for keep in (
         (lambda h: h.label in gq.CALLABLE_LABELS) if prefer_callable else None,
+        lambda h: h.label not in gq.DOC_LABELS,
         lambda h: not h.external,
         lambda h: not h.test,
     ):
@@ -638,14 +642,18 @@ def trace(graph, ref: str, max_depth: int | None = None, limit: int = gq.DEFAULT
 def _show_ids(graph, hits: list[Hit], kind: str | None) -> None:
     """Mark the hits whose printed name, passed back to a tool, would not pick them alone, so their line
     adds the id: the graph has others of that name, or the line cuts it short. No name leads to a
-    Parameter, and its id repeats the whole signature: only a search for parameters shows those."""
-    printed = {h.id: h.short() for h in hits if h.label != "Parameter"}
+    Parameter, and its id repeats the whole signature: only a search for parameters shows those. A document
+    or a section always shows its id: code of its name, in any case, answers first (find_symbol)."""
+    printed = {h.id: h.short() for h in hits if h.label not in ("Parameter", *gq.DOC_LABELS)}
     picked = gq.symbols_named(graph, [(str(h.props.get("name") or ""), printed[h.id]) for h in hits if h.id in printed])
     for h in hits:
         if h.label == "Parameter":
             h.show_id = kind == "Parameter"
+        elif h.label in gq.DOC_LABELS:
+            h.show_id = True
         else:
-            h.show_id = picked[printed[h.id]] != {h.id} or printed[h.id] not in h.display()
+            picks = printed[h.id] == h.id or picked[printed[h.id]] == {h.id}  # a docs placeholder prints its id
+            h.show_id = not picks or printed[h.id] not in h.display()
 
 
 def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, include_tests: bool = False,

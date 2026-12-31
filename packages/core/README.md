@@ -13,6 +13,8 @@ pip install "auryn-core[python,http]"       # the core with only the plugins you
 
 Plugins are named after their packages without `auryn-`; see [What it can read](https://github.com/FalkorDB/Auryn#what-it-can-read).
 
+Markdown ingestion is built into the core.
+
 ## License
 
 MIT. See the [LICENSE](https://github.com/FalkorDB/Auryn/blob/main/packages/core/LICENSE).

@@ -74,7 +74,8 @@ EDGE_SCHEMAS = [
     EdgeSchema(rel_type="IMPORTS"),
     # Deliberately NOT emitted:
     #   DECORATED_BY -- decorators ride as a `decorators` string list on the node; the
-    #   edge form is what a later framework-enrichment pass (Django/FastAPI/Celery) adds.
+    #   edge form is what a later framework-enrichment pass (Django/FastAPI) adds. Celery tasks are
+    #   linked by the message-bus stitch (auryn-events) through Topic, from these same decorators.
 ]
 
 # Every label that can be an EXTENDS/IMPLEMENTS/HAS_TYPE/HAS_NESTED_TYPE endpoint --

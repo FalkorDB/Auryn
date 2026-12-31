@@ -12,6 +12,7 @@ its budgeted neighbourhood (callers + callees), which answers most "what is X" q
 
 from __future__ import annotations
 
+import itertools
 import re
 
 from auryn.core import compact as cx
@@ -127,9 +128,11 @@ def _candidates(query: str) -> list[str]:
 # Words that exclude a place or offer several ("excluding nova", "not in nova", "oslo.utils or
 # nova"): a place named right after one of them, past only place/article words, must not narrow
 # an ambiguous subject to one symbol.
-_NO_NARROWING = re.compile(r"\b(?:not|no|excluding|exclude|except|outside|besides|without|ignoring|ignore|skip"
-                           r"|skipping|apart from|other than|instead of|rather than|and|or|vs|versus|nor)"
-                           r"(?:\W+(?:in|under|inside|within|from|of|the|a|an|any|anything))*\W*$", re.I)
+_EXCLUDING = (r"not|no|excluding|exclude|except|outside|besides|without|ignoring|ignore|skip|skipping|apart from"
+              r"|other than|instead of|rather than|nor")
+_BEFORE_NAME = r"(?:\W+(?:in|under|inside|within|from|of|the|a|an|any|anything))*\W*$"
+_NO_NARROWING = re.compile(rf"\b(?:{_EXCLUDING}|and|or|vs|versus){_BEFORE_NAME}", re.I)
+_EXCLUDED = re.compile(rf"\b(?:{_EXCLUDING}){_BEFORE_NAME}", re.I)
 # A plain word qualifies only where the question says it is a place: "in images", "(fileutils)".
 # ("from" is left out: "who calls X from nova" asks for callers *in* nova.)
 _PLACE_CUE = r"\b(?:in|under|inside|within)\s+"
@@ -175,12 +178,13 @@ def _is_strong(c: str, query: str) -> bool:
             or (c[:1].isupper() and c.lower() not in _GRAMMAR and c.lower() not in _DOMAIN))
 
 
-def _negated(q: str, query: str) -> bool:
-    """True when `q` comes right after an excluding or alternative word (within three words)."""
+def _negated(q: str, query: str, words: re.Pattern = _NO_NARROWING) -> bool:
+    """True when `q` comes right after an excluding or alternative word (within three words); with
+    `_EXCLUDED`, only an excluding one."""
     query = _without_ids(query)
     for m in re.finditer(r"(?<![\w.])" + re.escape(q) + r"(?![\w.])", query):
         before = " ".join(re.findall(r"[\w']+", query[: m.start()])[-3:])
-        if _NO_NARROWING.search(before):
+        if words.search(before):
             return True
     return False
 
@@ -279,11 +283,22 @@ def _resolve_first(graph, cands: list[str], n: int = 1, *, prefer_callable: bool
 
     found: list[tuple[cx.Hit, str]] = []
     ambiguous = None
-    for c in cands:
+    later: list[str] = []
+    for c in itertools.chain(cands, later):
+        if c in later and ambiguous:
+            break  # the code the question names is several symbols: say so, don't answer about a heading
         r = lookup(c)
         if r is None:
             continue
         pool, total = r
+        # A word that only names a heading ("## Installation") waits until the names of code had their turn,
+        # and a name the question excludes waits behind it. A section's id or full name (`a.md#install`),
+        # written out, is no such word.
+        docs = all(h.label in gq.DOC_LABELS for h in pool)
+        written_out = "://" in c or (docs and any(h.props.get("qualified_name") == c for h in pool))
+        if c not in later and not written_out and (docs or (later and _negated(c, query, _EXCLUDED))):
+            later.append(c)
+            continue
         # A lookup that filled its row cap may have left a same-named symbol out: then neither
         # one match for the place, nor the one callable among the rows returned, is the only one.
         capped = gq.lookup_truncated(total)

@@ -377,51 +377,50 @@ def test_process_request_replays_with_the_carried_embed_mode(monkeypatch, tmp_pa
 
 
 @pytest.mark.parametrize("daemon_value", [None, "0"])
-def test_process_request_replays_with_the_carried_dep_setting(monkeypatch, tmp_path, daemon_value):
+@pytest.mark.parametrize("env", ["AURYN_INGEST_DEPS", "AURYN_DOC_COPIES", "AURYN_DOC_LINKS"])
+def test_process_request_replays_with_the_carried_settings(monkeypatch, tmp_path, env, daemon_value):
     # `auryn ingest --include-deps` sets AURYN_INGEST_DEPS=1 in the producer. A daemon started earlier
     # without it (or with the opposite setting) must still replay THIS request with deps on, then put its
-    # own value back so the next request isn't affected.
-    from auryn.core import dep_policy
-
+    # own value back so the next request isn't affected. The same goes for the docs layer's settings.
     seen = {}
 
     def _fake_ingest(writer, path, **kw):
-        seen["deps"] = os.environ.get(dep_policy.ENV)
+        seen["value"] = os.environ.get(env)
         return _Report(languages=[_Lang("inline")])
 
     monkeypatch.setattr(ingest_mod, "ingest_directory", _fake_ingest)
-    monkeypatch.setenv(dep_policy.ENV, "1")
-    daemon.request_deepen("g-deps", str(tmp_path), "proj")      # the producer's env has deps on
+    monkeypatch.setenv(env, "1")
+    daemon.request_deepen("g-env", str(tmp_path), "proj")       # the producer's env has the setting
     if daemon_value is None:
-        monkeypatch.delenv(dep_policy.ENV)                      # the daemon's env lacks it...
+        monkeypatch.delenv(env)                                 # the daemon's env lacks it...
     else:
-        monkeypatch.setenv(dep_policy.ENV, daemon_value)        # ...or has the other setting
+        monkeypatch.setenv(env, daemon_value)                   # ...or has the other setting
 
-    daemon._process_request(daemon._request_path("g-deps", "proj"), client=_FakeClient(), attempts={})
-    assert seen["deps"] == "1"
-    assert os.environ.get(dep_policy.ENV) == daemon_value       # the daemon's own value is restored
+    daemon._process_request(daemon._request_path("g-env", "proj"), client=_FakeClient(), attempts={})
+    assert seen["value"] == "1"
+    assert os.environ.get(env) == daemon_value                  # the daemon's own value is restored
 
 
 @pytest.mark.parametrize("daemon_value", ["1", "0"])
-def test_process_request_without_a_carried_dep_setting_drops_the_daemons_own(monkeypatch, tmp_path, daemon_value):
+@pytest.mark.parametrize("env", ["AURYN_INGEST_DEPS", "AURYN_DOC_COPIES", "AURYN_DOC_LINKS"])
+def test_process_request_without_a_carried_setting_drops_the_daemons_own(monkeypatch, tmp_path, env, daemon_value):
     # The daemon inherits the env of the ingest that spawned it. A daemon spawned by an `--include-deps`
     # ingest (AURYN_INGEST_DEPS=1) must not replay a LATER plain ingest -- which set no override, so the
     # config default applies -- with deps on; and its own value is back afterwards.
-    from auryn.core import dep_policy
-
     seen = {}
 
     def _fake_ingest(writer, path, **kw):
-        seen["deps"] = os.environ.get(dep_policy.ENV, "unset")
+        seen["value"] = os.environ.get(env, "unset")
         return _Report(languages=[_Lang("inline")])
 
     monkeypatch.setattr(ingest_mod, "ingest_directory", _fake_ingest)
-    daemon.request_deepen("g-deps", str(tmp_path), "proj")      # the producer set no override
-    monkeypatch.setenv(dep_policy.ENV, daemon_value)            # ...the daemon's env has one
+    monkeypatch.delenv(env, raising=False)
+    daemon.request_deepen("g-env", str(tmp_path), "proj")       # the producer set no override
+    monkeypatch.setenv(env, daemon_value)                       # ...the daemon's env has one
 
-    daemon._process_request(daemon._request_path("g-deps", "proj"), client=_FakeClient(), attempts={})
-    assert seen["deps"] == "unset"
-    assert os.environ.get(dep_policy.ENV) == daemon_value
+    daemon._process_request(daemon._request_path("g-env", "proj"), client=_FakeClient(), attempts={})
+    assert seen["value"] == "unset"
+    assert os.environ.get(env) == daemon_value
 
 
 def test_stop_deepen_daemon_leaves_the_pidfile_of_a_replacement_daemon(monkeypatch):

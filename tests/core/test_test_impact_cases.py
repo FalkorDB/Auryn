@@ -725,6 +725,20 @@ def test_the_removed_test_filter_drops_only_what_the_tree_plainly_lacks(tmp_path
         "tests/test_built.py": "import builtins\n\n\nclass TestLive:\n    pass\n\n\n"
                                "builtins.setattr(TestLive, 'test_x', lambda self: None)\n",
         "src/test/java/FooTest.java": "class FooTest {}\n",
+        # code held as data (a string, a comment) binds nothing: its removed test is gone
+        "tests/test_data.py": 'SRC = "def make(n):\\n    return globals()[n]()"\n# setattr(x, "test_old", f)\n\n\n'
+                              "def test_new():\n    assert SRC\n",
+        # a form feed inside a string is no line break to the tokenizer: the code after it still counts
+        # code reaching a name by a string: its strings count ("__dict__", "globals()")
+        "tests/test_by_str.py": 'import sys\n\ngetattr(sys.modules[__name__], "__dict__")["test_live"] = lambda: None\n',
+        "tests/test_eval.py": 'eval("globals()")["test_live"] = lambda: None\n',
+        "tests/test_exec_alias.py": 'run = exec\nrun("def test_live():\\n    pass")\n',
+        "tests/test_getattribute.py": 'import sys\n\n'
+                                      'sys.modules[__name__].__getattribute__("__dict__")["test_live"] = lambda: None\n',
+        "tests/test_builtins.py": '__builtins__["exec"]("globals()[\'test_live\'] = lambda: None")\n',
+        "tests/test_attrget.py": 'import operator\nimport sys\n\n'
+                                 'operator.attrgetter("__dict__")(sys.modules[__name__])["test_live"] = lambda: None\n',
+        "tests/test_ff.py": 'X = "a\f"\nglobals()["test_live"] = lambda: None\nY = "' + "b" * 40 + '"\n',
     }
     for rel, text in files.items():
         (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
@@ -732,9 +746,12 @@ def test_the_removed_test_filter_drops_only_what_the_tree_plainly_lacks(tmp_path
     kept = ["tests/test_kid.py::TestKid::test_inherited", "tests/test_dyn.py::test_a", "tests/test_mp.py::TestNew::test_live",
             "pkg/v1.2::TestLive", "pkg/api.rs::TestLive", "pkg/api.py::TestLive", ".::TestLive",
             "tests/test_built.py::TestLive::test_x", "tests/test_own_mp.py::test_live", "tests/test_broken.py::test_y",
-            "src/test/java/FooTest.java::FooTest::testGone"]
+            "src/test/java/FooTest.java::FooTest::testGone", "tests/test_ff.py::test_live",
+            "tests/test_by_str.py::test_live", "tests/test_eval.py::test_live", "tests/test_attrget.py::test_live",
+            "tests/test_exec_alias.py::test_live", "tests/test_getattribute.py::test_live",
+            "tests/test_builtins.py::test_live"]
     gone = ["tests/test_mp.py::TestOld::test_live", "tests/test_gone.py::test_x", "src/test/java/BarTest.java::BarTest::t",
-            "tests/flow/check.sql", "tests/unit/a.dart"]
+            "tests/flow/check.sql", "tests/unit/a.dart", "tests/test_data.py::test_old"]
     sel = test_impact.Selection(tests={r: ["always runs"] for r in kept + gone},
                                 removed_tests={r: [] for r in kept + gone})
     test_impact.drop_removed_tests(sel, str(tmp_path))
@@ -753,7 +770,7 @@ def test_the_removed_test_filter_drops_only_what_the_tree_plainly_lacks(tmp_path
     del at.files
     sel = test_impact.Selection(tests={r: ["always runs"] for r in gone}, removed_tests={r: [] for r in gone})
     test_impact.drop_removed_tests(sel, at)
-    assert sorted(sel.tests) == sorted(gone[1:])  # (its class gone from a file that's there: still dropped)
+    assert sorted(sel.tests) == sorted(gone[1:-1])  # (its class gone from a file that's there: still dropped)
 
 
 def test_a_deleted_parameter_case_is_not_selected(graph, tmp_path, monkeypatch):

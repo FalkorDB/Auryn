@@ -3,13 +3,13 @@
   "hooks": {
     "sessionStart": [
       {
-        "command": "PATH=\"${PATH}:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${HOME}/.cargo/bin\"; uvx --offline --python 3.12 --from \"falkordb-auryn[embedded]==1.15.4\" auryn hook session-start --agent cursor; exit 0",
+        "command": "PATH=\"${PATH}:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${HOME}/.cargo/bin\"; uvx --offline --python 3.12 --from \"falkordb-auryn[embedded]==1.15.8\" auryn hook session-start --agent cursor; exit 0",
         "timeout": 10
       }
     ],
     "preToolUse": [
       {
-        "command": "PATH=\"${PATH}:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${HOME}/.cargo/bin\"; uvx --offline --python 3.12 --from \"falkordb-auryn[embedded]==1.15.4\" auryn hook pre-tool-use --agent cursor; exit 0",
+        "command": "PATH=\"${PATH}:${HOME}/.local/bin:/opt/homebrew/bin:/usr/local/bin:${HOME}/.cargo/bin\"; uvx --offline --python 3.12 --from \"falkordb-auryn[embedded]==1.15.8\" auryn hook pre-tool-use --agent cursor; exit 0",
         "timeout": 5,
         "matcher": "^(Grep|Shell|MCP:(ask|locate|related|search_code|get_entities|path_between|run_cypher))$"
       }

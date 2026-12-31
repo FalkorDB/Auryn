@@ -128,6 +128,7 @@ def test_top_level_function_calls_resolve():
     assert ("p.fn.main()", "p.fn.greet()") in _edges(edges, "CALLS")
     # top-level funs hang off their Package via HAS_FUNCTION.
     assert ("p", "p.fn.greet()") in _edges(edges, "HAS_FUNCTION")
+    assert "p.fn.greet()" in {frm for frm, _file in _edges(edges, "DEFINED_IN")}  # and name their file
 
 
 def test_top_level_property_becomes_field():

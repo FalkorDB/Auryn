@@ -81,8 +81,8 @@ so the first agent session there starts with a graph.
   holds earlier runs. `--no-wait` returns at once (for scripts). Open the agent once the index is
   done. One that is already open has to be closed and opened again: an agent connects to Auryn
   when it starts. In Claude Code, `claude --continue` keeps the conversation. A repo
-  with no files in a language Auryn can read has nothing to index: `install` says so, and leaves the
-  repo unregistered and its git hooks as they were. When its files need a plugin that is not
+  with no code, infrastructure files or Markdown that Auryn can read has nothing to index: `install`
+  says so, and leaves the repo unregistered and its git hooks as they were. When its files need a plugin that is not
   installed, `install` names the plugin and the commands to run.
 - `-y/--yes` — non-interactive (local backend unless `--backend` is given; an omitted `--trigger`
   or `--git-info` keeps the saved setting). Indexes the repository it runs in unless `--no-index`
@@ -526,7 +526,9 @@ checked against their ingestors. Tests run in parallel
 `--runner NAME` runs only that one (the other runners' tests keep their marks). Nothing is ingested
 when a runner's list command fails, a configured runner lists no tests, a test passes without
 writing its coverage, or more than half of a runner's tests fail -- and more than five (six tests with
-four failures are still ingested) -- or pytest stops before every listed test ran (its own `-x` or
+four failures are still ingested; of a `--tests` run (with or without `--since`), which a bug in the
+change can mostly fail, more than nine in ten, even when it names every test; a run that falls back
+to the whole suite keeps the half) -- or pytest stops before every listed test ran (its own `-x` or
 `--maxfail` in `addopts` is overridden): that is the wrong environment, and wrong
 coverage is worse than none.
 
@@ -683,7 +685,8 @@ Read like `always`.
 ### `tests-for`
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
 function, changed and new tests, the tests known to run the nearest callers of a changed function
-no coverage has seen, the tests of a file whose module-level code changed (in Python, a function's
+no coverage has seen (and for a method of a test class whose methods are the tests -- its setup,
+teardown or a helper -- the tests of that class and of the classes extending it), the tests of a file whose module-level code changed (in Python, a function's
 decorators and its non-literal default values and annotations count: they run at import -- but not
 those of a test, or a plain module-level function, that a change only inserts into a test module under
 a name the module didn't use, with pytest marks as its only decorators and a header that neither calls
@@ -696,8 +699,9 @@ test's per-test report -- LCOV, Cobertura, Go, istanbul, Microsoft XML -- has wi
 does a new file, or one with no function in it (a Rust `mod.rs`), in a folder of such code no test runs
 a line under, instead of the folder above it. A changed constant there also selects the tests running
 code or tests that name it, since a compiled language inlines it. A recording of per-test reports in
-which a test failed, was skipped or wrote no report, or one of only part of the suite or its runners,
-tells no file untested (pytest's coverage tells its own: the files of its `source` that no test ran a
+which a test was skipped or wrote no report, or one of only part of the suite or its runners, tells no
+file untested; a test that failed doesn't stop it, its report counted (it runs on every change, "failed
+last run") (pytest's coverage tells its own: the files of its `source` that no test ran a
 line of); a file no report has at all (not built with coverage) still widens to the folders above it.
 The coverage is that of the build and platform it was recorded on: code only another feature set or
 architecture runs looks untested there, as code they alone run in a measured file looks unrun. Record
@@ -714,7 +718,7 @@ test for a change to once-per-process code (see `coverage ingest --order-check`)
 its package for a changed Go build directive (`//go:build`, `// +build`), and for a JavaScript lockfile (`yarn.lock` from Yarn 2+, `package-lock.json` from npm 7+, `pnpm-lock.yaml`) the tests of the workspaces whose dependencies now resolve differently, plus the tests that run their code (when the change reaches the lockfile's root workspace, or the lockfile can't be read: every test, or for a lockfile in a subfolder every test under it); docs (`*.md`, `*.rst`,
 `README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a
 `.txt` by its suffix alone), licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci.yml`,
-`.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing. Prints one
+`.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing; a `pyproject.toml` whose change is only descriptive metadata (`[project]`'s `description`, `readme`, `keywords`, `classifiers`, `authors`, `maintainers`, `license`, `license-files`, `urls`, and Poetry's equivalents under `[tool.poetry]`), told by parsing both sides (values compared with their types), selects only what may read its metadata (the tests whose files name it, those running code that names it, and those whose files or code name its distribution beside `importlib.metadata` or `pkg_resources`), unless it is under a tests or test-data folder; any other change to it (a version, a dependency, an entry point, `requires-python`, `[build-system]`, any other `[tool.*]` table), or a side that doesn't parse, selects as any build file does. Prints one
 test id per line, or `--json` with each test's reasons and `durations`: the seconds the last
 recording measured for each test the run will run (every timed test on a full run), for a CI job to
 split the run across machines by time. A key is the whole test, without a parameter case (`test_x`
@@ -751,16 +755,20 @@ The coverage is of the commit it was recorded at. When that isn't the base (the 
 while its coverage was still being recorded), the change is counted from the coverage's commit by
 default, so the base branch's changes since count too: a lockfile or a workflow another pull request
 changed runs every test. `--own-changes` (with `--base`/`--head` or `--merge-base`) counts only
-base..head. The base branch's changes since the coverage were tested where they landed; what they can
-still do is make the coverage say less than the code does (a function the base branch made call this
-change's code, a test it added). So of the tests they select, those run whose changed code can reach
-this change's code: over CALLS, from any distance (through the calls the base branch added too), or by
-name. By name means that the test's own code, or the lines the base branch changed for it, names
-something the change touches: a function or file it changes, deletes or renames, or a function that
-reaches its code and that no other function shares a name with. A test the change itself edits runs
-too, even when the graph doesn't know it yet, and so does a test whose reason names nothing it can be
-traced to. Code the base branch removed selects nothing: no test runs it there. `--json` reports it as `coverage_commit_lag`: the
-coverage's commit and how many of those tests were kept and left out.
+base..head, and runs every test the changes between the coverage's commit and the base select too:
+from the first function a test enters that those changes touched, its run may reach this change by any
+route (a dispatch table, a `getattr`) that no call edge or name shows, so none of them is left out. Only
+their lockfiles and workflows no longer run every test. Code the base branch removed selects nothing.
+When the coverage's commit is newer than the base (not an ancestor of it: a re-run of an old merge, a
+branch checked out from before the recording), the graph also lacks what only the older code ran: the
+tests that ran any code of the files the change touches run too, and every test runs when the change
+touches code no recorded test runs, when the code under test has code no recorded test runs (what main
+removed since: its tests' recordings lost it), or when the graph isn't known to hold the code under test. A
+shallow clone can't show the ancestry, so the coverage counts as newer there; `--coverage-ancestor`
+says the caller checked (the GitHub Action does, through GitHub's API). Every test runs too when
+the change touches code no recorded test runs and the base's code changed since the coverage's commit
+by changes that select no test. `--json` reports it as `coverage_commit_lag`:
+the coverage's commit and how many tests those changes selected (`left_out` is always 0).
 
 `--pytest-plugin DIR` also writes, into `DIR`, a pytest plugin (`auryn_select.py`, standard
 library only, pytest 7+), the selection (`auryn_tests.txt`) and its Python test files
