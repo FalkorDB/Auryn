@@ -2570,9 +2570,13 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     for p in sorted(ci_paths):
         if test_impact.is_ci_workflow(p) and p not in gitlinks and p not in sel.run_all:
             sel.run_all.append(p)
+    # a change to documentation alone, told from git's own list of its paths, can't change what any test runs
+    docs_only = bool(old_rev and new_rev and not missing) and test_impact.only_docs(ci_paths)
+    if docs_only:
+        test_impact.drop_unconditional(sel, ci_paths)
     lag_kept = None
     lag_unsafe = lag_entry = None  # --own-changes: why the lag needs every test, and its run_all entry
-    if lag_from and not missing and not sel.run_all:
+    if lag_from and not missing and not sel.run_all and not docs_only:  # (no code of the change for the lag's to meet)
         # Every test the changes between the coverage's commit and the base select runs: from the
         # first function it enters that they changed, its run may reach this change by any route (a
         # dispatch table, a getattr) that no CALLS edge and no name shows (test_impact_lag). Only

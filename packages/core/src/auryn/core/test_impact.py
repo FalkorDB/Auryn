@@ -2517,6 +2517,21 @@ def _is_doc(path: str) -> bool:
             or name.lower().endswith(_DOC_SUFFIXES))
 
 
+def only_docs(paths: Iterable[str]) -> bool:
+    """Whether a change, given by every path it touches, is to written documentation alone."""
+    paths = list(paths)
+    return bool(paths) and all(p.lower().endswith(_DOC_SUFFIXES) and _is_doc(p) for p in paths)
+
+
+def drop_unconditional(sel: Selection, changed: Iterable[str]) -> None:
+    """For a change to documentation alone: take out the tests selected whatever changed (UNCONDITIONAL).
+    What they run is unknown, but none of it changed. A changed document's own tests (its examples,
+    run by doctest or sybil: `docs/usage.rst::line:12`) stay."""
+    own = set(changed)
+    for r in [r for r, whys in sel.tests.items() if set(whys) <= UNCONDITIONAL and r.split("::", 1)[0] not in own]:
+        del sel.tests[r]
+
+
 # -- lines that cannot change behaviour -------------------------------------------------------------
 # Comment syntax per language. A language not listed has none known: only its blank lines are inert.
 _HASH = (".py", ".pyi", ".pyx", ".pxd", ".sh", ".bash", ".zsh", ".rb", ".pl", ".pm", ".r", ".jl", ".toml",
