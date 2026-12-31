@@ -110,6 +110,8 @@ def test_dist_names_and_metadata_readers():
     assert reads("import pkg_resources\npkg_resources.get_distribution('My_Pkg_X')", {"my-pkg-x"})
     assert reads("from importlib import metadata as im\nim.metadata('my.pkg.x')['Summary']", {"my-pkg-x"})
     assert reads("from importlib import abc, metadata\nmetadata.metadata('my__pkg-x')", {"my-pkg-x"})
+    assert reads("from importlib import (\n    abc,\n    metadata as md,\n)\nmd.metadata('my-pkg-x')", {"my-pkg-x"})
+    assert not reads("from importlib import (\n    abc,\n)\nmetadata = 1\nprint('my-pkg-x')", {"my-pkg-x"})
     assert not reads("from importlib.metadata import version\nversion('my-pkg-xy')", {"my-pkg-x"})
     assert not reads("from importlib.metadata import version\nversion('other')", {"my-pkg-x"})
     assert not reads("print('my-pkg-x')", {"my-pkg-x"})

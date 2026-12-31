@@ -5224,7 +5224,8 @@ def _without_metadata(text: str) -> dict | None:
     return data
 
 
-_METADATA_API = re.compile(r"\bimportlib[._]metadata\b|\bfrom\s+importlib\s+import\b[^\n]*\bmetadata\b"
+_METADATA_API = re.compile(r"\bimportlib[._]metadata\b"
+                           r"|\bfrom\s+importlib\s+import\s*(?:\([^)]*\bmetadata\b|[^\n]*\bmetadata\b)"  # (a list in brackets too)
                            r"|\bpkg_resources\b|\bPKG-INFO\b|\bMETADATA\b")
 
 
