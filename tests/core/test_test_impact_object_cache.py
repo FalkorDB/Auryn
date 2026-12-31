@@ -373,3 +373,63 @@ def test_any_process_that_shares_the_object_or_cannot_tell_counts_for_all(tmp_pa
 
 def test_nothing_recorded_tells_nothing(tmp_path):
     assert _files(tmp_path) is None
+
+
+# -- the watcher itself, in this process (a recording runs a copy of it, in another) ------------------
+@pytest.fixture
+def watch(tmp_path):
+    lib = {"__name__": "lib"}
+    exec(compile(LIB, str(tmp_path / "lib.py"), "exec"), lib)
+    w = object_cache._Watch(None)
+    if not w.begin():
+        pytest.skip("no free sys.monitoring tool id")
+    yield w, lib
+    if sys.monitoring.get_tool(w.tool) == "auryn":
+        w.end()
+
+
+def _seen(w) -> dict:
+    return {at: at in w.shared for at in w.under}
+
+
+def test_a_result_is_one_tests_when_its_object_goes_with_the_test(watch):
+    w, lib = watch
+    for _ in range(2):  # an object of its own for each test
+        w.settle()
+        assert lib["Fresh"]().one == 1
+    w.settle()
+    assert list(_seen(w).values()) == [False] and w.end()
+
+
+def test_a_result_is_shared_when_its_object_is_alive_as_the_next_test_starts(watch):
+    w, lib = watch
+    w.settle()
+    kept = lib["Fresh"]()
+    assert kept.one == 1
+    w.settle()
+    assert list(_seen(w).values()) == [True]
+
+
+def test_what_took_the_tool_away_is_noticed(watch):
+    w, _ = watch
+    sys.monitoring.set_events(w.tool, 0)
+    assert w.end() is False
+    sys.monitoring.free_tool_id(w.tool)
+
+
+def test_shared_or_untold_in_one_process_wins(tmp_path):
+    root = tmp_path / "repo"
+    root.mkdir()
+    at, other = [str(root / "a.py"), 3], [str(root / "b.py"), 5]
+
+    def write(n, *records):
+        (tmp_path / f"o.{n}").write_text("".join(json.dumps(r) + "\n" for r in records))
+    write(1, {"start": True}, {"at": at, "shared": False, "under": [other]}, {"end": True})
+    write(2, {"start": True}, {"at": at, "shared": False, "under": []}, {"end": True})
+    assert object_cache.read(str(tmp_path / "o"), str(root)) == {("a.py", 3): {("b.py", 5)}}
+    write(2, {"start": True}, {"at": at, "shared": True, "under": []}, {"end": True})
+    assert object_cache.read(str(tmp_path / "o"), str(root)) == {("a.py", 3): None}
+    write(2, {"start": True}, {"at": at, "shared": False, "under": []})  # crashed
+    assert object_cache.read(str(tmp_path / "o"), str(root)) is None
+    write(2, {"start": False})  # couldn't watch
+    assert object_cache.read(str(tmp_path / "o"), str(root)) is None
