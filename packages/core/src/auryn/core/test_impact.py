@@ -4067,11 +4067,12 @@ def _std_roots(tree) -> set[str]:
     the names through which a call is the library's."""
     import ast
 
-    imported, other = set(), set()
+    imported, other, alias_of, reached = set(), set(), {}, set()
     attr_bases = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
     for n in ast.walk(tree):
         if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in attr_bases:
             other.add(n.id)  # (passed on as a value: `runner = subprocess`, then `runner.run = writer`)
+            reached.add(n.id)
         if isinstance(n, ast.Import):
             for a in n.names:
                 top = a.name.split(".")[0]
@@ -4079,16 +4080,22 @@ def _std_roots(tree) -> set[str]:
                     imported.add(top)
                 else:
                     other.add(a.asname or top)
+                    if top in _STD_ROOTS:
+                        alias_of[a.asname or top] = top
         elif isinstance(n, ast.ImportFrom):
             if any(a.name == "*" for a in n.names):
                 return set()  # (what a star import binds isn't known)
             other |= {a.asname or a.name for a in n.names}
+            top = (n.module or "").split(".")[0]
+            if not n.level and top in _STD_ROOTS:
+                alias_of.update((a.asname or a.name, top) for a in n.names)  # (`from os import path`)
         elif isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)):
             x = n
             while isinstance(x, (ast.Attribute, ast.Subscript)):
                 x = x.value
             if isinstance(x, ast.Name):
                 other.add(x.id)  # (`os.access = os.rename`: patched, no longer the library)
+                reached.add(x.id)
         elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
             other.add(n.name)
         elif isinstance(n, ast.MatchMapping) and n.rest:
@@ -4103,6 +4110,9 @@ def _std_roots(tree) -> set[str]:
             other.add(n.arg)
         elif isinstance(n, (ast.Global, ast.Nonlocal)):
             other |= set(n.names)
+    # a module reached through another name (`from os import path; path.exists = writer`) is the same
+    # object: patching or passing on the alias patches the library under its own name too
+    other |= {alias_of[a] for a in reached if a in alias_of}
     return imported - other
 
 

@@ -687,6 +687,12 @@ def test_what_a_probe_may_run():
                  "import os\nmatch 1:\n    case os:\n        pass\n"):
         assert test_impact._std_roots(ast.parse(text)) == set(), text
     assert test_impact._std_roots(ast.parse("import subprocess\nrunner = subprocess\nrunner.run = print\n")) == set()
+    for text in ("import os\nfrom os import path\npath.exists = print\n",
+                 "import os\nimport os.path as p\np.exists = print\n",
+                 "import os\nfrom os import path as q\nrunner = q\n",
+                 "import os\ndef f():\n    from os import path\n    path.isfile = print\n"):
+        assert test_impact._std_roots(ast.parse(text)) == set(), text
+    assert test_impact._std_roots(ast.parse("import os\nfrom os import path\npath.exists('x')\n")) == {"os"}
 
     def fn(body, head="import os\nimport platform\nimport importlib.util\n"):
         tree = ast.parse(head + "def f(p):\n" + textwrap.indent(body, "    "))
