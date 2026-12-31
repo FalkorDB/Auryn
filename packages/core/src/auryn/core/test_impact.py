@@ -8229,7 +8229,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 continue
             if fid in class_only:
                 pass
-            elif (not already_runs[path] or path in called_out) and not imported and path not in folded:
+            elif path not in folded and ((not already_runs[path] or path in called_out) and not imported
+                                         or path in modules and is_new(path) and not test_code(path)):
+                # (a new module, though a test imports it: its own test doesn't show what else loads it -- what
+                # lists its folder, an import of it that failed until now)
                 folded.add(path)
                 # (a function of a Python script: code the script runs, which builds or configures nothing
                 # -- unless the script is one a build or a test run loads by its name, setup.py)
