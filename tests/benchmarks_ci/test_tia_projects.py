@@ -1,6 +1,7 @@
 """The replay of real projects (benchmarks/tia_projects): which commits count, its numbers, its faults."""
 from __future__ import annotations
 
+import shutil
 import ast
 import os
 import sys
@@ -61,6 +62,31 @@ def test_a_failing_cases_whole_id_is_read():
            "FAILED tests/a.py::test_c[a[0]-b]\nFAILED tests/a.py::test_e[1] - assert [1] == [2]\n")
     assert tia._pytest_failures(out) == ["tests/a.py::A::test_b", "tests/a.py::test_c[a[0]-b]",
                                          "tests/a.py::test_d[Sun, 06 Nov 1994 - x]", "tests/a.py::test_e[1]"]
+
+
+def test_a_case_named_like_the_line_itself_is_told_by_the_projects_list():
+    out = "FAILED tests/a.py::test_x[a[0] - b] - boom - x\n"
+    assert tia._pytest_failures(out, ["tests/a.py::test_x[a[0] - b]", "tests/a.py::test_x"]) == ["tests/a.py::test_x[a[0] - b]"]
+
+
+def test_a_selection_is_counted_by_the_cases_it_runs():
+    ids = [f"t.py::test_many[{i}]" for i in range(5)] + ["t.py::test_one", "u.py::test_other"]
+    assert tia._kept({"t.py::test_many"}, set(), ids) == ids[:5]
+    # by case: the listed one, and those no recording measured
+    assert tia._kept({"t.py::test_many[1]"}, {f"t.py::test_many[{i}]" for i in range(4)}, ids) == [ids[1], ids[4]]
+
+
+@pytest.mark.skipif(not shutil.which("go"), reason="needs Go")
+def test_the_go_tests_after_a_panic_are_found_failing_too(tmp_path):
+    (tmp_path / "go.mod").write_text("module m\n\ngo 1.20\n")
+    (tmp_path / "p").mkdir()
+    (tmp_path / "p/a_test.go").write_text("""package p
+import "testing"
+func TestA(t *testing.T) { panic("x") }
+func TestB(t *testing.T) {}
+func TestC(t *testing.T) { panic("x") }
+""")
+    assert tia._failing(tmp_path) == ["p::TestA", "p::TestC"]
 
 
 def test_a_java_test_is_named_by_the_folder_its_file_is_in(tmp_path):

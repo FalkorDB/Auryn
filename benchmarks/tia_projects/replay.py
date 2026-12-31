@@ -115,11 +115,31 @@ def main() -> int:
         log(out.strip().splitlines()[-1][:400] if out.strip() else "recorded")
 
     def select(graph, frm):
-        # exit code 3: every test
-        return json.loads(sh(a.auryn, "tests-for", "--base", frm, "--head", git("rev-parse", "HEAD"), "--json",
-                             ok=(0, 3), graph=graph))
+        """The selection as the action hands it on: pytest's with the plugin, which also runs the cases of a
+        test selected by case that no recording measured (auryn_cases.txt: the measured ones)."""
+        shutil.rmtree(plugin := work / "plugin", ignore_errors=True)
+        sel = json.loads(sh(a.auryn, "tests-for", "--base", frm, "--head", git("rev-parse", "HEAD"), "--json",
+                            *(["--pytest-plugin", str(plugin)] if spec["kind"] == "pytest" else []),
+                            ok=(0, 3), graph=graph))   # exit code 3: every test
+        cases = plugin / "auryn_cases.txt"
+        sel["measured"] = set(cases.read_text(encoding="utf-8").splitlines()) if cases.exists() else set()
+        return sel
+
+    def count(sel):
+        """(tests selected, tests the project has): pytest's by case, as pytest itself lists them."""
+        if spec["kind"] != "pytest":
+            known = sel.get("known_tests") or 1
+            return (known if sel["run_all"] else sel["selected_tests"]), known
+        try:
+            ids = set(tia._pytest_ids(root))
+        except RuntimeError:   # a change that doesn't load on its own
+            ids = listed
+        return (len(ids) if sel["run_all"] else len(tia._kept(set(sel["tests"]), sel["measured"], ids))), len(ids)
 
     log(f"{a.project} at {base[:10]}, {len(picked)} changes")
+    os.environ.clear()
+    os.environ.update(env)   # tia's runs take `python`, `go`, `mvn` from PATH: the project's
+    listed = set(tia._pytest_ids(root)) if spec["kind"] == "pytest" else set()
     ingest("main")
     collect()
 
@@ -144,8 +164,7 @@ def main() -> int:
         commit("change")
         sel = ask()
         every = bool(sel["run_all"])
-        known = sel.get("known_tests") or 1
-        n = known if every else sel.get("selected_tests", len(sel["tests"]))
+        n, known = count(sel)
         changes.append(c := {"sha": sha[:10], "subject": subject, "selected": n, "known": known,
                              "test_share": min(1.0, n / known),
                              "run_all": str(sel["run_all"][0])[:120] if every else None, "why": why(sel)})
@@ -163,9 +182,7 @@ def main() -> int:
     kept = HERE / "failing" / f"{a.project}.json"
     known_faults = json.loads(kept.read_text()) if kept.exists() else {}
     if known_faults.get("base") != base:
-        os.environ.clear()
-        os.environ.update(env)   # tia's suite runs take `python`, `go`, `mvn` from PATH: the project's
-        known_faults = {"base": base, "faults": find_failing(a, root, picked, git, log)}
+        known_faults = {"base": base, "faults": find_failing(a, root, picked, git, log, listed)}
         a.failing_out.write_text(json.dumps(known_faults, indent=1) + "\n")
     broken = []
     for f in known_faults["faults"]:
@@ -174,7 +191,7 @@ def main() -> int:
         commit("fault")
         sel = ask()
         every = bool(sel["run_all"])
-        missed = [] if every else [t for t in f["failing"] if not tia._keeps(set(sel["tests"]), set(), t)]
+        missed = [] if every else [t for t in f["failing"] if not tia._keeps(set(sel["tests"]), sel["measured"], t)]
         broken.append({**f, "run_all": every, "selected": len(sel["tests"]), "missed": missed})
         log(f"fault at {f['path']}:{f['line']}: {len(f['failing'])} tests fail, {len(missed)} MISSED, "
             f"{'every test' if every else len(sel['tests'])} selected {missed[:3] or ''}")
@@ -185,7 +202,7 @@ def main() -> int:
     return 0
 
 
-def find_failing(a, root, picked, git, log) -> list[dict]:
+def find_failing(a, root, picked, git, log, listed) -> list[dict]:
     """The faults of a project and the tests each makes fail, by running its whole suite with each. A fault no
     test notices, or that lets nothing run or end (a module that no longer loads, a test waiting for ever), says nothing and is left out."""
     touched = {f for sha in picked for f in git("diff", "--name-only", f"{sha}^1", sha).split("\n") if CODE.search(f)}
@@ -193,15 +210,15 @@ def find_failing(a, root, picked, git, log) -> list[dict]:
     has_xdist = subprocess.run(["python", "-c", "import xdist"], cwd=root, capture_output=True).returncode == 0
     args = ("-n", "auto") if (root / "pyproject.toml").exists() and has_xdist else ()
     began = time.time()
-    before = set(tia._failing(root, None, args))
+    before = set(tia._failing(root, None, args, listed))
     limit = 2 * (time.time() - began) + 60   # a fault can leave a test waiting for ever
-    before |= set(tia._failing(root, None, args))   # twice: a flaky test's failure is no fault's
+    before |= set(tia._failing(root, None, args, listed))   # twice: a flaky test's failure is no fault's
     log(f"finding faults: {len(before)} tests fail with none")
     out = []
     for path, line, statement in faults.pick(files, a.faults, a.project):
         (root / path).write_text(faults.insert(files[path], line, statement))
         try:
-            failing = sorted(set(tia._failing(root, limit, args)) - before)
+            failing = sorted(set(tia._failing(root, limit, args, listed)) - before)
         except RuntimeError as e:
             failing = []
             log(f"{path}:{line}: {str(e)[:120]}")

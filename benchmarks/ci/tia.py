@@ -28,6 +28,7 @@ Besides the usual counts, these stages report:
 from __future__ import annotations
 
 import ast
+import concurrent.futures
 import contextlib
 import io
 import json
@@ -40,6 +41,7 @@ import socket
 import subprocess
 import sys
 import xml.etree.ElementTree as ET
+from collections.abc import Iterable
 
 STAGES = ("tia_ingest", "tia_collect", "tia_select")
 HERE = pathlib.Path(__file__).resolve().parent
@@ -242,7 +244,7 @@ class Tia:
             chosen, run_all, measured = self._chosen[name]
             _git(repo, "checkout", "-q", f"s/{name}")
             try:
-                failing = _failing(repo)
+                failing = _failing(repo, listed=listed.get(s["project"], ()))
             finally:
                 _git(repo, "checkout", "-q", "main")
             lost = [] if run_all else [t for t in failing if not _keeps(chosen, measured, t)]
@@ -250,7 +252,7 @@ class Tia:
             result["scenarios"][name].update(failing=len(failing), missed=lost)
             if s["project"] in listed:  # pytest's: counted by the cases the plugin runs
                 ids = listed[s["project"]]
-                n = len(ids) if run_all else sum(1 for t in ids if _keeps(chosen, measured, t))
+                n = len(ids) if run_all else len(_kept(chosen, measured, ids))
                 result["tests_selected"] += n - result["scenarios"][name]["selected"]
                 result["scenarios"][name]["selected"] = n
         result["tests_missed"] = missed
@@ -266,19 +268,25 @@ def _bare(tid: str) -> str:
 
 
 def _keeps(chosen: set[str], measured: set[str], tid: str) -> bool:
-    """Whether a selection runs test `tid`, as the selection plugin decides (auryn_select.py): listed
+    """Whether a selection runs test `tid` (see _kept)."""
+    return bool(_kept(chosen, measured, [tid]))
+
+
+def _kept(chosen: set[str], measured: set[str], tids: Iterable[str]) -> list[str]:
+    """Those of the tests `tids` a selection runs, as the selection plugin decides (auryn_select.py): listed
     as it is, or its test, class, file or folder listed without a case; or a case of a test some
     cases of which are listed that the recording never measured (`measured`: auryn_cases.txt)."""
-    bare = _bare(tid)
-    parts = bare.split("::")
     whole = {t for t in chosen if _bare(t) == t}
-    if tid in chosen or any("::".join(parts[:n]) in whole for n in range(len(parts), 0, -1)):
-        return True
-    folders = parts[0].split("/")
-    if any("/".join(folders[:n]) in whole for n in range(1, len(folders))):
-        return True
-    some = {_bare(t) for t in chosen if _bare(t) != t}
-    return bare != tid and bare in some and bare in {_bare(m) for m in measured} and tid not in measured
+    some = {_bare(t) for t in chosen - whole} & {_bare(m) for m in measured}
+
+    def kept(tid: str) -> bool:
+        bare = _bare(tid)
+        parts = bare.split("::")
+        folders = parts[0].split("/")
+        return (tid in chosen or any("::".join(parts[:n]) in whole for n in range(len(parts), 0, -1))
+                or any("/".join(folders[:n]) in whole for n in range(1, len(folders)))
+                or bare != tid and bare in some and tid not in measured)
+    return [t for t in tids if kept(t)]
 
 
 def _pytest_ids(repo: pathlib.Path) -> list[str]:
@@ -293,9 +301,16 @@ def _pytest_ids(repo: pathlib.Path) -> list[str]:
     return [line.strip() for line in res.stdout.splitlines() if "::" in line]
 
 
-def _pytest_failures(out: str) -> list[str]:
-    """The ids in pytest's `FAILED id - message` lines; a case's id may hold spaces (`t[Sun, 06 Nov]`)."""
-    return sorted(set(re.findall(r"^(?:FAILED|ERROR) (\S+?::[^\[\s]+(?:\[.*?\])?)(?= - |\s*$)", out, re.MULTILINE)))
+def _pytest_failures(out: str, listed: Iterable[str] = ()) -> list[str]:
+    """The ids in pytest's `FAILED id - message` lines: the longest of the project's own (`listed`) the line
+    starts with, since a case's id may hold spaces, brackets and ` - ` itself (`t[a[0] - b]`)."""
+    listed, failed = set(listed), set()
+    for line in re.findall(r"^(?:FAILED|ERROR) (\S+?::.*?)\s*$", out, re.MULTILINE):
+        parts = line.split(" - ")
+        known = (" - ".join(parts[:n]) for n in range(len(parts), 0, -1))
+        found = re.match(r"\S+?::[^\[\s]+(?:\[.*?\])?(?= - |$)", line)
+        failed.add(next((i for i in known if i in listed), found[0] if found else parts[0]))
+    return sorted(failed)
 
 
 def _suite(cmd: list[str], repo: pathlib.Path, env: dict, limit: float | None) -> subprocess.CompletedProcess:
@@ -311,7 +326,8 @@ def _suite(cmd: list[str], repo: pathlib.Path, env: dict, limit: float | None) -
     return subprocess.CompletedProcess(cmd, p.returncode, out, err)
 
 
-def _failing(repo: pathlib.Path, limit: float | None = None, pytest_args: tuple[str, ...] = ()) -> list[str]:
+def _failing(repo: pathlib.Path, limit: float | None = None, pytest_args: tuple[str, ...] = (),
+             listed: Iterable[str] = ()) -> list[str]:
     """The tests that fail at the checked-out commit, as Auryn names them (`path::test` for pytest,
     `dir::TestName` for Go, `path/FooTest.java::FooTest::method` for JUnit)."""
     env = dict(os.environ, PYTHONDONTWRITEBYTECODE="1", GOTOOLCHAIN="local", GOFLAGS="-count=1")
@@ -321,15 +337,18 @@ def _failing(repo: pathlib.Path, limit: float | None = None, pytest_args: tuple[
     if _kind(repo) == "go":
         res = _suite(["go", "test", "-json", "./..."], repo, env, limit)  # failing tests are the point
         module = re.search(r"^module\s+(\S+)", (repo / "go.mod").read_text(), re.MULTILINE).group(1)
-        failed = set()
+        failed, ended = set(), set()
         for line in res.stdout.splitlines():
             if not line.startswith("{"):
                 continue
             ev = json.loads(line)
-            if ev.get("Action") == "fail" and ev.get("Test") and "/" not in ev["Test"]:
+            if ev.get("Action") in ("pass", "skip", "fail") and ev.get("Test") and "/" not in ev["Test"]:
                 pkg = ev.get("Package", module)
                 rel = "." if pkg == module else pkg[len(module) + 1:]
-                failed.add(f"{rel}::{ev['Test']}")
+                ended.add(f"{rel}::{ev['Test']}")
+                if ev["Action"] == "fail":
+                    failed.add(f"{rel}::{ev['Test']}")
+        failed.update(_go_cut_off(repo, env, limit, {t.split("::")[0] for t in failed}, ended))
         if res.returncode != 0 and not failed:
             raise RuntimeError(f"go test failed without a failing test (a build error?):\n{res.stderr[-2000:]}")
         return sorted(failed)
@@ -337,10 +356,22 @@ def _failing(repo: pathlib.Path, limit: float | None = None, pytest_args: tuple[
                   "-p", "no:cacheprovider", "--no-header", *pytest_args], repo, env, limit)
     # Failures and errors both: a test that errors in fixture setup or teardown fails too. A collection
     # error names a file, not a test, and pytest exits 2 for it -- that raises below.
-    failed = _pytest_failures(res.stdout)
+    failed = _pytest_failures(res.stdout, listed)
     if res.returncode not in (0, 1) or (res.returncode == 1 and not failed):
         raise RuntimeError(f"pytest exited {res.returncode} without a failing test:\n{res.stdout[-2000:]}")
     return failed
+
+
+def _go_cut_off(repo: pathlib.Path, env: dict, limit: float | None, packages: Iterable[str], ended: set[str]) -> list[str]:
+    """The failing tests a whole run never got to: a panic ends its package's test binary, and the tests
+    after it say nothing. Each such test of `packages` is run alone."""
+    def go(*args: str) -> subprocess.CompletedProcess:
+        return _suite(["go", "test", *args], repo, env, limit)
+    left = [t for p in sorted(packages) for name in go("-list", "^(Test|Example|Fuzz)", f"./{p}").stdout.split()
+            if re.match("Test|Example|Fuzz", name) and (t := f"{p}::{name}") not in ended]
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        codes = pool.map(lambda t: go("-run", f"^{t.split('::')[1]}$", f"./{t.split('::')[0]}").returncode, left)
+        return [t for t, code in zip(left, codes, strict=True) if code]
 
 
 def _failing_junit(repo: pathlib.Path, env: dict, limit: float | None = None) -> list[str]:
