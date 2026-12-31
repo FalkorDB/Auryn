@@ -174,7 +174,8 @@ _JS_IMPORT = re.compile(r"""^\s*import\s+(?:type\s+)?(.+?)\s+from\s+['"]([^'"]+)
 _JS_IMPORT_OPEN = re.compile(r"^\s*import\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{")
 # A string, kept, or a comment: `// ...` or `/* ... */`, which may go on in the next line.
 _JS_COMMENT = re.compile(r"""("[^"]*"|'[^']*'|`[^`]*`)|//.*|/\*.*?(\*/|$)""")
-_JS_COMMENT_MARK = re.compile(r"/\*|\*/")
+# Where a `/* ... */` starts or ends: not in a string, a `//` comment or a glob (`**/*.ts`).
+_JS_COMMENT_MARK = re.compile(r"""(?:"[^"]*"|'[^']*'|`[^`]*`|//.*|\*\*/\*)|(/\*|\*/)""")
 _IDENT = re.compile(r"^[A-Za-z_$][\w$]*$")
 # A JS import from one of these is the project's own code: a relative path, or a path alias (`@/lib`,
 # `~/lib`), which no npm package name can start with.
@@ -199,6 +200,24 @@ def _uncommented(line: str, inside: bool) -> tuple[str, bool]:
     return line, is_open
 
 
+def _comment_goes_on(body: list[str]) -> list[bool]:
+    """For each line of JavaScript, whether a `/*` left open above it is a comment that goes on there. It may be a
+    glob or in a regular expression (`rm build/*`, `/[/*]/`), and is taken for one if from the line on another `/*`
+    comes before the next `*/`, or none does. A line that is just `/*` always opens a comment, up to the next `*/`."""
+    goes_on = [False] * (len(body) + 1)
+    for i in range(len(body) - 1, -1, -1):
+        mark = next((m[1] for m in _JS_COMMENT_MARK.finditer(body[i]) if m[1]), None)
+        goes_on[i] = mark == "*/" if mark else goes_on[i + 1]
+    start = None
+    for i, line in enumerate(body):
+        if start is not None and "*/" in line:
+            goes_on[start + 1:i + 1] = [True] * (i - start)
+            start = None
+        elif start is None and line.strip() in ("/*", "/**"):
+            start = i
+    return goes_on
+
+
 def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> tuple[str, ...]:
     """The names the fenced code blocks opening in lines `[first, nxt)` import, de-duplicated in order:
     Python `from pkg.mod import A, B as C` -> `pkg.mod.A`, `pkg.mod.B`; `import pkg.mod` -> `pkg.mod` (a
@@ -217,12 +236,7 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
         body = [line[4:] if line.startswith((">>> ", "... ")) else line for line in code]
         k = 0
         inside = False  # an open `/* ... */`
-        # For each line, whether from there on a `*/` comes before any `/*`. If not, the `/*` left open above it is no
-        # comment, since comments don't nest: it is a glob or in a regular expression (`rm build/*`, `/[/*]/`).
-        closing = [False] * (len(body) + 1)
-        for i in range(len(body) - 1, -1, -1) if script else ():
-            mark = _JS_COMMENT_MARK.search(body[i])
-            closing[i] = mark[0] == "*/" if mark else closing[i + 1]
+        goes_on = _comment_goes_on(body) if script else []
         while k < len(body):
             written = body[k]
             line = written.split("#", 1)[0] if python else written
@@ -249,7 +263,7 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
                         out.setdefault(module, None)
                 continue
             if script:  # one space between words: the import patterns backtrack over a long run of them
-                line, inside = _uncommented(written, inside and closing[k - 1])
+                line, inside = _uncommented(written, inside and goes_on[k - 1])
                 line = " ".join(line.split())
             if script and _JS_IMPORT_OPEN.match(line) and "}" not in line:  # a list over several lines
                 listed = [line]
