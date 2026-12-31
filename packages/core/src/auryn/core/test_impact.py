@@ -4003,7 +4003,43 @@ def _python_header_lines(text: str | None, keep_lambdas: bool = False) -> set[in
 # does is what those functions now do: they changed. The tests of those functions are the ones that can
 # see it (and every rule for a changed function applies to them: code run once per process, a cache).
 _PURE_BUILTINS = {"frozenset": frozenset, "tuple": tuple, "set": set, "list": list}
-_DYNAMIC_NAMESPACE = {"globals", "vars", "locals"}
+_DYNAMIC_NAMESPACE = {"globals", "vars", "locals", "eval", "exec", "__annotations__", "__import__", "dir"}
+# (methods that change the object they are called on: a call of one on state a function doesn't own)
+_MUTATORS = {"append", "extend", "insert", "update", "add", "discard", "remove", "pop", "popitem", "clear",
+             "setdefault", "sort", "reverse", "write", "writelines", "put", "put_nowait", "register",
+             "__setitem__", "__delitem__", "__setattr__", "__delattr__", "set", "setattr", "putenv", "unsetenv"}
+
+
+def _writes_outside(fn) -> bool:
+    """Whether a function's own body may change state outside its locals: a `global` or `nonlocal`, an
+    assignment or `del` of an attribute or an item of a name it doesn't bind itself, a mutating method
+    called on one (`REGISTRY.append(x)`, `os.environ.update(...)`), `setattr`/`delattr`/`exec`/`eval`.
+    (A nested function or class is part of its body: what it does, it does when called.)"""
+    import ast
+
+    local = {a.arg for a in ast.walk(fn.args) if isinstance(a, ast.arg)}
+    for n in ast.walk(fn):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Store):
+            local.add(n.id)
+
+    def root(x):
+        while isinstance(x, (ast.Attribute, ast.Subscript, ast.Call)):
+            x = x.func if isinstance(x, ast.Call) else x.value
+        return x.id if isinstance(x, ast.Name) else None
+
+    for n in ast.walk(fn):
+        if isinstance(n, (ast.Global, ast.Nonlocal)):
+            return True
+        if isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)) \
+                and root(n.value) not in local:
+            return True
+        if isinstance(n, ast.Call):
+            if isinstance(n.func, ast.Name) and n.func.id in ("setattr", "delattr", "exec", "eval", "globals",
+                                                              "vars", "__import__"):
+                return True
+            if isinstance(n.func, ast.Attribute) and n.func.attr in _MUTATORS and root(n.func.value) not in local:
+                return True
+    return False
 _BUILTIN_TYPES = {"str", "bytes", "int", "float", "bool", "complex", "object", "list", "tuple", "set",
                   "frozenset", "dict", "type"}
 
@@ -6488,8 +6524,15 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if lay is None:
             return True
 
+        aliases = {a.asname for n in ast.walk(lay.tree) if isinstance(n, (ast.Import, ast.ImportFrom))
+                   for a in n.names if a.asname and a.name.split(".")[-1] == stem}
         def is_mod(n) -> bool:
-            return (isinstance(n, ast.Name) and n.id == stem) or (isinstance(n, ast.Attribute) and n.attr == stem)
+            return (isinstance(n, ast.Name) and (n.id == stem or n.id in aliases)) or (
+                isinstance(n, ast.Attribute) and n.attr == stem)
+
+        def spelled(c) -> bool:  # (a literal written as the name it is: `"LI" "MIT"` is not)
+            seg = ast.get_source_segment(text_of(f), c) or ""
+            return seg[1:-1] == c.value and seg[:1] == seg[-1:] and seg[:1] in ("'", '"')
 
         for n in ast.walk(lay.tree):
             if isinstance(n, ast.Attribute) and n.attr == "__dict__" and is_mod(n.value):
@@ -6500,7 +6543,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if fn in ("vars", "getmembers", "dir"):
                 return True
             if fn in ("getattr", "setattr", "hasattr", "delattr") and not (
-                    len(n.args) > 1 and isinstance(n.args[1], ast.Constant) and isinstance(n.args[1].value, str)):
+                    len(n.args) > 1 and isinstance(n.args[1], ast.Constant) and isinstance(n.args[1].value, str)
+                    and spelled(n.args[1])):
                 return True
         return False
 
@@ -6613,6 +6657,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         defs = [n for n in own.tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == name]
         if len(defs) != 1 or defs[0].decorator_list:
             return None  # (a method, a definition under `if`, or one a decorator may call or register)
+        if depth == 0 and not effect_free(s, defs[0], set()):
+            return None  # (what it changed as modules loaded, tests that never call it may read)
         out: list[str] = []
         cause = False  # what ran it as modules loaded: none found, and something did -- unknown
         for f in python_files():
@@ -6673,6 +6719,36 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                         out += more[0]
                         cause = cause or more[1]
         return out, cause
+
+    def effect_free(s: Span, node, seen: set[str], depth: int = 0) -> bool:
+        """Whether a function, and what it calls (CALLS, to a depth), changes no state outside its
+        locals (_writes_outside): what it did as modules loaded is then only what it returned."""
+        import ast
+
+        if s.id in seen:
+            return True
+        seen.add(s.id)
+        if node is None or _writes_outside(node):
+            return False
+        for (cid,) in _rows(graph, "UNWIND $ids AS id MATCH (:Entity {id: id})-[:CALLS]->(c:Entity) "
+                                  "RETURN DISTINCT c.id", [s.id]):
+            c = span_by_id().get(cid)
+            if c is None:
+                continue  # (no code of the project's: a library's, or a placeholder)
+            if depth >= 3 or not c.path.endswith(".py") or (lay := layout(c.path)) is None:
+                return False
+            cnode = next((n for n in ast.walk(lay.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                          and n.lineno <= c.lo <= (n.end_lineno or n.lineno) and n.name == c.name.rsplit(".", 1)[-1]), None)
+            if not effect_free(c, cnode, seen, depth + 1):
+                return False
+        return True
+
+    by_id_cache: dict[str, Span] = {}
+
+    def span_by_id() -> dict[str, Span]:
+        if not by_id_cache:
+            by_id_cache.update({g.id: g for ss in spans.values() for g in ss})
+        return by_id_cache
 
     def at_test_time(f: str, g: Span) -> bool:
         """Whether a test module's function runs only as a test does: a test, or a fixture."""

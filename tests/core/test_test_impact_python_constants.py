@@ -141,6 +141,47 @@ def test_child():  # a process running the module, under this test's own coverag
 """
 
 # a test module running code as it is imported: what it computes decides its tests
+# a function run at import that changes state other tests read: directly, and through what it calls
+REGISTRY = """\
+VALUES = {}
+
+
+def remember(key):
+    VALUES[key] = 1
+    return True
+
+
+def read(key):
+    return VALUES.get(key)
+"""
+MARK = """\
+from pkg import registry
+
+
+def mark():
+    registry.VALUES["a"] = 1
+    return True
+
+
+def note():
+    return registry.remember("b")
+"""
+TESTS_MARK = """\
+from pkg import mark
+
+MARKED = mark.mark() and mark.note()
+
+
+def test_mark():
+    assert MARKED
+"""
+TESTS_REGISTRY = """\
+from pkg import registry
+
+
+def test_registry():
+    assert registry.read("a") == 1 and registry.read("b") == 1
+"""
 TESTS_TOOL = """\
 import pytest
 
@@ -205,7 +246,9 @@ def _project(tmp_path):
     for rel, text in {"pytest.ini": "[pytest]\n", "pkg/__init__.py": "", "pkg/lib.py": LIB, "pkg/shout.py": SHOUT,
                       "pkg/tool.py": TOOL, "pkg/hidden.py": HIDDEN, "tests/__init__.py": "",
                       "tests/test_lib.py": TESTS_LIB, "tests/test_tool.py": TESTS_TOOL, "tests/test_run.py": TESTS_RUN, "tests/test_uses.py": TESTS_USES,
-                      "tests/test_hidden.py": TESTS_HIDDEN, "tests/test_hidden_direct.py": TESTS_HIDDEN_DIRECT}.items():
+                      "tests/test_hidden.py": TESTS_HIDDEN, "tests/test_hidden_direct.py": TESTS_HIDDEN_DIRECT,
+                      "pkg/registry.py": REGISTRY, "pkg/mark.py": MARK, "tests/test_mark.py": TESTS_MARK,
+                      "tests/test_registry.py": TESTS_REGISTRY}.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(textwrap.dedent(text))
     repo = git.Repo.init(str(root), initial_branch="main")
@@ -397,7 +440,9 @@ def test_plain_data_and_who_reads_it():
     for extra in ("x = globals()\n", "__all__ = ['B']\n", "import sys\nsys.modules[__name__]\n",
                   "def __getattr__(n):\n    return 1\n", "from os import B\n", "def B():\n    pass\n",
                   "def g():\n    import m\n    return m.B\n",          # read through the module itself
-                  "def h(x=B): return x\n"):                             # a one-line function's default
+                  "def h(x=B): return x\n",
+                  "def e():\n    return eval('B')\n",                      # code evaluated from a string
+                  "def a():\n    return __annotations__\n"):                # the module's annotations                             # a one-line function's default
         assert test_impact._PythonLayout.of("B = 1\n" + extra + "def f():\n    return B\n").readers({"B"}) is None, extra
     assert 3 not in test_impact._PythonLayout.of("re = 1\nimport re\nA = re.compile('a')\n").pure  # (`re` rebound)
     assert 3 not in test_impact._PythonLayout.of("def frozenset(x):\n    return x\nC = frozenset({1})\n").pure
@@ -444,4 +489,21 @@ def test_a_constant_another_file_reaches_by_a_computed_name_still_runs_every_tes
     sel = tests_for({"pkg/lib.py": ('re.compile(r"a+")', 're.compile(r"a*")'),
                      "tests/test_reflect.py": "from pkg import lib\n\n\ndef test_reflect():\n"
                                               "    assert getattr(lib, 'PAT' + 'TERN')\n"})
+    assert sel["run_all"], sel["tests"]
+
+
+@pytest.mark.parametrize("change", [
+    ('    registry.VALUES["a"] = 1', '    registry.VALUES["a"] = 2'),   # its own write
+    ('registry.remember("b")', 'registry.remember("c")'),               # what it calls writes
+], ids=["writes", "calls-a-writer"])
+def test_a_function_run_at_import_that_changes_state_still_runs_every_test(tests_for, change):
+    assert tests_for({"pkg/mark.py": change})["run_all"]
+
+
+@pytest.mark.parametrize("reader", [
+    "from pkg import lib as L\n\n\ndef test_reflect():\n    assert getattr(L, 'PAT' + 'TERN')\n",
+    "from pkg import lib\n\n\ndef test_reflect():\n    assert getattr(lib, 'PAT' 'TERN')\n",
+], ids=["alias", "joined-literal"])
+def test_a_constant_reached_by_an_alias_or_a_joined_name_still_runs_every_test(tests_for, reader):
+    sel = tests_for({"pkg/lib.py": ('re.compile(r"a+")', 're.compile(r"a*")'), "tests/test_reflect.py": reader})
     assert sel["run_all"], sel["tests"]
