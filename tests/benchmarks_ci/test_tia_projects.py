@@ -1,0 +1,52 @@
+"""The replay of real projects (benchmarks/tia_projects): which commits count, its numbers, its faults."""
+from __future__ import annotations
+
+import ast
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "benchmarks" / "tia_projects"))
+import faults
+import replay
+
+
+@pytest.mark.parametrize("files, counts", [
+    (["src/a.py"], True), (["src/a.py", "docs/x.rst"], True), (["README.md"], False),
+    (["src/a.py", "pyproject.toml"], False), (["a.go", "go.mod"], False), (["A.java", ".github/workflows/ci.yml"], False),
+    (["src/a.py", "uv.lock"], False)])
+def test_a_change_is_code_and_no_build_file(files, counts):
+    assert replay.is_change(files) is counts
+
+
+def test_the_numbers_count_tests_and_misses():
+    out = replay.summarize([{"test_share": 0.1}, {"test_share": 1.0}, {"test_share": 0.1}],
+                           [{"failing": ["a", "b"], "missed": ["b"]}, {"failing": [], "missed": []}, {"not_scored": "x"}])
+    assert out == {"changes": 3, "tests_saved": 0.6, "median_tests_saved": 0.9, "every_test": 1, "faults": 1,
+                   "failing": 2, "missed": 1}
+
+
+def test_a_python_fault_fails_the_function_and_nothing_as_it_loads():
+    src = 'def f():\n    """Doc."""\n    return 1\n\n\ndef stub(): ...\n\n\nclass A:\n    def g(self):\n        @f\n        def h(): return 2\n        return h\n'
+    got = faults.places("a.py", src)
+    assert [at for at, _ in got] == [3, 11]
+    for at, stmt in got:
+        ast.parse(faults.insert(src, at, stmt))
+    ns: dict = {}
+    exec(faults.insert(src, *got[0]), ns)
+    with pytest.raises(RuntimeError, match="fault"):
+        ns["f"]()
+
+
+def test_go_and_java_faults_go_inside_methods_only():
+    go = "func init() {\n}\n\nfunc (l *L) With(a int) *L {\n\treturn l\n}\n"
+    assert [at for at, _ in faults.places("a.go", go)] == [5]
+    java = "class A {\n    A() {\n    }\n    public A(int a) {\n        super(a);\n    }\n    public int n(String s) throws X {\n        if (s == null) {\n        }\n    }\n}\n"
+    assert [at for at, _ in faults.places("A.java", java)] == [8]
+
+
+def test_the_same_faults_every_time_and_none_in_tests():
+    files = {"src/a.py": "def f():\n    return 1\n\n\ndef g():\n    return 1\n", "tests/test_a.py": "def test_f():\n    pass\n"}
+    assert faults.pick(files, 5, "p") == faults.pick(files, 5, "p")
+    assert {p for p, *_ in faults.pick(files, 5, "p")} == {"src/a.py"} and len(faults.pick(files, 5, "p")) == 2

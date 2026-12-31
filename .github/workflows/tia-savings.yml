@@ -1,7 +1,7 @@
 name: TIA savings on real projects
 
-# How much test time Auryn's test-impact analysis saves on open source projects, over their own merged
-# changes (benchmarks/tia_projects): this checkout beside the latest release.
+# How many tests Auryn's test-impact analysis saves on open source projects, over their own merged changes,
+# and whether it skips one that would have failed (benchmarks/tia_projects): this checkout beside the release.
 on:
   workflow_dispatch:
   pull_request:
@@ -20,7 +20,7 @@ jobs:
   replay:
     name: ${{ matrix.project }} (${{ matrix.auryn }})
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -56,6 +56,8 @@ jobs:
           PROJECT: ${{ matrix.project }}
         run: python3 benchmarks/tia_projects/replay.py "$PROJECT" --auryn "$RUNNER_TEMP/auryn/bin/auryn" --work "$RUNNER_TEMP/work" --out result.json
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: "!cancelled()"
         with:
+          if-no-files-found: ignore
           name: tia-${{ matrix.project }}-${{ matrix.auryn }}
           path: result.json

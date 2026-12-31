@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""The test time Auryn's test-impact analysis saves on a real project, over its own merged changes.
+"""How many tests Auryn's test-impact analysis saves on a real project, and whether it is safe there.
 
-    replay.py PROJECT --auryn AURYN --out OUT.json [--changes 12]
+    replay.py PROJECT --auryn AURYN --out OUT.json [--changes 12] [--faults 5]
 
-PROJECT is one of projects.json: an open source repository pinned at a commit. Coverage is recorded at the
-commit before the oldest change replayed; then each change is taken in order as the GitHub Action takes a
-pull request (copy main's graph, bring it to the change, `tests-for`), and main moves on as a push moves it
-(the tests the change selected are recorded again, or all of them).
+PROJECT is one of projects.json: an open source repository pinned at a commit.
+
+Savings: coverage is recorded at the commit before the oldest change replayed; then each change is taken in
+order as the GitHub Action takes a pull request (copy main's graph, bring it to the change, `tests-for`), and
+main moves on as a push moves it (the tests the change selected are recorded again, or all of them). What
+counts is the share of the tests selected. How long they take is the project's, not Auryn's.
 
 A change is one commit of the default branch that touches code and no build, dependency or CI file: such a
 file runs every test on purpose. Changes to documentation alone are left out as well: they would save
 everything and flatter the number.
+
+Safety: functions of the files those changes touched are then made to fail, one at a time (faults.py). The
+whole suite runs, and every test that fails must have been selected. Selecting nothing would save the most.
 """
 from __future__ import annotations
 
@@ -26,6 +31,10 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+sys.path[:0] = [str(HERE), str(HERE.parent / "ci")]
+import faults  # noqa: E402
+import tia  # noqa: E402  (benchmarks/ci/tia.py: which tests fail, and whether a selection keeps one)
+
 CODE = re.compile(r"\.(py|go|java)$")
 BUILD = re.compile(r"(^|/)(\.github/|\.circleci/|.*\.lock$|requirements[^/]*(/|$)|pyproject\.toml$|setup\.(py|cfg)$|go\.(mod|sum|work)$"
                    r"|pom\.xml$|build\.gradle|tox\.ini$|pytest\.ini$|noxfile\.py$|Makefile$|\.pre-commit-config\.yaml$)")
@@ -36,12 +45,14 @@ def is_change(files: list[str]) -> bool:
     return any(CODE.search(f) for f in files) and not any(BUILD.search(f) for f in files)
 
 
-def summarize(changes: list[dict]) -> dict:
+def summarize(changes: list[dict], faults: list[dict]) -> dict:
     """The project's numbers: means over the changes, each change counting the same."""
-    ts, ns = [c["time_share"] for c in changes], [c["test_share"] for c in changes]
-    return {"changes": len(changes), "time_saved": round(1 - statistics.mean(ts), 4),
-            "tests_saved": round(1 - statistics.mean(ns), 4), "median_time_saved": round(1 - statistics.median(ts), 4),
-            "run_all": sum(c["run_all"] is not None for c in changes)}
+    shares = [c["test_share"] for c in changes]
+    scored = [f for f in faults if f.get("failing")]
+    return {"changes": len(changes), "tests_saved": round(1 - statistics.mean(shares), 4),
+            "median_tests_saved": round(1 - statistics.median(shares), 4),
+            "every_test": sum(s == 1.0 for s in shares), "faults": len(scored),
+            "failing": sum(len(f["failing"]) for f in scored), "missed": sum(len(f["missed"]) for f in scored)}
 
 
 def main() -> int:
@@ -51,6 +62,7 @@ def main() -> int:
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--work", type=Path, default=Path("tia-work"))
     ap.add_argument("--changes", type=int, default=12)
+    ap.add_argument("--faults", type=int, default=5)
     a = ap.parse_args()
     spec = json.loads((HERE / "projects.json").read_text())[a.project]
     work = a.work.resolve()
@@ -118,26 +130,63 @@ def main() -> int:
         sh(a.auryn, "graph", "copy", "main", "pr", "--replace")
         ingest("pr")
         sel = select("pr", parent)
-        every, tm = bool(sel["run_all"]), sel.get("time") or {}
+        every = bool(sel["run_all"])
         known = sel.get("known_tests") or 1
         n = known if every else sel.get("selected_tests", len(sel["tests"]))
         changes.append({
             "sha": sha[:10], "subject": git("log", "-1", "--format=%s")[:80], "selected": n, "known": known,
             "test_share": min(1.0, n / known),
-            "time_share": 1.0 if every or not tm.get("all_s") else min(1.0, tm["selected_s"] / tm["all_s"]),
             "run_all": str(sel["run_all"][0])[:120] if every else None,
             "why": why(sel)})
         c = changes[-1]
-        log(f"{c['sha']} {c['selected']}/{c['known']} tests, {c['time_share']:.0%} of the time"
+        log(f"{c['sha']} {c['selected']}/{c['known']} tests"
             f"{' EVERY TEST: ' + c['run_all'] if every else ''} | {c['subject']}")
         ingest("main")
         advance(collect, sel, work)
-    result = {"project": a.project, "repo": spec["repo"], "head": spec["head"], **summarize(changes),
-              "seconds": round(time.time() - t0), "detail": changes}
-    a.out.write_text(json.dumps(result, indent=1) + "\n")
-    print(json.dumps({k: v for k, v in result.items() if k != "detail"}))
+
+    def save(broken):
+        got = {"project": a.project, "repo": spec["repo"], "head": spec["head"], **summarize(changes, broken),
+               "seconds": round(time.time() - t0), "detail": changes, "fault_detail": broken}
+        a.out.write_text(json.dumps(got, indent=1) + "\n")
+        return got
+
+    save([])   # the savings, whatever happens to a suite with a fault in it
+    result = save(safety(a, spec, root, work, picked, git, sh, ingest, select, log, env))
+    print(json.dumps({k: v for k, v in result.items() if not k.endswith("detail")}))
     sh(a.auryn, "stop", ok=(0, 1, 2))
     return 0
+
+
+def safety(a, spec, root, work, picked, git, sh, ingest, select, log, env) -> list[dict]:
+    """Each fault: the tests that fail because of it, and those of them the selection left out."""
+    os.environ.clear()
+    os.environ.update(env)   # tia's suite runs take `python`, `go`, `mvn` from PATH: the project's
+    touched = {f for sha in picked for f in git("diff", "--name-only", f"{sha}^1", sha).split("\n") if CODE.search(f)}
+    files = {f: (root / f).read_text() for f in touched if (root / f).is_file()}
+    main, before = git("rev-parse", "HEAD"), set(tia._failing(root))
+    log(f"safety: {len(before)} tests fail with no fault")
+    out = []
+    for path, line, statement in faults.pick(files, a.faults, a.project):
+        name = files[path].split("\n")[max(0, line - 2)].strip()[:80]
+        (root / path).write_text(faults.insert(files[path], line, statement))
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", "fault", "--no-verify")
+        got = {"at": f"{path}:{line}", "code": name}
+        try:
+            failing = sorted(set(tia._failing(root)) - before)
+        except RuntimeError as e:   # nothing runs at all (the module no longer loads): no test to name
+            got["not_scored"] = str(e)[:200]
+        else:
+            sh(a.auryn, "graph", "copy", "main", "pr", "--replace")
+            ingest("pr")
+            sel = select("pr", main)
+            got.update(failing=failing, run_all=bool(sel["run_all"]), selected=len(sel["tests"]),
+                       missed=[] if sel["run_all"] else [t for t in failing if not tia._keeps(set(sel["tests"]), set(), t)])
+        out.append(got)
+        log(f"fault at {got['at']}: " + (f"{len(got['failing'])} tests fail, {len(got['missed'])} MISSED, "
+            f"{'every test' if got['run_all'] else got['selected']} selected {got['missed'][:3] or ''}"
+            if "failing" in got else "not scored: " + got["not_scored"][:80]))
+        git("reset", "-q", "--hard", main)
+    return out
 
 
 def why(sel: dict) -> dict[str, int]:
