@@ -29,7 +29,9 @@ starts up ran nothing of the test's), and each child that saved its coverage wri
 $AURYN_COV_CHILD's `out` file. A context with fewer saved than started belongs to a test whose
 coverage is incomplete: `coverage collect` marks it to run on every change. A non-Python child
 (git, a compiler) runs none of the project's Python; a Python it starts in turn inherits the
-environment and is measured. A Python started isolated and without `site` (`python -I -S
+environment and is measured. Where the project has coverage.py measure child processes itself (its
+`patch = subprocess`: a `.pth` file, read even under `-E`), a child this can't measure still records,
+under the context `under` put in coverage's own settings: its test's. A Python started isolated and without `site` (`python -I -S
 script.py`) can't measure itself either, but when the script can run no code but its own and the
 standard library's (`isolated_script`), what it runs is known: the whole script is credited to
 the context that started it, as source_compile credits what runs unseen, and it isn't counted.
@@ -44,6 +46,7 @@ import sys
 
 CFG = "AURYN_COV_CHILD"       # json: how the test run measures, while it records per-test contexts
 CTX = "AURYN_COV_CONTEXT"     # the context coverage records under now, in the test run
+PATCHED = "COVERAGE_PROCESS_CONFIG"  # coverage.py's `patch = subprocess`: its settings, for the children it measures
 IMPORT = "|child-import"      # a child's import-time code, under `<its context>|child-import` (issue #1223)
 RUN = "|child"                # the rest of what it runs, under `<its context>|child`
 _POPEN_CORE = ("COV_CORE_SOURCE", "COV_CORE_CONFIG", "COV_CORE_DATAFILE", "COV_CORE_BRANCH", "COV_CORE_CONTEXT")
@@ -62,6 +65,31 @@ def _cfg():
         return json.loads(raw)
     except ValueError:
         return None
+
+
+def under(ctx):
+    """Children started from now on are `ctx`'s. coverage.py's own measurement of them (`patch =
+    subprocess`) names no test: what a child only it can measure (`python -E`, a $PYTHONPATH of its
+    own) ran would count as run outside any test, and a change to any of that would run every one. A
+    static context in the settings it hands them says whose it is."""
+    os.environ[CTX] = ctx
+    raw = os.environ.get(PATCHED)
+    if not raw or not ctx:
+        return
+    _st.setdefault("patched", raw)
+    try:
+        import base64
+        conf = json.loads(base64.b64decode(raw))
+        conf.update(context=ctx + RUN, dynamic_context=None)
+        os.environ[PATCHED] = base64.b64encode(json.dumps(conf).encode()).decode()
+    except (ValueError, TypeError, AttributeError):  # another format: it stays as coverage wrote it
+        pass
+
+
+def between():
+    """No test is running: a child only coverage.py measures (a session's end starts one) is no test's again."""
+    if "patched" in _st:
+        os.environ[PATCHED] = _st["patched"]
 
 
 # -- in a child --------------------------------------------------------------------------------
@@ -161,7 +189,8 @@ def enter(ctx):
             seen.add(ctx)
             _record({"ctx": ctx, "started": 1, "by": os.getppid()})
         return
-    _st["ctx"] = os.environ[CTX] = ctx
+    _st["ctx"] = ctx
+    under(ctx)
     _apply()
     if ctx not in _st["ctxs"]:  # a later test's task: it counts on this worker's save too
         _st["ctxs"].append(ctx)
@@ -348,7 +377,7 @@ def _patch_bootstrap():
         if ctx is None:
             ctx = os.environ.get(CTX, "")
         elif ctx:  # a forkserver's environment is the test's that started it: the processes this one starts are this test's
-            os.environ[CTX] = ctx
+            under(ctx)
         cov = _st["cov"]
         if cov is not None and _st["pid"] == os.getpid() and not _st["done"]:  # spawned: measuring already
             try:
