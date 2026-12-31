@@ -5815,7 +5815,9 @@ def _import_effects(text: str | None) -> str:
         nonlocal effect
         defs = [m for m in ast.walk(local_classes[cls]) if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
                 and m.name == name]
-        other = any(isinstance(m, ast.Name) and isinstance(m.ctx, ast.Store) and m.id == name
+        other = any((isinstance(m, ast.Name) and isinstance(m.ctx, ast.Store) and m.id == name)
+                    or (isinstance(m, (ast.Import, ast.ImportFrom))
+                        and any((a.asname or a.name).split(".")[0] == name for a in m.names))
                     for m in ast.walk(local_classes[cls]))
         if (not defs or other) and effect == "none":
             effect = "calls"  # (inherited, or bound otherwise: code not read)
@@ -5876,6 +5878,9 @@ def _import_effects(text: str | None) -> str:
         own |= {x.id for x in ast.walk(fn) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
         shadowed_safe, shadowed_origin = safe & own, {k: origin.pop(k) for k in own & set(origin)}
         safe.difference_update(own)
+        # ...nor the module's functions and classes they may shadow (`def load(compute=activate)`)
+        shadowed_fns = {k: local_functions.pop(k) for k in own & set(local_functions)}
+        shadowed_cls = {k: local_classes.pop(k) for k in own & set(local_classes)}
         # what it is called through: a decorator's wrapper runs, not only its body
         for d in fn.decorator_list:
             if isinstance(d, ast.Name) and d.id in local_functions and d.id not in entered:
@@ -5888,6 +5893,8 @@ def _import_effects(text: str | None) -> str:
         reading_nested.pop()
         safe.update(shadowed_safe)
         origin.update(shadowed_origin)
+        local_functions.update(shadowed_fns)
+        local_classes.update(shadowed_cls)
         own_object.clear()
         own_object.update(outer)
 
@@ -7521,6 +7528,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 loads = True
             elif base in text and names.search(lits):
                 loads = True  # (its dotted or slashed path in a string: `import_module(f".{n}", "pkg.plugins")`)
+            elif base in text and imported.search(text) and re.search(r"\.__name__\b", text):
+                loads = True  # (a name built on the package's, imported under another name: `f"{h.__name__}.{n}"`)
             elif posixpath.dirname(f) == folder:
                 # the package's own `__init__.py` listing it, or a module naming its own folder: `__path__`,
                 # `__package__`, a package `__name__` handed on (`import_module(__name__ + "." + n)`), or the

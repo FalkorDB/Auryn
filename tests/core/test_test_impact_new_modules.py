@@ -394,6 +394,10 @@ def test_import_effects_review_round_five():
     wrapper = "def wrapper(f):\n    def wrapped():\n        {}\n        return f()\n    return wrapped\n\n\n@wrapper\ndef initialize():\n    return 1\n\n\nVALUE = initialize()\n"
     assert e("import os\n\n\n" + wrapper.format("os.environ['X'] = '1'")) == "global"
     assert e("from pkg import activate\n\n\n" + wrapper.format("activate()")) != "none"
+    # a method name bound by an import in the class body; a parameter shadowing a module function
+    assert e("class R:\n    def load(x):\n        return 1\n\n    from pkg import activate as load\n\n\nVALUE = R.load(1)\n") == "calls"
+    assert e("from pkg.registry import activate\n\n\ndef compute():\n    return 1\n\n\nclass R:\n    @staticmethod\n"
+             "    def load(compute=activate):\n        return compute()\n\n\nVALUE = R.load()\n") == "calls"
 
 def test_a_loader_naming_the_package_it_imports_relative_to_adds_its_tests(graph, tmp_path, monkeypatch):
     """`import_module(f".{name}", "pkg.helpers")` enumerates nothing, but loads any module there."""
@@ -423,5 +427,15 @@ def test_a_test_going_down_from_the_working_directory_adds_its_tests(graph, tmp_
             "    for f in Path.cwd().rglob('celery.py'):\n        runpy.run_path(str(f))\n"
             "    from pkg.other import other\n    assert other() == 7\n")
     monkeypatch.setitem(BASE, "tests/test_other.py", scan)
+    sel = _select(graph, tmp_path, {"pkg/helpers/celery.py": NEW_MODULE}, {"pkg/stitch.py": stitch})
+    assert any(w.startswith("may load new") for w in sel.tests.get("tests/test_other.py::test_other", ())), sel.tests
+
+
+def test_a_name_built_on_an_aliased_package_is_its_loader(graph, tmp_path, monkeypatch):
+    """`from pkg import helpers as h`, then `import_module(f"{h.__name__}.{n}")`: no folder listed, a module of it loaded."""
+    stitch = "from pkg.helpers import celery\n\n\ndef stitch():\n    return celery.f(1)\n"
+    loader = ("import importlib\n\nfrom pkg import helpers as h\n\n\ndef test_other():\n    for n in ['celery']:\n"
+              "        importlib.import_module(f'{h.__name__}.{n}')\n    from pkg.other import other\n    assert other() == 7\n")
+    monkeypatch.setitem(BASE, "tests/test_other.py", loader)
     sel = _select(graph, tmp_path, {"pkg/helpers/celery.py": NEW_MODULE}, {"pkg/stitch.py": stitch})
     assert any(w.startswith("may load new") for w in sel.tests.get("tests/test_other.py::test_other", ())), sel.tests
