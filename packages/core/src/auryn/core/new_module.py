@@ -28,6 +28,10 @@ _IMPORT = re.compile(
 _COMMENT = re.compile(r"#[^\n]*")
 _NAME = re.compile(r"[^\W\d][\w]*(?:\s*\.\s*[^\W\d][\w]*)*")
 _NAME_STRING = re.compile(r"[\"']([\w./:{}-]+)[\"']")
+# a module imported by its name in a string: given there (`import_module("x")`, `python -m x`), or not
+_BY_STRING = re.compile(r"(?:\b(?:import_module|__import__|run_module|find_spec|importorskip)\s*\(\s*|[\"']-m[\"'],\s*"
+                        r"|\bpytest_plugins\s*=\s*)[\"'](\w+)[\"']")
+_BY_COMPUTED = re.compile(r"\b(?:import_module|__import__|run_module)\s*\(\s*(?![\"'\s])|\bpytest_plugins\s*=\s*[\[(]")
 _LISTS_MODULES = re.compile(r"\b(?:iter_modules|walk_packages)(?:\s*\(\s*(?P<arg>[^\n]*)|\s+(?P<alias>as)\b)|\bpkgutil\s+import\s*(?P<star>\*)")
 # a folder named from where the tests run (`Path("src")`, `"src/pkg"`, `Path(".")`, `glob("**/*.py")`)
 _FIRST_FOLDER = re.compile(r"[\"'](?:\./)?(\w[\w.-]*|\.|\*\*?)(?:/[^\"'\n]*)?[\"']")
@@ -81,6 +85,8 @@ def _suffixes(path: str, files: Iterable[str]) -> list[str]:
     if posixpath.basename(path) == "__init__.py":
         folder = posixpath.dirname(folder)
     bare = (f"{folder}/__init__.py" if folder else "__init__.py") not in files
+    if parts[-1] == "__main__":  # (every script says that word, of itself)
+        bare = False
     return [".".join(parts[k:]) for k in range(len(parts) - (0 if bare or len(parts) == 1 else 1))]
 
 
@@ -121,11 +127,15 @@ class Loaders:
         # the files with a string that is a dotted name or a path (`"pkg.mod"`, `f"{pkg}.mod"`,
         # `"pkg/mod.py"`, `"mod"`), by each of its parts, and each two in a row
         self.named: dict[tuple[str, ...], set[str]] = defaultdict(set)
-        self.alone: dict[str, set[str]] = defaultdict(set)  # (a string that is the name and no more)
+        # (a string that is the name and no more: a dictionary's key as often, so where a string is imported)
+        self.alone: dict[str, set[str]] = defaultdict(set)
         for f, t in texts.items():
+            for name in _BY_STRING.findall(t):
+                self.alone[name].add(f)
+            computed = _BY_COMPUTED.search(t) is not None
             for string in set(_NAME_STRING.findall(t)):
                 parts = [x for x in re.split(r"[./:{}]+", string) if x]
-                if len(parts) == 1:
+                if len(parts) == 1 and computed:
                     self.alone[parts[0]].add(f)
                 for k, x in enumerate(parts):
                     self.named[(x,)].add(f)
@@ -158,7 +168,8 @@ class Loaders:
         if any(g != f and _lists_its_package(t, f) for g, t in self.listers.items()):
             return True
         name = rf"(?<![\w-]){re.escape(parts[-2])}[./]{re.escape(parts[-1])}(?![\w-])" if len(parts) > 1 else None
-        alone = rf"(?<![\w./-]){re.escape(parts[-1])}(?![\w-])" if parts[-1] in _suffixes(f, self.texts) else None
+        # (`-p plugin`, `x = plugin:main`, `"plugin"`: the bare word may be anything)
+        alone = rf"(?:-p[ \t]*|=[ \t]*|[\"']){re.escape(parts[-1])}(?::[\w.]+)?(?=[\"'\s]|$)" if parts[-1] in _suffixes(f, self.texts) else None
         return any(p and re.search(p, self.configs) for p in (name, alone))
 
     def of(self, path: str) -> set[str] | None:

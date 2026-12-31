@@ -196,11 +196,21 @@ def test_another_folders_build_script_is_only_one_more_file():
     assert _loaders("src/pkg/mod.py", files) == {"demo/setup.py"}
 
 
+def test_a_scripts_own_main_check_names_no_module():
+    files = {"src/pkg/__init__.py": "", "src/pkg/__main__.py": "from pkg import mod",
+             "tests/test_x.py": 'if __name__ == "__main__":\n    run()'}
+    assert _loaders("src/pkg/mod.py", files) == {"src/pkg/__main__.py"}
+
+
 def test_a_package_or_a_top_level_module_loading_it_is_found_by_its_name_alone():
     files = {"src/pkg/__init__.py": "from pkg import mod", "tests/test_x.py": "import_module('pkg')"}
     assert _loaders("src/pkg/mod.py", files) == {"src/pkg/__init__.py", "tests/test_x.py"}
     files = {"src/pkg/__init__.py": "", "src/helper.py": "from pkg import mod", "tests/test_x.py": "import_module('helper')"}
     assert _loaders("src/pkg/mod.py", files) == {"src/helper.py", "tests/test_x.py"}
+    files["tests/test_x.py"] = "for name in ['helper']:\n    import_module(name)"
+    assert _loaders("src/pkg/mod.py", files) == {"src/helper.py", "tests/test_x.py"}
+    files["tests/test_x.py"] = "assert run()['helper'] == 1"  # (a word)
+    assert _loaders("src/pkg/mod.py", files) == {"src/helper.py"}
 
 
 @pytest.mark.parametrize("text, reads", [
