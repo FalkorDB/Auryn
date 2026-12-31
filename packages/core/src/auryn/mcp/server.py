@@ -39,7 +39,9 @@ from falkordb import FalkorDB
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.resolve import ListRoots, Resolve
-from mcp_types import CallToolResult, ListRootsResult, TextContent, ToolAnnotations
+from mcp.shared.exceptions import MCPError
+from mcp_types import CallToolResult, ListRootsRequest, ListRootsResult, TextContent, ToolAnnotations
+from mcp_types.version import is_version_at_least
 from redis.exceptions import ResponseError
 
 from auryn.core import ask as ask_mod
@@ -145,10 +147,18 @@ def _uri_path(uri: str) -> str | None:
     return url2pathname(f"//{parts.netloc}{parts.path}") if os.name == "nt" else None
 
 
-def _open_folders(ctx: Context) -> ListRoots | None:
+async def _open_folders(ctx: Context) -> ListRoots | ListRootsResult | None:
     """Ask the client which folders the user has open (MCP roots); None from one that can't say."""
     capabilities = ctx.client_capabilities
-    return ListRoots() if capabilities is not None and capabilities.roots is not None else None
+    if capabilities is None or capabilities.roots is None:
+        return None
+    if ctx.protocol_version is not None and is_version_at_least(ctx.protocol_version, "2026-07-28"):
+        return ListRoots()  # the client sends its answer with the call
+    try:  # asked here, not by the SDK, whose error would also refuse a call that names its target
+        return await ctx.session.send_request(ListRootsRequest(), ListRootsResult)
+    except MCPError as e:
+        logger.warning("the client could not list its open folders: %s", e)
+        return None
 
 
 def _local_folders(roots: ListRootsResult | None) -> tuple[Path, ...]:
@@ -209,6 +219,11 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         if not graph_per_folder:
             return state["name"]
         return _graph_of(_open_folder())
+
+    def _graph_for(root: Path) -> str:
+        """The graph a write of the local `root` acts on without `graph`: the default one, or `root`'s own
+        when not exactly one folder is open, as the path then says which project is meant."""
+        return _folder_graph(root) if graph_per_folder and len(open_folders.get()) != 1 else _default_graph()
 
     def _graph_of(folder: Path) -> str:
         """The default graph of an open folder: what use_graph chose for it, else its own."""
@@ -543,13 +558,12 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(f"resync must be one of {', '.join(VALID_TRIGGERS)}, got {resync!r}")
         path = _local(path)
         root = resolve_project_root(path)
-        if graph is None and graph_per_folder and len(open_folders.get()) != 1:  # the path says which
-            graph = _folder_graph(root)
-        g, gname = _write_graph(graph)
         # Its turn among this repo's hook / watcher syncs, which write the same project subgraph
         # (core/sync_lock.py).
         with contextlib.ExitStack() as turn:
             turn.enter_context(sync_lock(root, queue_one=False))
+            # in its turn: an index that waited for another one uses the graph that one registered
+            g, gname = _write_graph(graph or _graph_for(root))
             others = ingest.deep_threads()  # other repos' background deep passes, still running
             # An ad-hoc (`--host`) server connection is one a detached daemon may not match (embed is
             # forced inline for the same reason) -> deepen inline rather than queue a job it can't reach.
@@ -586,6 +600,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         """Like `index_repository` but clones a git `repo_uri` first (`ref` picks a branch/tag/commit); `deep` works the same. Only a local path gets commit/save resync."""
         if not remote_guard.is_remote(repo_uri):
             repo_uri = _local(repo_uri)
+            graph = graph or _graph_for(resolve_project_root(repo_uri))
         g, gname = _write_graph(graph)
         _deep = "inline" if deep == "async" and embed == "inline" else deep  # ad-hoc -> daemon can't reach
         try:

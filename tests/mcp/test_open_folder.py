@@ -13,7 +13,7 @@ import git
 import pytest
 from click.testing import CliRunner
 from mcp.client import Client
-from mcp_types import ListRootsResult, Root
+from mcp_types import ErrorData, ListRootsResult, Root
 
 from auryn.cli import cli
 from auryn.core.app_config import RepoRegistration, get_repo, register_repo
@@ -315,3 +315,49 @@ def test_an_index_that_waited_keeps_the_choice_made_meanwhile(falkordb_connectio
     assert done["resync"]["trigger"] == "manual" and _hooks(root) == []
     _call(server, "index_repository", {"deep": "off", "resync": "save"}, root)
     assert kept_in_turn == ["manual", "save"]  # written before the next index gets its turn
+
+
+def test_an_index_that_waited_uses_the_graph_chosen_meanwhile(falkordb_connection, graph, repos, monkeypatch):
+    root = repos["two"]
+
+    @contextlib.contextmanager
+    def another_index_first(*_args, **_kwargs):  # it put this repo into a named graph
+        register_repo(RepoRegistration(local_dir=str(root), graph_name=graph.name))
+        yield True
+
+    register_repo(RepoRegistration(local_dir=str(root), graph_name=default_graph_name(root)))
+    monkeypatch.setattr("auryn.mcp.server.sync_lock", another_index_first)
+    server = _follower(falkordb_connection, graph, resync="manual")
+    for args, folders in (({}, [root]), ({"path": str(root)}, list(repos.values()))):
+        done = _call(server, "index_repository", {"deep": "off", **args}, *folders).structured_content
+        assert done["graph"] == graph.name
+        assert get_repo(str(root)).graph_name == graph.name
+    assert default_graph_name(root) not in falkordb_connection.list_graphs()
+
+
+def test_ingest_repository_of_a_full_path_uses_that_repos_graph(falkordb_connection, graph, repos):
+    server = _follower(falkordb_connection, graph, tools="all", resync="manual")
+    root = repos["two"]
+    git.Repo(root).git.add(A=True)
+    git.Repo(root).git.execute(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"])
+    for folders in ([], list(repos.values())):
+        done = _call(server, "ingest_repository", {"repo_uri": str(root), "deep": "off"}, *folders)
+        assert not done.is_error, done.content
+        assert done.structured_content["graph"] == default_graph_name(root)
+
+
+def test_a_client_that_fails_to_list_its_folders_can_still_name_a_target(falkordb_connection, graph, repos):
+    server = _follower(falkordb_connection, graph, resync="manual")
+    root = repos["two"]
+
+    async def broken(_context):
+        return ErrorData(code=-32603, message="no roots today")
+
+    async def run(tool, args):
+        async with Client(server, mode="legacy", list_roots_callback=broken) as client:
+            return await client.call_tool(tool, args)
+
+    refused = asyncio.run(run("locate", {"name": "charge"}))
+    assert refused.is_error and "no project folder" in refused.content[0].text
+    done = asyncio.run(run("index_repository", {"path": str(root), "deep": "off"}))
+    assert not done.is_error and done.structured_content["graph"] == default_graph_name(root)
