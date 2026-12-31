@@ -70,7 +70,12 @@ def _in_python_string(text: str, at: int) -> bool:
             if t.start > pos and not docstring:
                 break
     except (tokenize.TokenError, SyntaxError) as e:  # (the file goes on past its head: in a string, maybe)
-        return not docstring and (inside or bool(re.search("multi-line string|triple-quoted", str(e))))
+        if docstring or inside or re.search("multi-line string|triple-quoted", str(e)):
+            return not docstring
+        # `'a\\` goes on to the next line: every line from the quote to the banner ends with a backslash
+        at = e.args[1] if isinstance(e, tokenize.TokenError) and "unterminated string" in str(e) else pos
+        before = text.split("\n")[at[0] - 1:pos[0] - 1]
+        return bool(before) and all(line.endswith("\\") for line in before)
     return inside and not docstring
 
 
