@@ -111,50 +111,70 @@ def _assemble(name: str, doc: str, body: str, budget: int = MAX_CHARS) -> str:
     return _join(head, body[:remaining]).strip()
 
 
+_MAX_TRIM_ATTEMPTS = 32
+"""Upper bound on measured candidate probes while trimming, so a pathological tokenizer cannot
+turn one document into thousands of tokenizations."""
+
+
 def _fit_tokens(text: str, count_tokens: Callable[[str], int], max_tokens: int) -> str:
-    """A prefix of `text` whose measured token count is <= `max_tokens`, or "" when none is found.
-    Shrinks proportionally and re-measures every candidate: token counts are NOT monotonic in
-    character-prefix length (a tokenizer can merge `a` + `b` + `c` into one `abc` token), so
-    binary-searching on an over-budget prefix can discard a longer prefix that actually fits."""
-    if not text:
-        return ""
-    tokens = count_tokens(text)
+    """A stripped prefix of `text` whose measured token count is <= `max_tokens`, or "" when none
+    is found within the probe bound. Each candidate is stripped BEFORE measuring (stripping can
+    break a merged token and raise the count), and re-measured after every shrink: token counts are
+    NOT monotonic in character-prefix length (a tokenizer can merge `a` + `b` + `c` into one `abc`
+    token), so binary-searching on an over-budget prefix can discard a longer prefix that fits."""
     n = len(text)
-    while tokens > max_tokens and n > 0:
-        n = min(n - 1, max(1, (n * max_tokens) // max(tokens, 1)))
+    for _ in range(_MAX_TRIM_ATTEMPTS):
         if n <= 0:
             return ""
-        tokens = count_tokens(text[:n])
-    return text[:n].strip() if n > 0 else ""
+        candidate = text[:n].strip()
+        if not candidate:
+            return ""
+        tokens = count_tokens(candidate)
+        if tokens <= max_tokens:
+            return candidate
+        n = min(n - 1, max(1, (n * max_tokens) // max(tokens, 1)))
+    return ""
 
 
 def _assemble_tokens(name: str, doc: str, body: str, count_tokens: Callable[[str], int],
                      max_tokens: int) -> str:
     """The token-exact counterpart of `_assemble` (#882). `name` leads, then `doc`, then `body`,
-    and the result never exceeds `max_tokens` real tokens for the embedder's tokenizer. The
-    complete head (`name` + `doc`) is preserved whenever it fits; only the body is trimmed. A head
-    that alone exceeds the budget is itself trimmed so no document can bypass the per-document
-    attention-memory ceiling. Every returned candidate is measured -- no prefix-monotonicity
-    assumption (see `_fit_tokens`)."""
-    full = _join(name, doc, body)
+    and the returned text (measured after stripping) never exceeds `max_tokens` real tokens for
+    the embedder's tokenizer. The complete head (`name` + `doc`) is preserved whenever it fits;
+    only the body is trimmed. A head that alone exceeds the budget is itself trimmed so no
+    document can bypass the per-document attention-memory ceiling. Every returned candidate is
+    measured -- no prefix-monotonicity assumption (see `_fit_tokens`)."""
+    full = _join(name, doc, body).strip()
     if not full or count_tokens(full) <= max_tokens:
-        return full.strip()
-    head = _join(name, doc)
+        return full
+    head = _join(name, doc).strip()
     if not head:
         return _fit_tokens(full, count_tokens, max_tokens)
-    if count_tokens(head) > max_tokens:
+    head_tokens = count_tokens(head)
+    if head_tokens > max_tokens:
         return _fit_tokens(head, count_tokens, max_tokens)
     if not body:
-        return head.strip()
+        return head
+    # Size body-prefix probes by the allowance actually left after the fixed head (not the whole
+    # document budget): when the head already consumes most of the budget, using max_tokens here
+    # makes the shrink ratio ~1 and repeats tokenization near the ceiling (#882 review).
+    allowance = max_tokens - head_tokens
+    if allowance <= 0:
+        return head
     prefix = head + "\n"
     n = len(body)
-    while n > 0:
-        candidate = prefix + body[:n]
+    for _ in range(_MAX_TRIM_ATTEMPTS):
+        if n <= 0:
+            break
+        candidate = (prefix + body[:n]).strip()
         tokens = count_tokens(candidate)
         if tokens <= max_tokens:
-            return candidate.strip()
-        n = min(n - 1, max(1, (n * max_tokens) // max(tokens, 1)))
-    return head.strip()
+            return candidate
+        # Body tokens are what the candidate costs beyond the head; shrink the body prefix by the
+        # ratio of the body allowance to that measured body cost.
+        body_tokens = max(1, tokens - head_tokens)
+        n = min(n - 1, max(1, (n * allowance) // body_tokens))
+    return head
 
 
 def _declaration_header(source: str, *, lean: bool = False) -> str:

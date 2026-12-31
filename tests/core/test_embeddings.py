@@ -212,6 +212,76 @@ def test_code_like_document_uses_the_token_budget():
     assert doc.startswith("f\nd\n")
 
 
+def test_stripped_candidates_are_measured_in_both_trim_paths():
+    """#882 review: stripping a prefix after measuring can break a merged token and push the result
+    over budget ("h\nab " is 3 tokens, stripped "h\nab" is 4). Both the body loop and
+    `_fit_tokens` must strip first, then measure the exact candidate they return."""
+    def merging_counter(text: str) -> int:
+        i = tokens = 0
+        while i < len(text):
+            if text.startswith("ab ", i):
+                i += 3
+            else:
+                i += 1
+            tokens += 1
+        return tokens
+
+    assert merging_counter("h\nab ") == 3
+    assert merging_counter("h\nab") == 4
+    doc = build_document(
+        "Function", {"name": "h", "source": "ab xxx"},
+        count_tokens=merging_counter, max_tokens=3,
+    )
+    assert merging_counter(doc) <= 3
+    assert doc.startswith("h")
+
+    from auryn.core.embeddings.documents import _fit_tokens
+    fitted = _fit_tokens("h\nab ", merging_counter, 3)
+    assert merging_counter(fitted) <= 3
+    assert fitted.startswith("h")
+
+
+def test_body_prefix_sizing_uses_the_remaining_allowance_and_bounds_probes():
+    """#882 review: with a 2,190-token head near the 2,200 budget, sizing the next body prefix by
+    the whole budget made the ratio ~1 and cost 158 tokenizations. The remaining body allowance
+    finds a fitting prefix in a handful of probes while keeping the complete head."""
+    from auryn.core.embeddings.documents import MAX_TOKENS
+
+    calls = 0
+
+    def counter(text: str) -> int:
+        nonlocal calls
+        calls += 1
+        return (len(text) + 3) // 4  # ~4 chars/token, like ordinary code
+
+    head_doc = "d" * 8_758
+    head = "f\n" + head_doc
+    assert (len(head) + 3) // 4 == 2_190
+    doc = build_document(
+        "Function", {"name": "f", "doc": head_doc, "source": "x" * 100_000},
+        count_tokens=counter, max_tokens=MAX_TOKENS,
+    )
+    assert doc.startswith(head)                                 # complete fitting head preserved
+    assert (len(doc) + 3) // 4 <= MAX_TOKENS
+    assert calls <= 10                                          # bounded, was 158 with whole-budget ratio
+
+    # A counter that never lets the body fit stops at the probe bound and returns the fitting head.
+    from auryn.core.embeddings.documents import _MAX_TRIM_ATTEMPTS
+    stuck_calls = 0
+
+    def stuck_counter(text: str) -> int:
+        nonlocal stuck_calls
+        stuck_calls += 1
+        return len(text) if text == "h" else MAX_TOKENS + 1
+
+    stuck = build_document(
+        "Function", {"name": "h", "source": "x" * 1_000},
+        count_tokens=stuck_counter, max_tokens=MAX_TOKENS,
+    )
+    assert stuck == "h"
+    assert stuck_calls <= 2 + _MAX_TRIM_ATTEMPTS               # full + head + bounded body probes
+
+
 def test_token_truncation_does_not_assume_prefix_monotonicity():
     """#882 review: a merging tokenizer makes token counts non-monotonic in character-prefix length
     (`abc` is one token while `ab` is two). An over-budget prefix must not discard the longer head
