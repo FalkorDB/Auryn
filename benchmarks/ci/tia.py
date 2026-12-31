@@ -343,18 +343,21 @@ def _failing_junit(repo: pathlib.Path, env: dict) -> list[str]:
     if res.returncode != 0 or not any(reports.glob("TEST-*.xml")):
         raise RuntimeError(f"mvn test exited {res.returncode} (reports: {any(reports.glob('TEST-*.xml'))}):\n"
                            f"{(res.stdout + res.stderr)[-2000:]}")
-    return _junit_failures(reports)
+    return _junit_failures(reports, repo)
 
 
-def _junit_failures(reports: pathlib.Path) -> list[str]:
-    """The failed or errored tests in surefire's TEST-*.xml reports, as Auryn names them."""
+def _junit_failures(reports: pathlib.Path, repo: pathlib.Path) -> list[str]:
+    """The failed or errored tests in surefire's TEST-*.xml reports, as Auryn names them. A build may
+    have more test folders than src/test/java (jsoup's src/test/java11): the class's file says which."""
     failed = set()
     for xml in reports.glob("TEST-*.xml"):
         for case in ET.parse(xml).getroot().iter("testcase"):
             if case.find("failure") is None and case.find("error") is None:
                 continue
             outer, *inner = case.get("classname", "").split("$")
-            path = "src/test/java/" + outer.replace(".", "/") + ".java"
+            file = outer.replace(".", "/") + ".java"
+            held = sorted(p for p in repo.glob("src/test/*/") if (p / file).is_file())
+            path = f"{held[0].relative_to(repo).as_posix() if held else 'src/test/java'}/{file}"
             method = re.split(r"[(\[]", case.get("name", ""), maxsplit=1)[0]
             failed.add("::".join([path, outer.rsplit(".", 1)[-1], *inner, method]))
     return sorted(failed)

@@ -58,3 +58,14 @@ def test_a_failing_cases_whole_id_is_read():
            "FAILED tests/a.py::test_c[a[0]-b]\nFAILED tests/a.py::test_e[1] - assert [1] == [2]\n")
     assert tia._pytest_failures(out) == ["tests/a.py::A::test_b", "tests/a.py::test_c[a[0]-b]",
                                          "tests/a.py::test_d[Sun, 06 Nov 1994 - x]", "tests/a.py::test_e[1]"]
+
+
+def test_a_java_test_is_named_by_the_folder_its_file_is_in(tmp_path):
+    for folder, cls in (("java", "ATest"), ("java11", "BTest")):
+        f = tmp_path / "src" / "test" / folder / "org" / f"{cls}.java"
+        f.parent.mkdir(parents=True)
+        f.write_text("")
+    (tmp_path / "TEST-x.xml").write_text("<testsuite>" + "".join(
+        f'<testcase classname="org.{c}" name="t"><failure/></testcase>' for c in ("ATest", "BTest")) + "</testsuite>")
+    assert tia._junit_failures(tmp_path, tmp_path) == ["src/test/java/org/ATest.java::ATest::t",
+                                                       "src/test/java11/org/BTest.java::BTest::t"]

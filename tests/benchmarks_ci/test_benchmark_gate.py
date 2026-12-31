@@ -321,7 +321,7 @@ def test_junit_failures_are_named_as_auryn_names_them(tmp_path):
         '<testcase classname="org.ex.FooTest" name="broken()"><failure/></testcase>'
         '<testcase classname="org.ex.FooTest$Inner" name="param(String)[2]"><error/></testcase>'
         '<testcase classname="Plain" name="p()"><failure/></testcase></testsuite>')
-    assert tia._junit_failures(tmp_path) == [
+    assert tia._junit_failures(tmp_path, tmp_path) == [
         "src/test/java/Plain.java::Plain::p",
         "src/test/java/org/ex/FooTest.java::FooTest::Inner::param",
         "src/test/java/org/ex/FooTest.java::FooTest::broken",
