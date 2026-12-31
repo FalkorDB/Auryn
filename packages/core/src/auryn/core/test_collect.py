@@ -1077,15 +1077,10 @@ def _fixture_users(prefix: str) -> dict[str, tuple[str, set[str]]]:
     return out
 
 
-_COVERAGE_WARNING = "coverage.exceptions.CoverageWarning"
-
-
-def _quiet_coverage(py: list[str], cwd: str, env: dict) -> list[str]:
-    """pytest arguments keeping coverage.py's own warnings from failing a project that makes warnings
-    errors (`filterwarnings = error`): our `--cov=.` beside its `include` setting warns as coverage
-    starts, and nothing was recorded. None for a coverage.py without the class: naming it would fail."""
-    has = _sh(py + ["-c", "from coverage.exceptions import CoverageWarning"], cwd, env, 60).returncode == 0
-    return ["-W", f"ignore::{_COVERAGE_WARNING}"] if has else []
+# Our `--cov=.` beside a project's coverage `include` makes coverage.py warn as it starts; in a project that
+# makes warnings errors (`filterwarnings = error`) that ended the run with nothing recorded. This warning
+# only: its others (conflicting dynamic contexts) mean a recording under the wrong test ids.
+_QUIET_COVERAGE = ["-W", "ignore:--include is ignored because --source is set"]
 
 
 def _import_contexts(py, cwd, env, r, tmp, xdist: bool, log) -> tuple[str | None, dict[str, set[str]]]:
@@ -1097,7 +1092,7 @@ def _import_contexts(py, cwd, env, r, tmp, xdist: bool, log) -> tuple[str | None
     prefix, data, js = (os.path.join(tmp, n) for n in ("imports", ".coverage-imports", "import-coverage.json"))
     ienv = dict(env, COVERAGE_FILE=data, AURYN_IMPORTS_OUT=prefix)
     cmd = py + ["-m", "pytest", "-p", "no:cacheprovider", "--collect-only", "-q", "--cov=.", "--cov-context=test",
-                "--cov-report=", "-p", "auryn_imports", *_quiet_coverage(py, cwd, env),
+                "--cov-report=", "-p", "auryn_imports", *_QUIET_COVERAGE,
                 # in this process, whatever the project's addopts say (`-n auto --dist loadgroup`):
                 # with any xdist distribution left on, pytest-cov sets up for workers that never
                 # start and records no import contexts at all
@@ -1220,8 +1215,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         # Python one where coverage.py was installed without its C extension
         has_ctracer = _sh(py + ["-c", "import coverage.tracer"], cwd, env, 60).returncode == 0
         env["COVERAGE_CORE"] = "ctrace" if has_ctracer else "pytrace"
-        quiet = _quiet_coverage(py, cwd, env)
-        run, listing = run + quiet, listing + quiet   # the listing too: a project's addopts may hold --cov
+        run, listing = run + _QUIET_COVERAGE, listing + _QUIET_COVERAGE   # the listing too: a project's addopts may hold --cov
         lst = _sh(listing, cwd, env, r.timeout)
         if lst.returncode not in (0, 5):  # 5: no tests; else collection broke (an import error): the list is partial
             raise ValueError(f"pytest --collect-only exited with code {lst.returncode}: {_tail(lst.stdout + lst.stderr)}")
