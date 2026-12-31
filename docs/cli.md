@@ -143,6 +143,26 @@ ingest), e.g. `auryn ingest --graph-name system dir .`. The options of `dir` its
   only — much quicker; no .NET SDK needed for C#).
 - `--workers N` — parse-pool size (default: CPU count).
 
+The deep pass of Go, Rust and TypeScript/JavaScript needs a tool Auryn doesn't ship: `scip-go`,
+`rust-analyzer` or `scip-typescript`. Without it, calls are linked by name only. When one is missing,
+`ingest` asks before it builds the graph whether to install it, and shows the command it would run
+(`go install …`, `rustup component add rust-analyzer`, `npm install -g …`):
+- Yes installs the tool, and the graph gets its exact links. If the install fails, the graph is built without it.
+- No is remembered for that repo. The command is still shown after the ingest. To be asked again, delete
+  the repo's entry under `[declined_tools]` in `~/.auryn/config.toml`. `auryn forget` on the
+  repo deletes it too, also when no graph was built.
+- Nothing is asked or installed without a terminal (CI, a script), with the output in a file or a pipe
+  (`> ingest.log`, `2> errors.log`, `| tee`), or in the background (`&`). The command is only shown.
+- When an agent builds the graph, it asks you in the chat. Only a no given in a terminal is remembered, so
+  another session can ask again.
+- It asks about a language that is at least a tenth of the repo's code files, or 50 files. Generated files
+  are left out of both numbers. It doesn't ask when `go`, `rustup` or `npm` itself is missing.
+
+Once a tool is installed by hand, run `ingest` again: an unchanged repo then gets only its deep pass.
+`auryn install` asks the same before its first index. When an agent builds the graph
+(`index_repository`), the answer it gets names the missing tools and tells it to ask you. Resyncs after a
+commit or save never ask.
+
 Python's fast and deep passes use the same filtered file list, honoring the include/exclude
 options and, for local git working trees, `.gitignore`. Generated files and vendored directories
 (including CMake's `_deps/` downloads) are skipped by default; set `AURYN_INCLUDE_GENERATED=1`

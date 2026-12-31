@@ -52,6 +52,10 @@ class ForgetError(Exception):
     """A forget that can't proceed (unknown graph/project, or an ambiguous shared graph)."""
 
 
+class NothingToForget(ForgetError):
+    """There is no such graph, or no repo in it: a first index that failed can leave an empty one."""
+
+
 def _projects_in(graph) -> dict[str, dict]:
     """Project nodes grouped by name -> {langs:set, shas:dict, deep_unavailable:dict}; {} if not an Auryn
     graph. A `deep_unavailable` reason counts only when stamped at the project's current commit."""
@@ -96,11 +100,11 @@ def plan_forget(client, graph_name: str, project_name: str | None = None) -> For
     --dry-run). Raises ForgetError for an unknown graph/project or an ambiguous shared graph
     (multiple repos, no --project)."""
     if graph_name not in client.list_graphs():
-        raise ForgetError(f"no such graph: {graph_name!r}")
+        raise NothingToForget(f"no such graph: {graph_name!r}")
     g = client.select_graph(graph_name)
     by_name = _projects_in(g)
     if not by_name:
-        raise ForgetError(f"{graph_name!r} is not an Auryn graph (no Project node)")
+        raise NothingToForget(f"{graph_name!r} is not an Auryn graph (no Project node)")
 
     if project_name is None:
         if len(by_name) > 1:
