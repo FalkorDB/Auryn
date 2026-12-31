@@ -180,6 +180,11 @@ def test_every_test_runs_for_a_file_that_becomes_a_packages_init(select):
     assert select({"src/pkg/kit/setup_.py": "src/pkg/plain/__init__.py"}, files=files)["run_all"]
 
 
+def test_every_test_runs_when_a_packages_init_becomes_another_file(select):
+    files = {**PY, "src/pkg/kit/__init__.py": KIT}
+    assert select({"src/pkg/kit/__init__.py": "src/pkg/kit/plain.py"}, files=files)["run_all"]
+
+
 @pytest.mark.parametrize("synced", [True, False], ids=["synced", "unsynced"])
 def test_a_moved_test_file_runs_by_its_new_path(select, synced):
     sel = select({"tests/test_user.py": "tests/test_used.py"}, synced=synced)
@@ -211,6 +216,22 @@ def test_a_go_file_moved_to_another_package(select):
            "other::TestOther": {"other/other.go": {4}, "other/other_test.go": {6}}}
     sel = select({"kit/first.go": "lib/first.go"}, files=files, ran=ran)
     assert "user::TestUse" in sel["tests"] and "other::TestOther" not in sel["tests"] and not sel["run_all"], sel
+
+
+def test_a_go_file_moved_out_of_the_root_package(select):
+    # (imported by the module's name, which no folder has; constants: no test ran a line of it)
+    files = {"go.mod": "module example.com/r\n\ngo 1.22\n", "one.go": "package r\n\nconst One = 1\n",
+             "rest.go": "package r\n\nfunc Two() int {\n\treturn 2\n}\n",
+             "user/user.go": 'package user\n\nimport "example.com/r"\n\nfunc Use() int {\n\treturn r.One\n}\n',
+             "user/user_test.go": 'package user\n\nimport "testing"\n\nfunc TestUse(t *testing.T) {\n\tif Use() != 1 {\n\t\tt.Fatal()\n\t}\n}\n'}
+    sel = select({"one.go": "lib/one.go"}, files=files, ran={"user::TestUse": {"user/user.go": {6}, "user/user_test.go": {6}}})
+    assert sel["run_all"] or "user::TestUse" in sel["tests"], sel
+
+
+@pytest.mark.parametrize("folder", ["docs", "src/pkg/kit"])
+def test_moved_documentation_runs_no_test(select, folder):
+    sel = select({"docs/guide.md": f"{folder}/start.md"}, files={**PY, "docs/guide.md": "# Guide\n\nIt has one page.\n"})
+    assert not sel["tests"] and not sel["run_all"], sel
 
 
 def test_a_moved_data_file_runs_the_tests_of_the_code_naming_it(select):

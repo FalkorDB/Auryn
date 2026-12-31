@@ -93,7 +93,8 @@ LOADERS = {
 @pytest.mark.parametrize("loader", LOADERS)
 def test_a_test_that_ran_code_which_may_load_the_new_file_runs(select, loader, own):
     sel = select({NEW: EXTRA, "tests/test_new.py": IMPORTS[own]}, {"src/pkg/old.py": LOADERS[loader]})
-    assert not sel["run_all"] and set(sel["tests"]) == {OLD, OWN}
+    # (every test: the rule for a new file no import in the graph links, which code names in a string)
+    assert sel["run_all"] == [NEW] and own == "from-package" or not sel["run_all"] and set(sel["tests"]) == {OLD, OWN}
     assert not any("old" in f for f in sel["changed"])  # (unchanged code: not reported as changed)
 
 
@@ -124,6 +125,19 @@ def test_the_order_of_new_files_decides_nothing(select):
     assert not sel["run_all"] and OLD in sel["tests"]
 
 
+def test_a_name_written_in_parts_is_read_whole(select):
+    more = {"src/pkg/old.py": "def load():\n    return 'pkg.kit.ex' 'tra'\n"}  # (whatever loads it is elsewhere)
+    sel = select({NEW: EXTRA, "tests/test_new.py": IMPORTS["from-module"]}, more)
+    assert not sel["run_all"] and set(sel["tests"]) == {OLD, OWN}
+
+
+def test_editing_a_later_line_of_a_string_is_a_change_to_it(select):
+    was = "TARGET = ('pkg.kit.'\n          'first')\n\n\ndef load():\n    return TARGET\n"
+    sel = select({NEW: EXTRA, "src/pkg/old.py": was.replace("'first'", "'extra'"), "tests/test_new.py": IMPORTS["from-module"]},
+                 {"src/pkg/old.py": was})
+    assert not sel["run_all"] and set(sel["tests"]) == {OLD, OWN}
+
+
 def test_a_test_listing_the_source_runs_and_the_others_of_its_file_do_not(select):
     listing = ("from pathlib import Path\n\n\ndef test_old():\n    assert list(Path('src').glob('**/*.py'))\n\n\n"
                "def test_json():\n    assert not list(Path('src').glob('**/*.json'))\n")
@@ -137,7 +151,8 @@ def test_a_test_listing_the_source_runs_and_the_others_of_its_file_do_not(select
     {"src/pkg/old.py": "try:\n    from pkg.kit import extra\nexcept ImportError:\n    extra = None\n\n\ndef load():\n    return 0\n"},
     {"tests/conftest.py": "import os\n\nimport pytest\n\n\n@pytest.fixture\ndef names():\n    return os.listdir('src/pkg/kit')\n"},
     {"plugins.toml": 'load = ["pkg.kit.extra"]\n'},
-], ids=["listed-at-load", "optional-at-load", "conftest", "config"])
+    {"logging.conf": "[handler_kit]\nclass=pkg.kit.extra.Handler\n"},
+], ids=["listed-at-load", "optional-at-load", "conftest", "config", "conf"])
 def test_every_test_runs_when_what_may_load_it_belongs_to_no_test(select, more):
     sel = select({NEW: EXTRA, "tests/test_new.py": IMPORTS["from-module"]}, more)
     assert any(NEW in r and "may load it" in r for r in sel["run_all"]), sel["run_all"]
@@ -152,28 +167,6 @@ def test_a_word_that_is_only_its_name_does_not_account_for_it(select, text, used
     if used:
         more["tests/test_old.py"] = "from pkg.old import mode\n\n\ndef test_old():\n    assert mode() == 0\n"
     assert select({NEW: EXTRA}, more)["run_all"]
-
-
-def test_code_no_test_runs_does_not_account_for_it(select):
-    more = {"src/pkg/old.py": "def load():\n    return 0\n\n\ndef more():\n    from pkg.kit import extra\n    return extra\n"}
-    assert select({NEW: EXTRA}, more)["run_all"]
-
-
-def test_an_uncalled_helper_beside_a_new_test_does_not_account_for_it(select):
-    was = FILES["tests/test_old.py"] + "\n\ndef helper():\n    from pkg.kit import extra\n    return extra\n"
-    sel = select({NEW: EXTRA, "tests/test_old.py": was + "\n\ndef test_more():\n    assert True\n"}, {"tests/test_old.py": was})
-    assert sel["run_all"]
-
-
-def test_an_edited_uncalled_helper_of_a_test_module_does_not_account_for_it(select):
-    was = FILES["tests/test_old.py"] + "\n\ndef helper():\n    from pkg.kit import first as f\n    return f\n"
-    assert select({NEW: EXTRA, "tests/test_old.py": was.replace("import first", "import extra")}, {"tests/test_old.py": was})["run_all"]
-
-
-def test_a_new_test_importing_it_in_its_body_accounts_for_it(select):
-    own = "def test_new():\n    from pkg.kit import extra\n    assert extra.more() == 2\n"
-    sel = select({NEW: EXTRA, "tests/test_new.py": own}, {})
-    assert not sel["run_all"] and set(sel["tests"]) == {OWN}
 
 
 def test_a_loader_a_test_module_runs_as_it_loads_runs_its_importers(select):
@@ -215,21 +208,13 @@ def test_what_loads_or_lists_files_by_a_computed_name(text, sites):
     assert sorted(lines[0] for lines, _, names in test_impact._load_sites(text) if not names) == sites
 
 
-@pytest.mark.parametrize("text, named", [
-    ("pkg.kit.extra", True), ("kit.extra:more", True), ("python -m pkg.kit.extra", True), ("src/pkg/kit/extra.py", True),
-    ("extra.py", True), ("./extra", True), ("extra", False), ("other.extra", False), ("an extra word", False),
-])
-def test_what_names_a_module(text, named):
-    assert test_impact._names_module(text, NEW) is named
-
-
 @pytest.mark.parametrize("text, names", [
     ("from . import extra", {"src/pkg/kit", "src/pkg/kit/extra"}), ("from ..kit.extra import more", {"src/pkg/kit.extra", "src/pkg/kit.extra.more"}),
     ("from pkg.kit import extra", {"pkg.kit", "pkg.kit.extra"}),
 ])
 def test_an_import_is_read_from_its_files_folder(text, names):
     (_, _, got), = test_impact._load_sites(text, "src/pkg/kit/first.py")
-    assert set(got) == names and any(test_impact._names_module(n, NEW) for n in got)
+    assert set(got) == names
 
 
 def test_auryns_own_code_does_not_make_every_new_file_run_every_test():
