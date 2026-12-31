@@ -266,7 +266,7 @@ def test_import_effects():
     plain = "from dataclasses import dataclass\n\n\n@dataclass(frozen=True)\nclass Tool:\n    name: str\n\n\n"
     assert e(plain + "TOOLS = (Tool('go'), Tool('rust'))\n") == "none"
     assert e(plain.replace("    name: str", "    name: str\n\n    def __post_init__(self):\n        register(self)")
-             + "TOOLS = (Tool('go'),)\n") == "calls"
+             + "TOOLS = (Tool('go'),)\n") == "global"  # (its constructor runs now: a call for what it does)
     assert e("from pkg.base import Base\n\n\nclass Tool(Base):\n    pass\n\n\nT = Tool()\n") == "calls"
     # what review found: process state through the standard library, bare decorators, `+=` on an
     # imported object, an imported name shadowing a builtin, a function of its own run as it loads
@@ -279,6 +279,9 @@ def test_import_effects():
     assert e("from pkg import register as list\nV = list()\n") == "calls"
     assert e("import os\n\n\ndef init():\n    os.environ['X'] = '1'\n    return 1\n\n\nV = init()\n") == "global"
     assert e("import re\n\n\ndef build():\n    return re.compile('a')\n\n\nT = build()\n") == "none"
+    # a class of its own built as it loads: what its constructor does
+    assert e("import os\n\n\nclass C:\n    def __init__(self):\n        os.environ['X'] = '1'\n\n\nV = C()\n") == "global"
+    assert e("import re\n\n\nclass C:\n    def __init__(self, p):\n        self.r = re.compile(p)\n\n\nV = C('a')\n") == "calls"
 
 
 def test_a_c_quoted_empty_init_is_a_change_too():
@@ -307,4 +310,17 @@ def test_a_dotted_name_qualified_further_up_still_names_it(graph, tmp_path):
                 "    from pkg.other import other\n    assert other() == 7\n")
     sel = _select(graph, tmp_path, {"pkg/helpers/celery.py": NEW_MODULE},
                   {"pkg/stitch.py": stitch, "tests/test_other.py": patching.replace("'pkg.helpers", "'top.pkg.helpers")})
+    assert "tests/test_other.py::test_other" in sel.tests
+
+
+def test_a_test_discovering_the_folder_through_an_alias_adds_its_own_tests(graph, tmp_path):
+    """`from pkg import helpers as h`, then `h.__path__` and `h.__name__`: still the folder's loader."""
+    stitch = "from pkg.helpers import celery\n\n\ndef stitch():\n    return celery.f(1)\n"
+    finder = ("import importlib\nimport pkgutil\n\nfrom pkg import helpers as h\n\n\ndef test_other():\n"
+              "    for m in pkgutil.iter_modules(h.__path__):\n"
+              "        importlib.import_module(f'{h.__name__}.{m.name}')\n"
+              "    from pkg.other import other\n    assert other() == 7\n")
+    sel = _select(graph, tmp_path, {"pkg/helpers/celery.py": NEW_MODULE},
+                  {"pkg/stitch.py": stitch, "tests/test_other.py": finder})
+    assert sel.run_all == []
     assert "tests/test_other.py::test_other" in sel.tests

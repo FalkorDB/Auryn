@@ -5661,6 +5661,8 @@ def _import_effects(text: str | None) -> str:
         elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
             safe.discard(node.id)
     local_functions = {n.name: n for n in tree.body if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    local_classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef)}
+    own_object: set[str] = set()  # (`self` in a constructor of its own run as it loads: a new object)
     entered: set[str] = set()
     # a class of its own whose instances run only generated code (no `__init__`, `__post_init__`,
     # `__new__`... of its own; its bases and decorators the standard library's): building one at
@@ -5709,6 +5711,16 @@ def _import_effects(text: str | None) -> str:
                     if f.id not in entered:  # a function of its own run as it loads: what that does
                         entered.add(f.id)
                         body(local_functions[f.id])
+                elif isinstance(f, ast.Name) and f.id in local_classes and f.id not in safe:
+                    # a class of its own built as it loads: its constructors run now (what they do), and
+                    # a base's of the project's
+                    if f.id not in entered:
+                        entered.add(f.id)
+                        for m in local_classes[f.id].body:
+                            if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name in hooks:
+                                body(m, method=True)
+                    if effect == "none":
+                        effect = "calls"
                 elif root(f) not in safe and effect == "none":
                     effect = "calls"
             elif isinstance(n, ast.NamedExpr):
@@ -5722,6 +5734,8 @@ def _import_effects(text: str | None) -> str:
                 target(x)
         elif isinstance(t, ast.Starred):
             target(t.value)
+        elif isinstance(t, (ast.Attribute, ast.Subscript)) and isinstance(t.value, ast.Name) and t.value.id in own_object:
+            expr(t.value)  # (`self.x = ...` in a constructor of its own)
         elif not isinstance(t, ast.Name):  # another object's attribute or item
             effect = "global"
 
@@ -5732,14 +5746,19 @@ def _import_effects(text: str | None) -> str:
             if not isinstance(d, ast.Call) and root(d) not in safe and effect == "none":
                 effect = "calls"  # (a bare `@register` is applied as it loads too)
 
-    def body(fn) -> None:
+    def body(fn, method: bool = False) -> None:
         """A function of its own called as the module loads: its statements as if at the top (its
-        own names assigned are its locals; `global` ones aren't)."""
+        own names assigned are its locals; `global` ones aren't). `method`: a constructor, whose
+        first parameter is the new object (setting its attributes changes nothing shared)."""
         nonlocal effect
         if any(isinstance(x, (ast.Global, ast.Nonlocal)) for x in ast.walk(fn)):
             effect = "global"
             return
+        first = (fn.args.posonlyargs + fn.args.args)[:1]
+        added = {first[0].arg} - own_object if method and first else set()
+        own_object.update(added)
         block(fn.body)
+        own_object.difference_update(added)
 
     def function(n) -> None:
         decorators(n)
@@ -7294,6 +7313,17 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 out.add(f)
         return out
 
+    def own_coverage(f: str) -> list[str] | None:
+        """The tests running file `f`'s own code (its functions, its module-level code), and those
+        sharing a setup that ran it (`shared_by`); None when some of it runs once per process (only the
+        first test of each process is credited: any test may depend on it)."""
+        ids = [sp.id for sp in spans.get(f, ())] + ([modules[f]] if f in modules else [])
+        shared = shared_by(ids)
+        if shared is None:
+            return None
+        return [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                              "RETURN DISTINCT t.test_ids", ids) for r in tids or ()] + shared
+
     def folder_loaders(folder: str, skip: str) -> list[str] | None:
         """The tests that may load a module of `folder` by name -- a loader iterating it (pkgutil,
         importlib, a plugin folder, a glob of its files) would load a new one too: the tests running
@@ -7309,6 +7339,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # a name built under it (`import_module(f"pkg.plugins.{name}")`): a prefix ending in a separator
         under = re.compile(rf"(?<![\w]){re.escape(parent)}[./]{re.escape(base)}[./](?![\w])" if parent else "(?!)")
         exact = {f'"{base}"', f"'{base}'", f'"{base}/"', f"'{base}/'"}
+        # the folder's package imported under a name (`from pkg import plugins as p`, `import pkg.plugins as p`)
+        # whose `__path__` or `__name__` is then iterated or built on
+        imported = re.compile(rf"\bfrom[ \t]+(?:[\w.]*\.)?{re.escape(parent)}[ \t]+import\b(?:[^\n(]*|[ \t]*\([^)]*)\b{re.escape(base)}\b"
+                              rf"|\bimport[ \t]+(?:[\w.]*\.)?{re.escape(parent)}\.{re.escape(base)}\b") if parent else None
         found: list[str] = []
         for f in sorted(set(spans) | set(modules) | set(test_files_of())):
             if f == skip or not f.endswith(".py"):
@@ -7333,6 +7367,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 # (its bare name only from beside the folder -- `Path(__file__).parent / "plugins"` --
                 # elsewhere a word such as "events" names anything)
                 loads = base in text and (bool(names.search(lits)) or bool(re.search(rf"\b{re.escape(base)}\.__path__", text))
+                                          or (imported is not None and bool(imported.search(text))
+                                              and bool(re.search(r"\.__(?:path|name)__\b", text)))
                                           or (posixpath.dirname(f) == posixpath.dirname(folder)
                                               and any(lit in exact for lit in lits.split("\n"))))
             if not loads:
@@ -7346,12 +7382,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 continue
             if not measured(f) or (at_start(f) and not importing_files({f}, depth=1)):
                 return None
-            using = users_of_module(f, strict=True)
-            if using is None:
+            using, own = users_of_module(f, strict=True), own_coverage(f)
+            if using is None or own is None:
                 return None
-            ids = [sp.id for sp in spans.get(f, ())] + ([modules[f]] if f in modules else [])
-            found += using + [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
-                                                            "RETURN DISTINCT t.test_ids", ids) for r in tids or ()]
+            found += using + own
         return found
 
     def _new_module(path: str) -> bool:
@@ -7415,12 +7449,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 return False
             found += using
         for f in sorted(spelled):  # (what the graph doesn't link to it: their users, and what runs them)
-            using = users_of_module(f, strict=True)
-            if using is None:
+            using, own = users_of_module(f, strict=True), own_coverage(f)
+            if using is None or own is None:
                 return False
-            ids = [sp.id for sp in spans.get(f, ())] + ([modules[f]] if f in modules else [])
-            found += using + [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
-                                                            "RETURN DISTINCT t.test_ids", ids) for r in tids or ()]
+            found += using + own
         found += beside
         # what its own code does as it loads: changing shared state, anyone may see it; calling into
         # the project (a registering decorator, a base class's hook), the users of what it imports
@@ -7429,12 +7461,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             return False
         if effects == "calls":
             for t in imported_files(path):
-                using = users_of_module(t, strict=True)
-                if using is None:
+                using, own = users_of_module(t, strict=True), own_coverage(t)
+                if using is None or own is None:
                     return False
-                ids = [s.id for s in spans.get(t, ())] + [modules[t]]
-                found += using + [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
-                                                                 "RETURN DISTINCT t.test_ids", ids) for r in tids or ()]
+                found += using + own
         found = [r for r in dict.fromkeys(found) if live(r) and _runnable(r, listed)]
         if not found:
             return False  # no test known to reach it: the folder fallback, as before
