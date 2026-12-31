@@ -5627,10 +5627,13 @@ _WRITE_CALL = re.compile(r"write\w*|mkdir|makedirs|touch|unlink|remove\w*|rename
 _READ_CALL = re.compile(r"(?:get|is|has|find)\w*|startswith|endswith|join|split\w*|r?partition|format|lower|upper"
                         r"|[lr]?strip|replace|encode|decode|keys|values|items|count|index|exists|resolve|absolute"
                         r"|abspath|realpath|dirname|basename|expanduser|cwd|home|read_text|read_bytes|compile")
-# A file naming the current folder (run from the root: `Path(".")`, `os.getcwd()`, `Path.cwd()`)
-_CWD = re.compile(r"\bgetcwd\(|\.cwd\(|Path\(\s*(?:[\"']\.?[\"'])?\s*\)|[\"']\.[\"']")
+# A file naming the current folder (run from the root: `Path(".")`, `os.getcwd()`, `Path.cwd()`), and a
+# walk going down from it in one statement (`Path.cwd().rglob(...)`, `os.walk(os.getcwd())`)
+_CWD = re.compile(r"\bgetcwd\(|\.cwd\(|Path\(\s*(?:[\"']\.?[\"'])?\s*\)")
+_WALKS_CWD = re.compile(r"(?:\bgetcwd\(\s*\)|\.cwd\(\s*\)|Path\(\s*(?:[\"']\.?[\"'])?\s*\))[^\n]*?\b(?:rglob|walk|glob)\b"
+                        r"|\b(?:walk|rglob|glob)\([^\n]*?(?:getcwd\(|\.cwd\()")
 # A discovery that goes down the folders below the one it lists (`walk_packages`, `rglob`, `os.walk`, `**`)
-_DISCOVERS_BELOW = re.compile(r"\b(?:walk_packages|rglob|walk|autodiscover\w*)\b|\*\*")
+_DISCOVERS_BELOW = re.compile(r"\b(?:walk_packages|rglob|walk|autodiscover\w*)\b|[\"'][^\"'\n]*\*\*")
 # ...and what imports what it finds (a glob alone may only read the files: a corpus, a linter)
 _IMPORTS_BY_NAME = re.compile(r"\b(?:import_module|__import__|load_module|spec_from_file_location|exec_module|run_path"
                               r"|run_module|autodiscover\w*|walk_packages|entry_points)\b")
@@ -5712,6 +5715,7 @@ def _import_effects(text: str | None) -> str:
     local_classes = {n.name: n for n in tree.body if isinstance(n, ast.ClassDef) and bound[n.name] == 1}
     own_object: set[str] = set()  # (`self` in a constructor of its own run as it loads: a new object)
     entered: set[str] = set()
+    reading_nested: list[bool] = []
     # (what building one runs: its constructors, and the attribute hooks they go through)
     constructing = {"__new__", "__init__", "__post_init__", "__setattr__", "__getattribute__", "__getattr__", "__delattr__"}
     # a class of its own whose instances run only generated code (no `__init__`, `__post_init__`,
@@ -5764,7 +5768,7 @@ def _import_effects(text: str | None) -> str:
                 elif isinstance(f, ast.Name) and f.id in local_functions:
                     if f.id not in entered:  # a function of its own run as it loads: what that does
                         entered.add(f.id)
-                        body(local_functions[f.id])
+                        read_body(local_functions[f.id])
                 elif isinstance(f, ast.Name) and f.id in local_classes and f.id not in safe:
                     # a class of its own built as it loads: its constructors run now (what they do), and
                     # a base's of the project's
@@ -5772,16 +5776,19 @@ def _import_effects(text: str | None) -> str:
                         entered.add(f.id)
                         for m in local_classes[f.id].body:
                             if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name in constructing:
-                                body(m, method=True)
+                                read_body(m, method=True)
                     if effect == "none":
                         effect = "calls"
                 elif root(f) not in safe and effect == "none":
                     effect = "calls"
-                for a in [*n.args, *[k.value for k in n.keywords]]:  # (a callback handed on may run now)
+                # (a callback handed on may run now -- not one a plain class of its own only stores:
+                # `Tool("go", _has_go)` runs only generated code)
+                stored = isinstance(f, ast.Name) and f.id in local_classes and f.id in safe
+                for a in [] if stored else [*n.args, *[k.value for k in n.keywords]]:
                     r = root(a) if isinstance(a, (ast.Name, ast.Attribute)) else None
                     if isinstance(a, ast.Name) and a.id in local_functions and a.id not in entered:
                         entered.add(a.id)
-                        body(local_functions[a.id])
+                        read_body(local_functions[a.id])
                     elif r in local_classes and isinstance(a, ast.Attribute):
                         method(r, a.attr)
                     elif r in project_names and effect == "none":
@@ -5806,14 +5813,16 @@ def _import_effects(text: str | None) -> str:
         """A method of a class of its own called as it loads (`Registry.add(x)`): its body; one it
         doesn't define (inherited) is a call of code not read."""
         nonlocal effect
-        fn = next((m for m in local_classes[cls].body
-                   if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)) and m.name == name), None)
-        if fn is None:
-            if effect == "none":
-                effect = "calls"
-        elif f"{cls}.{name}" not in entered:
+        defs = [m for m in ast.walk(local_classes[cls]) if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef))
+                and m.name == name]
+        other = any(isinstance(m, ast.Name) and isinstance(m.ctx, ast.Store) and m.id == name
+                    for m in ast.walk(local_classes[cls]))
+        if (not defs or other) and effect == "none":
+            effect = "calls"  # (inherited, or bound otherwise: code not read)
+        if f"{cls}.{name}" not in entered:
             entered.add(f"{cls}.{name}")
-            body(fn)
+            for fn in defs:  # (each: an overload's stub, a conditional one -- whichever Python binds)
+                read_body(fn)
 
     def pure(f) -> bool:
         """Whether a call through the standard library only computes: its module's (`re.compile`,
@@ -5839,28 +5848,46 @@ def _import_effects(text: str | None) -> str:
             if isinstance(d, ast.Call):
                 continue
             if isinstance(d, ast.Name) and d.id in local_functions:
-                if d.id not in entered:  # (a decorator of its own, applied as it loads: what it does)
-                    entered.add(d.id)
-                    body(local_functions[d.id])
+                if d.id not in entered:  # (a decorator of its own, applied as it loads: what it does, and
+                    entered.add(d.id)    # the wrapper it returns, which may run in place of what it wraps)
+                    read_body(local_functions[d.id], nested=True)
             elif root(d) in origin and not pure(d):
                 effect = "global"  # (`@atexit.register`: applied as it loads, a standard-library call)
             elif root(d) not in safe and effect == "none":
                 effect = "calls"  # (a bare `@register` is applied as it loads too)
 
-    def body(fn, method: bool = False) -> None:
+    def read_body(fn, method: bool = False, nested: bool = False) -> None:
         """A function of its own called as the module loads: its statements as if at the top (its
         own names assigned are its locals; `global` ones aren't). `method`: a constructor, whose
-        first parameter is the new object (setting its attributes changes nothing shared)."""
+        first parameter is the new object (setting its attributes changes nothing shared). `nested`:
+        the functions it defines too (a decorator's wrapper, which runs in place of what it wraps)."""
         nonlocal effect
         if any(isinstance(x, (ast.Global, ast.Nonlocal)) for x in ast.walk(fn)):
             effect = "global"
             return
-        first = (fn.args.posonlyargs + fn.args.args)[:1]
+        a = fn.args
+        first = (a.posonlyargs + a.args)[:1]
         outer = set(own_object)  # (each function's own: a callee's `self` is another object)
         own_object.clear()
         if method and first:
             own_object.add(first[0].arg)
+        # its parameters and locals are its own names: not the builtins or modules they may shadow
+        own = {x.arg for x in [*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg] if x is not None}
+        own |= {x.id for x in ast.walk(fn) if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Store)}
+        shadowed_safe, shadowed_origin = safe & own, {k: origin.pop(k) for k in own & set(origin)}
+        safe.difference_update(own)
+        # what it is called through: a decorator's wrapper runs, not only its body
+        for d in fn.decorator_list:
+            if isinstance(d, ast.Name) and d.id in local_functions and d.id not in entered:
+                entered.add(d.id)
+                read_body(local_functions[d.id], nested=True)
+            elif not (root(d) in shadowed_safe | safe and (root(d) not in origin or pure(d))) and effect == "none":
+                effect = "calls"
+        reading_nested.append(nested)
         block(fn.body)
+        reading_nested.pop()
+        safe.update(shadowed_safe)
+        origin.update(shadowed_origin)
         own_object.clear()
         own_object.update(outer)
 
@@ -5884,6 +5911,8 @@ def _import_effects(text: str | None) -> str:
                 continue
             if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 function(n)
+                if reading_nested and reading_nested[-1]:
+                    read_body(n, nested=True)
             elif isinstance(n, ast.ClassDef):
                 decorators(n)
                 for x in [*n.bases, *[k.value for k in n.keywords]]:
@@ -7484,7 +7513,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             # (a name built under it: in its text, not only its plain literals -- an f-string builds it)
             lits = literals_of(f) if base in text else ""
             if not folder:  # the root: a file there going down from its own folder (`Path(__file__).parent.rglob`)
-                loads = posixpath.dirname(f) == "" and bool(_OWN_FOLDER.search(text) or _CWD.search(text))
+                # (or any file going down from the working directory: `Path.cwd().rglob`, `os.walk(os.getcwd())`)
+                loads = bool(_WALKS_CWD.search(text)) or (posixpath.dirname(f) == "" and bool(
+                    _CWD.search(text) or
+                    _OWN_FOLDER.search(text) or re.search(r"[\"']\.[\"']", text)))
             elif base in text and under.search(text):
                 loads = True
             elif base in text and names.search(lits):
