@@ -28,6 +28,7 @@
     ]
   },
   "black": {
+    "under_floor": "most of its tests format whole files, so they run the code most changes touch",
     "repo": "psf/black",
     "head": "25038c7b9c4febfc3a9236d4b90f083bebcf3cc2",
     "kind": "pytest",
