@@ -292,6 +292,9 @@ class Repo:
     ("x: dict[str, tuple[Line, int]], y: list = ()", False),  # built-in generics of those
     ("x: int | None, y: int | str", False),
     ("i: collections.abc.Iterator[int]", False),
+    ("x: Line, n=-1, d={}, s={1, 2}", False),
+    ("x: Line, d={[]: 1}", True),
+    ("x: Line, n=set()", True),
     ("n: ast.AST", True),                                     # an attribute: it may not be there, or run code
     ("w=WriteBack.NO", True),
     ("c: Callable[[int], str] = None", True),

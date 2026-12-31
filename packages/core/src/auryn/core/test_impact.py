@@ -4658,6 +4658,12 @@ def _evaluates_harmlessly(fn, text: str) -> bool:
             return True
         if isinstance(e, ast.Name):
             return e.id in types | bound
+        if not any(isinstance(n, (ast.Name, ast.Call)) for n in ast.walk(e)):  # `-1`, `{}`: a literal (not `set()`)
+            try:
+                ast.literal_eval(e)
+                return True
+            except (ValueError, TypeError, SyntaxError):  # (`{[]: 1}` fails)
+                pass
         if isinstance(e, (ast.Tuple, ast.List)):
             return all(map(harmless, e.elts))
         if isinstance(e, ast.Subscript) and named(e.value) in _GENERICS:
