@@ -210,7 +210,20 @@ class _Owners:
 
 
 # -- runner ids <-> test nodes -----------------------------------------------------------------
-_PARAMS = re.compile(r"\[.*\]$")
+class _Params:
+    """`_PARAMS.sub("", runner_id)`: a test id without its parameter case. The case is the `[...]`
+    ending the id after its path: a folder or file name holding brackets (`tests/[one]/test_x.py`,
+    balanced) is no case, while a bare name's case may hold `::` itself (`test_ip[ff::1]`)."""
+    _CASE = re.compile(r"\[.*\]$")
+
+    def sub(self, repl: str, runner_id: str) -> str:
+        head, sep, tail = runner_id.partition("::")
+        if sep and "[" in head and head.count("[") == head.count("]"):
+            return head + sep + self._CASE.sub(repl, tail)
+        return self._CASE.sub(repl, runner_id)
+
+
+_PARAMS = _Params()
 
 
 def _split_runner_id(runner_id: str) -> tuple[str, list[str]]:

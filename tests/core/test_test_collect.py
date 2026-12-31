@@ -3410,3 +3410,18 @@ def test_pytest_collects_bracketed_folder_under_both_legacy_and_pytest_92_junit_
         assert "tests/[one]/test_x.py::test_plain" in out.coverage
         assert "tests/[one]/test_x.py::test_one" in out.durations
         assert "tests/[one]/test_x.py::test_plain" in out.durations
+
+
+def test_a_case_after_a_bracketed_folder_comes_off_as_its_test_s():
+    """A test id's case is the `[...]` after its path: `tests/[one]/test_x.py::t[1]` is test
+    `tests/[one]/test_x.py::t`, not `tests/` (a selection of `tests/` ran none of them), while a
+    bare name's case may hold `::` and brackets."""
+    from auryn.core import test_impact
+
+    strip = lambda rid: test_impact._PARAMS.sub("", rid)  # noqa: E731
+    assert strip("tests/[one]/test_x.py::test_one[1]") == "tests/[one]/test_x.py::test_one"
+    assert strip("tests/x[1]y/test_x.py::C::m[t::u[v]]") == "tests/x[1]y/test_x.py::C::m"
+    assert strip("tests/[one]/test_x.py::test_plain") == "tests/[one]/test_x.py::test_plain"
+    assert strip("a/test_x.py::test_ip[ff::aa:1::2]") == "a/test_x.py::test_ip"
+    assert strip("test_x[t::u[v]]") == "test_x" and strip("test_x[1]") == "test_x"
+    assert test_impact._case_of("tests/[one]/test_x.py::test_one[a::b]") == "a::b"
