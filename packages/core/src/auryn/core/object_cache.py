@@ -12,9 +12,10 @@ as incomplete as any cache's. The source can't tell which it is, so the recordin
 Watched: the `__get__`, written in Python, of a descriptor that wraps one function and returns what the
 instance then holds under that function's name. A descriptor that is a property (it takes writes too) is
 asked on every read: a value read again in a later test than its first makes the function *shared*. Another
-one is asked once (functools': the instance's own attribute answers from then on), so an instance still
+one may be asked once (functools': the instance's own attribute answers from then on; or the class has its
+own `__getattribute__`), so an instance still
 alive as the next test starts makes it shared: no one can see who reads it. So does whatever can't be told:
-an instance without weak references, a value kept elsewhere, one read while a module was being imported, a
+an instance without weak references, a value kept elsewhere, one read while a module was being imported or in another thread, a
 garbage collection there is no time for. The tests that read each function's value are reported, to be held
 against the coverage: one it doesn't name got the value without running the function (from another cache,
 which the descriptor copied to the new instance), or its coverage was left out (`[report] contexts`, a
@@ -44,11 +45,10 @@ import weakref
 
 try:
     import _pytest
-    import pluggy
     from pytest import hookimpl
-    _RUNNER = tuple(os.path.dirname(m.__file__) + os.sep for m in (_pytest, pluggy))  # where a test's callers end
+    _RUNNER = os.path.dirname(_pytest.__file__) + os.sep  # where a test's callers end
 except ImportError:  # read by Auryn, where pytest needn't be installed
-    _RUNNER = ()
+    _RUNNER = "\0"
 
     def hookimpl(**_):
         return lambda f: f
@@ -125,14 +125,16 @@ class _Watch:
                 return
             self.tests.setdefault(key, set()).add(self.name)
             frame = frame.f_back
-            while frame is not None and not frame.f_code.co_filename.startswith(_RUNNER or "\0"):
+            while frame is not None and not frame.f_code.co_filename.startswith(_RUNNER):
                 if frame.f_code.co_name == "<module>":  # an import, once per process: it may keep the value
                     self.shared.add(key)
                 under.add(frame.f_code)
                 frame = frame.f_back
+            if frame is None:  # another thread's (or greenlet's) stack: a cache may have started it
+                self.shared.add(key)
             if not _kept_on(obj, value, me, fn.co_name):
                 self.shared.add(key)
-            elif not hasattr(type(me), "__set__"):
+            elif not hasattr(type(me), "__set__") or type(obj).__getattribute__ is not object.__getattribute__:
                 self.held[(id(obj), key)] = weakref.ref(obj)
             else:
                 ref, test = self.first.get((id(obj), key), (None, None))

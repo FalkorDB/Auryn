@@ -9,9 +9,11 @@ import gc
 import json
 import os
 import sys
+import threading
 import types
 
 import git
+import pluggy
 import pytest
 from click.testing import CliRunner
 
@@ -582,3 +584,51 @@ def test_a_checkout_named_as_the_runner_hides_no_caller(watch, folder):
     w.settle("t.py::test")
     assert lib["outer"](lib["Fresh"]()) == 1
     assert "outer" in {c.co_name for codes in w.under.values() for c in codes}
+
+
+def test_a_hook_the_project_calls_with_pluggy_hides_no_caller(watch):
+    w, lib = watch
+
+    class Hooks:
+        @pluggy.HookspecMarker("app")(firstresult=True)
+        def value(self, obj):
+            pass
+
+    class Plugin:
+        @pluggy.HookimplMarker("app")
+        def value(self, obj):
+            return obj.one
+    app = pluggy.PluginManager("app")
+    app.add_hookspecs(Hooks)
+    app.register(Plugin())
+
+    def outer(fresh):
+        return app.hook.value(obj=fresh)
+    w.settle("t.py::test")
+    assert outer(lib["Fresh"]()) == 1
+    assert outer.__code__ in {c for codes in w.under.values() for c in codes}
+
+
+def test_a_value_read_in_another_thread_is_shared(watch):
+    """Its stack doesn't show what started it: a function cached for the process, maybe."""
+    w, lib = watch
+    w.settle("t.py::test")
+    thread = threading.Thread(target=lambda: lib["Fresh"]().one)
+    thread.start()
+    thread.join()
+    w.settle()
+    assert list(_seen(w).values()) == [True]
+
+
+def test_a_class_with_its_own_attribute_lookup_may_answer_unseen(watch):
+    w, lib = watch
+
+    class Direct(lib["Asked"]):
+        def __getattribute__(self, name):
+            own = object.__getattribute__(self, "__dict__")
+            return own.get("_cache_" + name) or object.__getattribute__(self, name)
+    w.settle("t.py::test")
+    kept = Direct()
+    assert kept.once == 11
+    w.settle()
+    assert kept.once == 11 and list(_seen(w).values()) == [True]
