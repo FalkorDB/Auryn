@@ -1428,6 +1428,21 @@ def _merge_coverage(into: dict[str, dict[str, set[int]]], more: dict[str, dict[s
             dst.setdefault(path, set()).update(lines)
 
 
+def _split_classname(classname: str) -> list[str]:
+    """A junit classname's parts: split at each `.` outside a folder's `[...]` (pytest 9.2 names
+    `tests/[a.b]/test_x.py` `tests.[a.b].test_x`); an unmatched `]` opens nothing."""
+    parts, depth, start = [], 0, 0
+    for k, ch in enumerate(classname):
+        if ch == "[":
+            depth += 1
+        elif ch == "]" and depth:
+            depth -= 1
+        elif ch == "." and not depth:
+            parts.append(classname[start:k])
+            start = k + 1
+    return parts + [classname[start:]]
+
+
 def _junit_module_id(case, cwd: str) -> str | None:
     """A junit testcase's pytest id: classname `pkg.tests.test_x.TestC` + name ->
     `pkg/tests/test_x.py::TestC::name`, the module part being the longest prefix that is a file."""
@@ -1437,7 +1452,7 @@ def _junit_module_id(case, cwd: str) -> str | None:
         before, bracket, after = head.partition("[")
         mod = before.replace(".", "/") + bracket + after
         return f"{mod}::{rest}" if os.path.exists(os.path.join(cwd, mod)) else None
-    parts = re.split(r"\.(?![^\[\]]*\])", classname)  # (not at a `.` inside a folder's `[...]`: `[a.b]`)
+    parts = _split_classname(classname)
     for k in range(len(parts), 0, -1):
         mod = "/".join(parts[:k]) + ".py"
         if os.path.exists(os.path.join(cwd, mod)):

@@ -3563,3 +3563,5 @@ def test_a_failure_in_a_dotted_bracketed_folder_is_read_from_pytest_92s_report(t
     report.write_text('<testsuite tests="1"><testcase classname="tests.[one.two].test_x" name="test_a">'
                       '<failure message="boom"/></testcase></testsuite>')
     assert test_collect._junit_failures(str(report), str(tmp_path)) == ["tests/[one.two]/test_x.py::test_a"]
+    assert test_collect._split_classname("tests.one].test_x") == ["tests", "one]", "test_x"]
+    assert test_collect._split_classname("tests.[a.[b.c]].x.C") == ["tests", "[a.[b.c]]", "x", "C"]
