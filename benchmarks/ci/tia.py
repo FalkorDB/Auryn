@@ -337,18 +337,20 @@ def _failing(repo: pathlib.Path, limit: float | None = None, pytest_args: tuple[
     if _kind(repo) == "go":
         res = _suite(["go", "test", "-json", "./..."], repo, env, limit)  # failing tests are the point
         module = re.search(r"^module\s+(\S+)", (repo / "go.mod").read_text(), re.MULTILINE).group(1)
-        failed, ended = set(), set()
+        failed, ended, broken = set(), set(), set()   # broken: packages that failed, with or without saying by which test
         for line in res.stdout.splitlines():
             if not line.startswith("{"):
                 continue
             ev = json.loads(line)
+            pkg = ev.get("Package", module)
+            rel = "." if pkg == module else pkg[len(module) + 1:]
+            if ev.get("Action") == "fail":
+                broken.add(rel)
             if ev.get("Action") in ("pass", "skip", "fail") and ev.get("Test") and "/" not in ev["Test"]:
-                pkg = ev.get("Package", module)
-                rel = "." if pkg == module else pkg[len(module) + 1:]
                 ended.add(f"{rel}::{ev['Test']}")
                 if ev["Action"] == "fail":
                     failed.add(f"{rel}::{ev['Test']}")
-        failed.update(_go_cut_off(repo, env, limit, {t.split("::")[0] for t in failed}, ended))
+        failed.update(_go_cut_off(repo, env, limit, broken, ended))
         if res.returncode != 0 and not failed:
             raise RuntimeError(f"go test failed without a failing test (a build error?):\n{res.stderr[-2000:]}")
         return sorted(failed)
@@ -364,7 +366,7 @@ def _failing(repo: pathlib.Path, limit: float | None = None, pytest_args: tuple[
 
 def _go_cut_off(repo: pathlib.Path, env: dict, limit: float | None, packages: Iterable[str], ended: set[str]) -> list[str]:
     """The failing tests a whole run never got to: a panic ends its package's test binary, and the tests
-    after it say nothing. Each such test of `packages` is run alone."""
+    after it say nothing (nor does the one a goroutine of which panicked). Each such test of `packages` is run alone."""
     def go(*args: str) -> subprocess.CompletedProcess:
         return _suite(["go", "test", *args], repo, env, limit)
     left = [t for p in sorted(packages) for name in go("-list", "^(Test|Example|Fuzz)", f"./{p}").stdout.split()

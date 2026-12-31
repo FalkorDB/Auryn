@@ -89,6 +89,16 @@ func TestC(t *testing.T) { panic("x") }
     assert tia._failing(tmp_path) == ["p::TestA", "p::TestC"]
 
 
+def test_a_go_package_that_fails_without_naming_a_test_is_looked_into(tmp_path):
+    """A panic in a goroutine is no test's: go reports the package alone, beside another's failing test."""
+    (tmp_path / "go.mod").write_text("module m\n\ngo 1.20\n")
+    for pkg, body in (("p", 'func TestA(t *testing.T) { go func() { panic("x") }(); time.Sleep(5 * time.Second) }\nfunc TestB(t *testing.T) {}'),
+                      ("q", 'func TestQ(t *testing.T) { time.Sleep(0); t.Fail() }')):
+        (tmp_path / pkg).mkdir()
+        (tmp_path / pkg / "a_test.go").write_text(f'package {pkg}\nimport (\n"testing"\n"time"\n)\n{body}\n')
+    assert tia._failing(tmp_path) == ["p::TestA", "q::TestQ"]
+
+
 def test_a_java_test_is_named_by_the_folder_its_file_is_in(tmp_path):
     for folder, cls in (("java", "ATest"), ("java11", "BTest")):
         f = tmp_path / "src" / "test" / folder / "org" / f"{cls}.java"

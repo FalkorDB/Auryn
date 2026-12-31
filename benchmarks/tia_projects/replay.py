@@ -41,6 +41,7 @@ CODE = re.compile(r"\.(py|go|java)$")
 BUILD = re.compile(r"(^|/)(\.github/|\.circleci/|.*\.lock$|requirements[^/]*(/|$)|pyproject\.toml$|setup\.(py|cfg)$|go\.(mod|sum|work)$"
                    r"|pom\.xml$|build\.gradle|tox\.ini$|pytest\.ini$|noxfile\.py$|Makefile$|\.pre-commit-config\.yaml$)")
 LOOK_BACK = 60
+SUITE_LIMIT = 1800   # seconds, for a project's whole suite the first time
 
 
 def is_change(files: list[str]) -> bool:
@@ -134,7 +135,12 @@ def main() -> int:
             ids = set(tia._pytest_ids(root))
         except RuntimeError:   # a change that doesn't load on its own
             ids = listed
-        return (len(ids) if sel["run_all"] else len(tia._kept(set(sel["tests"]), sel["measured"], ids))), len(ids)
+        if sel["run_all"]:
+            return len(ids), len(ids)
+        kept = set(tia._kept(set(sel["tests"]), sel["measured"], ids))
+        # a selected file none of whose tests the selection names (stale ids) runs whole (auryn_select.py)
+        whole = {t.split("::")[0] for t in sel["tests"]} - {t.split("::")[0] for t in kept}
+        return len(kept | {t for t in ids if t.split("::")[0] in whole}), len(ids)
 
     log(f"{a.project} at {base[:10]}, {len(picked)} changes")
     os.environ.clear()
@@ -180,10 +186,14 @@ def main() -> int:
 
     save([])   # the savings, whatever happens to a suite with a fault in it
     kept = HERE / "failing" / f"{a.project}.json"
-    known_faults = json.loads(kept.read_text()) if kept.exists() else {}
-    if known_faults.get("base") != base:
+    # (a case's id may hold the checkout's own path: kept as `{root}`)
+    known_faults = json.loads(kept.read_text().replace("{root}", str(root))) if kept.exists() else {}
+    stale = {t for f in known_faults.get("faults", ()) for t in f["failing"]} - listed if listed else set()
+    if stale:
+        log(f"{len(stale)} kept failing tests are not the suite's, such as {sorted(stale)[0]}: finding them again")
+    if known_faults.get("base") != base or stale:
         known_faults = {"base": base, "faults": find_failing(a, root, picked, git, log, listed)}
-        a.failing_out.write_text(json.dumps(known_faults, indent=1) + "\n")
+        a.failing_out.write_text(json.dumps(known_faults, indent=1).replace(str(root), "{root}") + "\n")
     broken = []
     for f in known_faults["faults"]:
         path = root / f["path"]
@@ -210,9 +220,9 @@ def find_failing(a, root, picked, git, log, listed) -> list[dict]:
     has_xdist = subprocess.run(["python", "-c", "import xdist"], cwd=root, capture_output=True).returncode == 0
     args = ("-n", "auto") if (root / "pyproject.toml").exists() and has_xdist else ()
     began = time.time()
-    before = set(tia._failing(root, None, args, listed))
+    before = set(tia._failing(root, SUITE_LIMIT, args, listed))
     limit = 2 * (time.time() - began) + 60   # a fault can leave a test waiting for ever
-    before |= set(tia._failing(root, None, args, listed))   # twice: a flaky test's failure is no fault's
+    before |= set(tia._failing(root, limit, args, listed))   # twice: a flaky test's failure is no fault's
     log(f"finding faults: {len(before)} tests fail with none")
     out = []
     for path, line, statement in faults.pick(files, a.faults, a.project):
