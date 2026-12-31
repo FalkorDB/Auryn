@@ -8,7 +8,9 @@ actually being available."""
 from __future__ import annotations
 
 import glob
+import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -1014,39 +1016,45 @@ def _per_module(monkeypatch, by_root):
 # scip-go asks the web about every package of a sibling module outside its `--module-root`. So a module that a
 # `go.work` lists is indexed from the folder of that file, where every sibling lies inside the root.
 
-def _go_env_gowork_says(monkeypatch, answer):
-    monkeypatch.setattr(scip_go.shutil, "which", lambda name: os.path.abspath("/somewhere/go/bin/go"))
-    monkeypatch.setattr(scip_go.subprocess, "run",
-                        lambda argv, **kw: subprocess.CompletedProcess(argv, 0, os.fsencode(f"{answer}\n"), b""))
+def _go_work_of_the_test_only(monkeypatch):
+    monkeypatch.setenv("GOENV", "off")  # a `GOWORK=off` saved with `go env -w` would hide the go.work of the test
+    monkeypatch.delenv("GOWORK", raising=False)
 
 
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
 def test_a_module_of_a_workspace_is_indexed_from_the_folder_of_its_go_work(monkeypatch, tmp_path):
+    _go_work_of_the_test_only(monkeypatch)
     src = tmp_path / "src"
-    src.mkdir()
-    (src / "go.work").write_text('go 1.24\n\nuse (\n\t. // all\n\t./a/app\n\t"./lib"\n)\nuse ./_tool\nuse ../beside\n')
+    for folder in ("a/app", "a lib", "lib", "unlisted", "_tool", "../beside"):
+        (src / folder).mkdir(parents=True)
+    whole_path = json.dumps(str(src / "lib"))
+    (src / "go.work").write_text(f'go 1.24\n\nuse (\n\t. // not ./unlisted\n\t./a/app\n\t"./a lib"\n\t{whole_path}\n)\n'
+                                 'use ./_tool\nuse ../beside\n')
 
     def call(module, checkout=tmp_path):
         return scip_go.workspace_call(str(tmp_path / module), "example.com/m", str(checkout))
 
-    _go_env_gowork_says(monkeypatch, src / "go.work")
-    assert call("src/a/app") == ([f"--module-root={src}", "--module-path=example.com/m", "./a/app/..."], "src")
-    assert call("src/lib", src) == ([f"--module-root={src}", "--module-path=example.com/m", "./lib/..."], ".")
+    root = [f"--module-root={src}", "--module-path=example.com/m"]
+    assert call("src/a/app") == ([*root, "./a/app/..."], "src")
+    assert call("src/a lib") == ([*root, "./a lib/..."], "src")
+    assert call("src/lib", src) == ([*root, "./lib/..."], ".")
     assert call("src/unlisted") is None
     assert call("src") is None  # in the folder of go.work every sibling lies inside the root already
     assert call("src/_tool") is None  # `go list ./_tool/...` finds nothing, `go list ./...` inside _tool does
-    assert call("beside") is None
     assert call("src/lib", src / "lib") is None  # the go.work lies outside the checkout
-    for answer in ("", "off", src / "missing.work"):  # no go.work, GOWORK=off, a wrong GOWORK
-        _go_env_gowork_says(monkeypatch, answer)
+    monkeypatch.setenv("GOWORK", str(src / "go.work"))
+    assert call("beside") is None
+    for wrong in ("off", str(src / "missing.work")):
+        monkeypatch.setenv("GOWORK", wrong)
         assert call("src/lib") is None
 
 
 def test_workspace_call_runs_no_go_from_inside_the_checkout(monkeypatch, tmp_path):
-    (tmp_path / "go.work").write_text("go 1.24\n\nuse ./lib\n")
-    _go_env_gowork_says(monkeypatch, tmp_path / "go.work")
-    assert scip_go.workspace_call(str(tmp_path / "lib"), "example.com/lib", str(tmp_path)) is not None
+    ran = []
+    monkeypatch.setattr(scip_go.subprocess, "run", lambda argv, **kw: ran.append(argv))
     monkeypatch.setattr(scip_go.shutil, "which", lambda name: str(tmp_path / "bin" / "go"))
     assert scip_go.workspace_call(str(tmp_path / "lib"), "example.com/lib", str(tmp_path)) is None
+    assert ran == []
 
 
 def test_deep_resolve_modules_joins_the_paths_of_a_module_indexed_from_its_workspace(monkeypatch):
@@ -1058,6 +1066,7 @@ def test_deep_resolve_modules_joins_the_paths_of_a_module_indexed_from_its_works
     locs += resolution.callable_locations([parse_source(_GET_SRC % b"x", "dep/vendor/x/x.go")], _PROJ)
     lib = _scip_index("lib/meta/meta.go", [_occ_at(_SET_DEF, _LIB_SRC, 4, "SetAnnotations", is_def=True)])
     from_go_work = ["--module-root=/repo", "--module-path=example.com/lib", "./lib/..."]
+    app_dir, dep_dir, lib_dir = (os.path.join("/repo", d) for d in ("app", "dep", "lib"))  # Windows: "/repo\\app"
     asked, runs = [], {}
 
     def fake_call(module_dir, module_path, checkout):
@@ -1073,8 +1082,8 @@ def test_deep_resolve_modules_joins_the_paths_of_a_module_indexed_from_its_works
     monkeypatch.setattr(scip_runner, "run_indexer", fake_run_indexer)
     modules = [GoModule(d, f"example.com/{d}", None, [GoRequire("x", "v1", False)]) for d in ("app", "dep", "lib")]
     deep = _gs._deep_resolve_modules("/repo", modules, locs)
-    assert runs == {"lib": from_go_work, "app": ["--module-root=/repo/app"], "dep": ["--module-root=/repo/dep", "./..."]}
-    assert sorted(asked) == [("/repo/app", "example.com/app", "/repo"), ("/repo/lib", "example.com/lib", "/repo")]
+    assert runs == {"lib": from_go_work, "app": [f"--module-root={app_dir}"], "dep": [f"--module-root={dep_dir}", "./..."]}
+    assert sorted(asked) == [(app_dir, "example.com/app", "/repo"), (lib_dir, "example.com/lib", "/repo")]
     assert (run.id, set_ann.id) in {(e.from_key["id"], e.to_key["id"]) for e in deep.edges}
 
 
@@ -1099,14 +1108,15 @@ def test_the_deep_pass_asks_the_web_nothing_about_the_modules_of_a_workspace(gra
     for name in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
         monkeypatch.setenv(name, f"http://127.0.0.1:{web.server_address[1]}")
     monkeypatch.setenv("GOPROXY", "off")  # `go` itself needs no download here
-    for name in ("NO_PROXY", "no_proxy", "GOWORK", "GOFLAGS"):
+    _go_work_of_the_test_only(monkeypatch)
+    for name in ("NO_PROXY", "no_proxy", "GOFLAGS"):
         monkeypatch.delenv(name, raising=False)
     for rel, src in {
-        "src/go.work": "go 1.24\n\nuse (\n\t./app\n\t./lib\n\t./_tool\n)\n",
+        "src/go.work": 'go 1.24\n\nuse (\n\t"./an app"\n\t./lib\n\t./_tool\n)\n',
         "src/lib/go.mod": "module example.test/lib\n\ngo 1.24\n",
         "src/lib/meta/meta.go": "package meta\n\ntype M struct{}\n\nfunc (M) Save() {}\n",
-        "src/app/go.mod": "module example.test/app\n\ngo 1.24\n\nrequire example.test/lib v0.0.0\n",
-        "src/app/app.go": 'package app\n\nimport "example.test/lib/meta"\n\nfunc Run(m meta.M) { m.Save() }\n',
+        "src/an app/go.mod": "module example.test/app\n\ngo 1.24\n\nrequire example.test/lib v0.0.0\n",
+        "src/an app/app.go": 'package app\n\nimport "example.test/lib/meta"\n\nfunc Run(m meta.M) { m.Save() }\n',
         "src/_tool/go.mod": "module example.test/tool\n\ngo 1.24\n",
         "src/_tool/tool.go": "package tool\n\ntype T struct{}\n\nfunc (T) Stop() {}\n\nfunc Use(t T) { t.Stop() }\n",
     }.items():

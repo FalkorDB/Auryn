@@ -16,6 +16,7 @@ follow-up. Needs a Go toolchain (>=1.26, or GOTOOLCHAIN=auto to auto-provision o
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -61,27 +62,32 @@ def workspace_call(module_dir: str, module_path: str, checkout: str) -> "tuple[l
     For a sibling anywhere else it asks the web, one request after the other, unless the module paths are on
     github.com. In a big repo that takes minutes.
 
-    Go is asked which `go.work` is in effect, so the user's `GOWORK=off` counts, also one saved with `go env -w`.
-    One outside `checkout` is not used. A module in a folder named `.x` or `_x` stays with its own folder: Go
-    leaves such a folder out of a pattern that starts above it."""
+    Go is asked which `go.work` is in effect and what it lists, so the user's `GOWORK=off` counts, also one saved
+    with `go env -w`. One outside `checkout` is not used. A module in a folder named `.x` or `_x` stays with its
+    own folder: Go leaves such a folder out of a pattern that starts above it."""
     go = shutil.which("go")
     if go is None or scip_runner.is_inside(go, checkout):  # never run a `go` that lives inside the checkout
         return None
+
+    def ask(*question: str) -> bytes:  # "local": a question is no reason to download the Go that a go.work wants
+        return subprocess.run([os.path.abspath(go), *question], cwd=module_dir, stdin=subprocess.DEVNULL,
+                              capture_output=True, timeout=60, check=False,
+                              env={**os.environ, "GOTOOLCHAIN": "local"}).stdout
+
     try:
-        asked = subprocess.run([os.path.abspath(go), "env", "GOWORK"], cwd=module_dir, stdin=subprocess.DEVNULL,
-                               capture_output=True, timeout=60, check=False)
-        gowork = os.fsdecode(asked.stdout).strip()
+        gowork = os.path.normpath(os.fsdecode(ask("env", "GOWORK")).strip())
         if not os.path.isabs(gowork) or not scip_runner.is_inside(gowork, checkout):  # empty = none, or "off"
             return None
-        with open(gowork, encoding="utf-8", errors="replace") as f:  # a loose read: every word may be a folder
-            named = {os.path.normpath(word.strip('"`')) for word in f.read().split()}
-    except (OSError, subprocess.SubprocessError):
+        uses = json.loads(ask("work", "edit", "-json", gowork)).get("Use") or ()
+        folder = os.path.dirname(gowork)
+        module = os.path.relpath(os.path.realpath(module_dir), os.path.realpath(folder))
+    except (OSError, ValueError, subprocess.SubprocessError):  # ValueError: no JSON, or a folder on another drive
         return None
-    folder = os.path.dirname(gowork)
-    module = os.path.relpath(os.path.realpath(module_dir), os.path.realpath(folder))
-    if module not in named or module.startswith("..") or os.path.basename(module).startswith((".", "_")):
+    # Go compares these paths as they are written: a link in an absolute one is not resolved, so not here either.
+    listed = {os.path.normpath(os.path.join(folder, use["DiskPath"])) for use in uses}
+    if (os.path.join(folder, module) not in listed or module.startswith("..")
+            or os.path.basename(module).startswith((".", "_"))):
         return None  # not listed, beside or above the go.work, or in its folder (".") where nothing is asked
-    # A module taken for listed by mistake loses nothing: Go refuses it from its own folder just the same.
     args = [f"--module-root={folder}", f"--module-path={module_path}", f"./{module.replace(os.sep, '/')}/..."]
     return args, os.path.relpath(os.path.realpath(folder), os.path.realpath(checkout))
 
