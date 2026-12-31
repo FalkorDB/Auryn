@@ -284,7 +284,10 @@ def test_comments_in_a_js_import_hide_none_of_its_names():
     "import { A } from './a' /* was:\nimport { Old } from './old' */",
     "import {\n  A\n} from './a' /*\nimport { Old } from './old'\n*/",
     "import {\n  A\n}\nfrom './a' /*\nimport { Old } from './old'\n*/",
-    "const half = n / 2 /* or\nimport { Old } from './old'\n*/\nimport { A } from './a'",
+    "import { A/* was\nOld */ } from './a'",
+    "const half = n! / 2 /* or\nimport { Old } from './old'\n*/\nimport { A } from './a'",
+    "const half = n\n  / 2;/* or\nimport { Old } from './old'\n*/\nimport { A } from './a'",
+    "<p>Don't</p> {/* was\nimport { Old } from './old'\n*/}\nimport { A } from './a'",
     "const all = [/\\/*$/, `\n`] /* was\nimport { Old } from './old'\n*/\nimport { A } from './a'",
 ])
 def test_a_js_import_inside_a_comment_names_nothing(info, code):
@@ -296,8 +299,11 @@ def test_a_js_import_inside_a_comment_names_nothing(info, code):
 @pytest.mark.parametrize("code", [
     "const all = `src/*.ts`", "const all = 'src/*.ts'", "// all of src/*", "/* see #12 */",
     'const all = "\\"src/*.ts\\""', "const all = '\\'src/*.ts\\''", "const all = `\\`src/*.ts\\``",
-    "const all = `\nsrc/*.ts\n`", "const all = `\nsrc/*.ts`",
+    "const all = `\n/*.ts\n`", "const all = `\nsrc/*.ts`", "const all = `in ${`src/*.ts`}`",
+    "const all = `in ${`${dir}/*`}`", "const all = 'in \\\nsrc/*.ts'", 'const all = "in \\\nsrc/*.ts"',
+    "const part = obj.return / 'a/b/*'.length",
     "const dir = path.replace(/\\/*$/, '')", "const isGlob = (path) => /[/*]/.test(path)", "return /[^/*]/", "  /[/*]/",
+    "if (ready) /[/*]/.test(path)", "const all = 'in ' + /[/*]/.source",
 ])
 def test_what_only_looks_like_an_open_comment_hides_no_import(code):
     for info in ("ts", ""):

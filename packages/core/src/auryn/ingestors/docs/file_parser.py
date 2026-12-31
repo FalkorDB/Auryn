@@ -172,32 +172,36 @@ _PY_IMPORT = re.compile(r"^\s*import\s+([A-Za-z_][\w.]*(?:\s+as\s+\w+)?(?:\s*,\s
 _JS_IMPORT = re.compile(r"""^\s*import\s+(?:type\s+)?(.+?)\s+from\s+['"]([^'"]+)['"]""")
 # The start of a JS import whose `{ ... }` list may run over several lines (`import {`, `import X, {`).
 _JS_IMPORT_OPEN = re.compile(r"^\s*import\s+(?:type\s+)?(?:[\w$]+\s*,\s*)?\{")
-# A string or a regular expression, kept, or a comment: `// ...` or `/* ... */`. A template string and a
-# `/* ... */` may go on in the next line. A `/` starts a regular expression only where no division can stand.
-# A string that nothing closes runs to the line's end, so that a long line is read once.
-_JS_COMMENT = re.compile(r"""
-    ( "(?:[^"\\]|\\.?)*(?:"|$) | '(?:[^'\\]|\\.?)*(?:'|$) | `(?:[^`\\]|\\.?)*(`|$)
-    | (?:^|=>|[(,=:\[!&|?{;]|\breturn\b)\s*/(?![/*])(?:[^/\\\[]|\\.?|\[(?:[^\]\\]|\\.?)*(?:\]|$))*(?:/|$) )
-    | //.* | /\*.*?(\*/|$)""", re.VERBOSE)
+# A string or an escaped character, kept, or a comment: `// ...` or `/* ... */`. A template string and a
+# `/* ... */` may go on in the next line.
+_JS_COMMENT = re.compile(
+    r"""("(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*(?:(`)|\\?$)|\\.)|//.*|/\*.*?(\*/|$)""")
 _IDENT = re.compile(r"^[A-Za-z_$][\w$]*$")
 # A JS import from one of these is the project's own code: a relative path, or a path alias (`@/lib`,
 # `~/lib`), which no npm package name can start with.
 _JS_OWN_PATHS = (".", "/", "@/", "~/")
 
 
-def _uncommented(line: str, inside: str) -> tuple[str, str]:
+def _uncommented(line: str, inside: str, listed: bool = False) -> tuple[str, str]:
     """A line of JavaScript less its comments, and what it leaves open for the next line: `*/` in a `/* ... */`,
-    a backtick in a template string (its text is kept), else nothing. `inside`: what the line before left open."""
+    a backtick in a template string (its text is kept), else nothing. `inside`: what the line before left open.
+    `listed`: the line goes on with an import's list. Outside an import, a `/*` left open is a comment only at the
+    line's start or after a space, `{` or `;`: elsewhere it is a glob or a regular expression (`src/*.ts`, `/[/*]/`)."""
     if inside == "*/":
         _comment, closed, line = line.partition("*/")
         if not closed:
             return "", inside
+    anywhere = listed or line.lstrip().startswith("import")
     start = "`" if inside == "`" else ""  # the string opened again, so that its text is read as one
     left = ""
 
     def kept(m: re.Match) -> str:
         nonlocal left
-        left = "*/" if m[0].startswith("/*") and not m[3] else "`" if m[0].startswith("`") and not m[2] else ""
+        left = ""
+        if m[0].startswith("`") and not m[2]:
+            left = "`"
+        elif m[0].startswith("/*") and not m[3] and (anywhere or m.string[m.start() - 1:m.start()] in " \t{;"):
+            left = "*/"
         return m[1] or " "
 
     line = _JS_COMMENT.sub(kept, start + line)
@@ -254,12 +258,12 @@ def _imports(blocks: list[tuple[int, str, list[str]]], first: int, nxt: int) -> 
             if script and _JS_IMPORT_OPEN.match(line) and "}" not in line:  # a list over several lines
                 listed = [line]
                 while k < len(body) and "}" not in listed[-1]:
-                    text, inside = _uncommented(body[k], inside)
+                    text, inside = _uncommented(body[k], inside, listed=True)
                     listed.append(text)
                     k += 1
                 line = " ".join(listed)
                 if k < len(body) and "from" not in line.rsplit("}", 1)[1]:  # `} from "./x"` on the next line
-                    text, inside = _uncommented(body[k], inside)
+                    text, inside = _uncommented(body[k], inside, listed=True)
                     line += " " + text
                     k += 1
             m = _JS_IMPORT.match(" ".join(line.split())) if script else None
