@@ -2,8 +2,9 @@ name: PR tests (Auryn-selected)
 
 # Auryn selecting Auryn's own tests, with the auryn-test-impact action. On a pull request (and in
 # the merge queue) `select-tests` selects, `run-tests` runs them -- on one runner, or split across
-# four when there are many (every test when Auryn can't decide, except the Docker/.NET/server tests
-# excluded below) -- and `selected-tests`, the required check, passes when they all did. The
+# up to four when their expected time is long (every test, on four, when Auryn can't decide, except
+# the Docker/.NET/server tests excluded below) -- and `selected-tests`, the required check, passes
+# when they all did (none run, and it passes, when nothing was affected). The
 # `full suite` workflow (tests.yml) runs the whole suite, those included, on every commit landing
 # on main.
 #   push to main   -> keeps main's graph at the pushed commit and re-records the coverage of the
@@ -63,18 +64,23 @@ jobs:
       contents: read
       actions: write          # to replace the graph's cache entry, not pile them up
       pull-requests: write    # the action's one comment on a PR: tests selected, and a link to its report
+      # Telemetry: an OIDC token proves the repository and run. It reaches this job's steps, the tests
+      # run in place included. GitHub gives a fork's PR no token; of what trusts this repo's tokens,
+      # PyPI takes release.yml in the `pypi` environment only, and Codecov a coverage upload.
+      id-token: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
           fetch-depth: 2   # HEAD^1: main's tip for a PR's merge commit ("Pick the bench stages")
           persist-credentials: false
 
-      # tests/test_claude_plugin.py compares the plugin's skill with that of the release it pins.
-      - name: Fetch the release tag the Claude Code plugin pins
+      # The plugin tests compare each plugin's skill with that of the release it pins.
+      - name: Fetch the release tags the plugins pin
         if: github.event.action != 'closed'
         run: |
-          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml | cut -d= -f3)
-          git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          for pin in $(grep -oh 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml codex-plugin/.mcp.json copilot-plugin/mcp.json cursor-plugin/mcp.json | cut -d= -f3 | sort -u); do
+            git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          done
 
       - name: Install uv (with cache)
         if: github.event.action != 'closed'
@@ -140,14 +146,18 @@ jobs:
 
       # .auryn/tests.toml runs pytest with the workspace's Python (uv run python).
       - id: auryn
-        uses: FalkorDB/auryn-test-impact@70f9d35e79406b8f3190094458ca7eca88e91c2b  # v1.13.1
+        uses: FalkorDB/auryn-test-impact@24e9cfa020d9beaa1cd5cfd58fe32b4608812240  # v1.17.0
         # On a pull request a failure falls back to the whole suite (next step); on main it must
         # show, or main's graph goes stale unnoticed.
         continue-on-error: ${{ github.event_name == 'pull_request' || github.event_name == 'merge_group' }}
         with:
-          auryn-version: 1.12.0  # bumped deliberately, with the plugin's pin
+          # a push to main changing only CI, lockfiles or manifests (no code needing every test)
+          # re-records the tests the rest of it selects; the scheduled run records every test
+          full-recording: code
           comment: true          # the default; a fork's PR gets a read-only token, so:
           comment-artifact: true # a comment it can't post goes to tia-comment.yml, which posts it
+          telemetry: dashboard   # opt-in (beta): the selection's numbers, never source or names
+          telemetry-public: true # listed on https://tia-telemetry.falkordb.com
           # every runner of .auryn/tests.toml, or the pytest one alone when the bench's setup failed
           runners: ${{ (steps.go.outcome == 'failure' || steps.java.outcome == 'failure' || steps.corpus.outcome == 'failure') && 'pytest' || '' }}
 
@@ -182,11 +192,11 @@ jobs:
           TESTS_FILE: ${{ steps.auryn.outputs.tests-file }}   # one test id per line
           # {test id: seconds}: each test's time as main's coverage recording measured it
           DURATIONS: ${{ steps.auryn.outputs.durations-file }}
-          # In place or on a runner: a few tests run in place here (no ~40 s runner start-up) only when
-          # the bench measures nothing (or runs no stages: off PRs, the merge queue) -- the tests are then
-          # the critical path. When it measures
-          # something, bench is the slowest gate and starts only once this job ends, so even a few
-          # tests go to one runner of their own and this job ends right after the selection.
+          # In place or on a runner: tests that fit one runner run in place here (no ~20 s runner
+          # start-up) only when the bench measures nothing (or runs no stages: off PRs, the merge
+          # queue) -- the tests are then the critical path. When it measures something, bench is the
+          # slowest gate and starts only once this job ends, so even a few tests go to one runner of
+          # their own and this job ends right after the selection.
           IN_PLACE: ${{ github.event_name != 'pull_request' || steps.bench.outputs.stages == '[]' }}
           ALL: ${{ steps.auryn.outcome != 'success' || steps.auryn.outputs.run-all == 'true' }}
         run: |
@@ -252,9 +262,9 @@ jobs:
             exit 1
           fi
 
-  # The tests selected, when not run in place: on as many runners as their expected run time
-  # (main's timings) makes fastest, at most four, split by file and balanced by time
-  # (.github/scripts/shard_tests.py).
+  # The tests selected, when not run in place: one runner, and another only for each ~5 minutes of
+  # expected test time (main's timings), at most four (the whole suite: four), split by file and
+  # balanced by time (.github/scripts/shard_tests.py).
   run-tests:
     needs: test-impact
     if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' && needs.test-impact.outputs.mode != 'none' && needs.test-impact.outputs.shards != '[]'
@@ -269,11 +279,12 @@ jobs:
         with:
           persist-credentials: false
 
-      # tests/test_claude_plugin.py compares the plugin's skill with that of the release it pins.
-      - name: Fetch the release tag the Claude Code plugin pins
+      # The plugin tests compare each plugin's skill with that of the release it pins.
+      - name: Fetch the release tags the plugins pin
         run: |
-          pin=$(grep -o 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml | cut -d= -f3)
-          git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          for pin in $(grep -oh 'falkordb-auryn\[embedded\]==[0-9.]*' claude-plugin/pyproject.toml codex-plugin/.mcp.json copilot-plugin/mcp.json cursor-plugin/mcp.json | cut -d= -f3 | sort -u); do
+            git fetch --depth=1 origin "refs/tags/v${pin}:refs/tags/v${pin}"
+          done
 
       - name: Install uv (with cache)
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
@@ -322,8 +333,8 @@ jobs:
       stages: ${{ github.event_name == 'merge_group' && '[]' || needs.test-impact.outputs.bench-stages || 'all' }}
 
   # Sends the tests' coverage to Codecov: every runner's (or the one run in place), as one upload. A
-  # job of its own, the only one that can ask for an OIDC token, so neither the tests nor their
-  # dependencies can. A selection goes under `tests-selected`, and Codecov carries main's `tests`
+  # job of its own, so the run-tests runners can't ask for an OIDC token (test-impact can: telemetry,
+  # above). A selection goes under `tests-selected`, and Codecov carries main's `tests`
   # forward for the tests it skipped; a run of every test (`all`: run-all, or the action failed) goes
   # under `tests`. No tests selected: nothing to send, and Codecov posts no status on the commit (an
   # empty upload fails both statuses when code changed; an empty report gets none either). A runner's
@@ -385,3 +396,23 @@ jobs:
         run: |
           echo "select-tests: $SELECT, run-tests: $RUN"
           [ "$SELECT" = success ] && { [ "$RUN" = success ] || [ "$RUN" = skipped ]; }
+
+  # Telemetry (opt-in, beta): the run's test-job times, after every test job, so the dashboard measures
+  # the CI time saved from the jobs as they ran (https://tia-telemetry.falkordb.com). It lists this run
+  # attempt's jobs with GitHub's API and sends only the test jobs' families, split, times and
+  # conclusions, never a test name. It never fails the run: no permission or an API failure sends nothing.
+  report-job-times:
+    needs: [test-impact, run-tests, coverage-upload, selected-tests]
+    if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      actions: read     # list this run's jobs
+      id-token: write   # telemetry: an OIDC token proves the repository and run
+    steps:
+      - uses: FalkorDB/auryn-test-impact/report@24e9cfa020d9beaa1cd5cfd58fe32b4608812240  # v1.17.0
+        continue-on-error: true
+        with:
+          telemetry: dashboard
+          telemetry-public: true
+          test-jobs: '^(select-tests|selected-tests|run-tests|coverage-upload)'

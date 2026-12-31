@@ -93,6 +93,27 @@ On Claude Code you can install the plugin instead, with no `pip install` step. I
 
 See [claude-plugin/README.md](claude-plugin/README.md) for what it runs and downloads.
 
+On Codex you can install the plugin instead. It also needs uv. See
+[codex-plugin/README.md](codex-plugin/README.md), including what to remove if you already ran
+`auryn install`:
+
+```bash
+codex plugin marketplace add FalkorDB/Auryn
+codex plugin add auryn@auryn
+```
+
+On GitHub Copilot and VS Code you can install the plugin instead. It also needs uv. See
+[copilot-plugin/README.md](copilot-plugin/README.md), including what to remove if you already ran
+`auryn install`:
+
+```bash
+copilot plugin marketplace add FalkorDB/Auryn
+copilot plugin install auryn@auryn
+```
+
+Cursor (Grok Build) users can use the plugin in [cursor-plugin/README.md](cursor-plugin/README.md),
+which also says what to remove if you already ran `auryn install`. It needs uv too.
+
 Google Antigravity users can install the plugin from an Auryn checkout with
 `agy plugin install ./antigravity-plugin`; after Marketplace approval, it will also be available
 from **Customizations > Marketplace**. See [the plugin README](antigravity-plugin/README.md) for
@@ -134,7 +155,7 @@ No file dumps, no guessing — id-backed answers you can cite. Each repo gets it
 | `get_entities` | read | Full records (or just the attributes you name) for a list of ids — the hydrate step after a traversal returns ids. |
 | `get_schema` / `run_cypher` | read | The meta-model, and arbitrary **read-only** Cypher for aggregates. |
 
-`AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool, `ingest_repository` (build from a git repo), `list_graphs` / `use_graph` (switch between multiple graphs on one instance), `impact_of_diff` and `reachable_cves`.
+`AURYN_MCP_TOOLS=all` adds the natural-language `ask` tool, `ingest_repository` (build from a git repo: a local path, or an `https://` or `ssh://` remote on a public host; `AURYN_GIT_ALLOW_PRIVATE_HOSTS=1` admits a private one), `list_graphs` / `use_graph` (switch between multiple graphs on one instance), `impact_of_diff` and `reachable_cves`.
 
 </details>
 
@@ -258,7 +279,7 @@ Blast radius: the two callers on the left. Closure: everything it reaches on the
 
 ## What it can read
 
-Eighteen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the installed plugins run. A missing plugin for one of the 17 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
+Eighteen languages plus live SQL and Oracle schemas, all **auto-detected** by `auryn ingest` in a single pass. Live databases are read with `auryn run <name>`. With a custom install (see [Choose your plugins](#choose-your-plugins)), only the built-in ingestors and installed plugins run. A missing plugin for one of the 17 programming languages is installed the first time its files are found (unless `AURYN_AUTO_INSTALL=0`). The others are never installed automatically: name them on the core, e.g. `auryn-core[oracle]` for PL/SQL files (`.pks`, `.pkb`, `.sql`, …), `auryn-core[sql]` for live SQL databases, and `auryn-core[http,orm,grpc,graphql,events]` for the cross-language links.
 
 Infrastructure files are read too: Dockerfiles, Docker Compose, Kubernetes, Helm, Kustomize, Terraform and GitHub Actions workflows. With a custom install, these are `auryn-core[docker,compose,k8s,helm,kustomize,terraform,ci]`.
 
@@ -286,7 +307,10 @@ Infrastructure files are read too: Dockerfiles, Docker Compose, Kubernetes, Helm
 | Kubernetes · Helm · Kustomize | `k8s` `helm` `kustomize` | PyYAML (charts and overlays are read, not rendered) |
 | Terraform / OpenTofu | `terraform` | python-hcl2 |
 | GitHub Actions workflows | `ci` | PyYAML |
-| Cross-language links | `http` `orm` `grpc` `graphql` `events` | HTTP call → endpoint, ORM model → table, gRPC call → handler, GraphQL operation → resolver, publisher → subscriber |
+| Cross-language links | `http` `orm` `grpc` `graphql` `events` | HTTP call → endpoint, ORM model → table, gRPC call → handler, GraphQL operation → resolver, publisher → subscriber, Celery task sender → task |
+| Docs: Markdown | `docs` (built in) | pulldown-cmark (pyromark); doc section → the code it names |
+
+The built-in `docs` ingestor reads Markdown. It puts a repo's docs in the graph: a section per heading, linked to the code it names (a code span, an import in an example, a link to a source file). `related(id, edge_types=["LINKS_TO"])` lists the doc sections that name a symbol (`in`) and the code and docs a section points at (`out`). Translated docs (a folder or file name with a non-English locale code, like `docs/de/` or `README.zh-CN.md`) are left out (`AURYN_DOC_COPIES=keep` reads them), and so are the two kinds of link that are wrong too often: a bare name and a name several symbols share (`AURYN_DOC_LINKS=all` links them). Set either variable where every sync sees it, the git hooks' too: a sync without it goes back to the default. See [ADR 0009](docs/adr/0009-documentation-layer.md).
 
 The deep C# engine needs the [.NET SDK](https://dotnet.microsoft.com/) on `PATH`. Without it, C# falls back to tree-sitter automatically. The SCIP engines run when their indexer is found (`scip-typescript`, `scip-go` and `rust-analyzer` on `PATH`, or `AURYN_SCIP_TYPESCRIPT` / `AURYN_SCIP_GO` / `AURYN_RUST_ANALYZER`); deep Java runs the project's build and deep C++ runs Clang with the flags in an existing `compile_commands.json`, so they need `AURYN_SCIP_JAVA` / `AURYN_SCIP_CLANG` set and are never found on `PATH`. Without its engine, a language keeps the fast pass.
 

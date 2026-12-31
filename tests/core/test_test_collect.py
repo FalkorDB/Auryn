@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 import pytest
-from auryn.core import auryn_select, test_collect
+from auryn.core import auryn_select, dotnet_tools, test_collect
 
 
 def _write(root, files):
@@ -135,6 +135,105 @@ def test_go_a_skipped_test_has_no_time(tmp_path):
     assert list(res.durations) == [".::TestOne"]
 
 
+@pytest.mark.skipif(not shutil.which("go"), reason="needs go")
+def test_go_a_skipped_test_is_unmeasured(tmp_path):
+    """A test that skips here (a flag, a platform) never ran what it tests: it runs on every change."""
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib.go": "package m\n\nfunc One() int {\n\treturn 1\n}\n",
+        "lib_test.go": 'package m\n\nimport "testing"\n\nfunc TestOne(t *testing.T) {\n\tOne()\n}\n\n'
+                       'func TestSkip(t *testing.T) {\n\tt.Skip("needs a flag")\n}\n\n'
+                       'func TestSuite(t *testing.T) {\n\tt.Run("a", func(t *testing.T) { t.Skip() })\n}\n\n'
+                       'func TestMixed(t *testing.T) {\n\tt.Run("a", func(t *testing.T) { t.Skip() })\n'
+                       '\tt.Run("b", func(t *testing.T) { One() })\n}\n\n'
+                       'func TestNestedSkip(t *testing.T) {\n\tt.Run("g", func(t *testing.T) {\n'
+                       '\t\tt.Run("a", func(t *testing.T) { t.Skip() })\n\t})\n}\n',
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == [] and sorted(res.unmeasured) == [".::TestNestedSkip", ".::TestSkip", ".::TestSuite"]
+    assert sorted(res.measured) == [".::TestMixed", ".::TestOne"]
+
+
+_REEXEC_TEST = """package m
+
+import (
+	"bufio"
+	"os"
+	"os/exec"
+	"testing"
+)
+
+func TestMain(m *testing.M) {
+	if os.Getenv("AS_TOOL") == "nest" {  // starts itself once more and kills that one
+		killOne()
+		os.Exit(0)
+	}
+	if os.Getenv("AS_TOOL") != "" {
+		Two()
+		if os.Getenv("AS_TOOL") == "hang" {
+			os.Stdout.WriteString("ready\\n")
+			select {}
+		}
+		os.Exit(0)
+	}
+	os.Exit(m.Run())
+}
+
+// the test binary started again as the program under test, which exits
+func TestTool(t *testing.T) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "AS_TOOL=1")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func killOne() {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "AS_TOOL=hang")
+	out, _ := cmd.StdoutPipe()
+	if err := cmd.Start(); err != nil {
+		panic(err)
+	}
+	bufio.NewReader(out).ReadString('\\n')  // it ran Two()
+	cmd.Process.Kill()
+	cmd.Wait()
+}
+
+// ... which the test kills: what it ran is lost
+func TestKilled(t *testing.T) { killOne() }
+
+// a child that exits, having killed a child of its own: what the grandchild ran is lost
+func TestNested(t *testing.T) {
+	cmd := exec.Command(os.Args[0])
+	cmd.Env = append(os.Environ(), "AS_TOOL=nest")
+	if err := cmd.Run(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestPlain(t *testing.T) { One() }
+"""
+
+
+@pytest.mark.skipif(not shutil.which("go") or not shutil.which("bash") or os.name == "nt",
+                    reason="needs go and bash (without bash, every relaunched child leaves its test unrecorded)")
+def test_go_a_test_binary_started_again_by_its_test_is_measured(tmp_path):
+    """A test that starts its own test binary again as the program under test (a TestMain that runs
+    main()): what the child ran is the test's; a child the test killed wrote nothing, so the test
+    runs on every change."""
+    _write(tmp_path, {
+        "go.mod": "module example.com/m\n\ngo 1.21\n",
+        "lib.go": "package m\n\nfunc One() int {\n\treturn 1\n}\n\nfunc Two() int {\n\treturn 2\n}\n",
+        "lib_test.go": _REEXEC_TEST,
+    })
+    res = test_collect.collect(str(tmp_path))
+    assert res.errors == [] and res.failed == []
+    assert 8 in res.coverage[".::TestTool"]["lib.go"]       # Two()'s body, run by the child
+    assert 8 not in res.coverage[".::TestPlain"].get("lib.go", set())
+    assert sorted(res.unrecorded) == [".::TestKilled", ".::TestNested"]
+
+
 @pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
 def test_cargo_times_passing_tests_only_and_every_binary_an_id_runs_in(monkeypatch, tmp_path):
     """An `#[ignore]` test exits 0 having run nothing: no time. A test module built into a library
@@ -176,6 +275,46 @@ def test_cargo_times_passing_tests_only_and_every_binary_an_id_runs_in(monkeypat
     assert [rid.rsplit("::", 1)[1] for rid in out.durations] == ["t"]
     t = next(iter(out.durations))
     assert out.coverage[t] == {"src/lib.rs": {1, 2}}  # both binaries' lines, not the last run's
+
+
+@pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
+@pytest.mark.parametrize("profile, untested", [(True, {"src/cold.rs"}), (False, set())])
+def test_cargo_a_failed_test_with_a_profile_keeps_the_untested_files(monkeypatch, tmp_path, profile, untested):
+    """u fails: it runs on every change (#1398), so its report counts. With no profile, what it
+    measured is unknown: no file is untested."""
+    import json as _json
+    import subprocess
+
+    from auryn.core import test_collect as tc
+
+    exe = tmp_path / "lib-0123abcd"
+    exe.write_text('#!/bin/sh\nif [ "$1" = --list ]; then printf "t: test\\nu: test\\n"; exit 0; fi\n'
+                   + ('touch "$(dirname "$LLVM_PROFILE_FILE")/x.profraw"\n' if profile else
+                      'if [ "$2" = t ]; then touch "$(dirname "$LLVM_PROFILE_FILE")/x.profraw"; fi\n')
+                   + 'if [ "$2" = u ]; then echo "test result: FAILED. 0 passed; 1 failed"; exit 101; fi\n'
+                   'echo "test result: ok. 1 passed; 0 failed; 0 ignored"\n')
+    exe.chmod(0o755)
+    msg = {"reason": "compiler-artifact", "executable": str(exe), "profile": {"test": True},
+           "target": {"src_path": str(tmp_path / "src" / "lib.rs")}, "manifest_path": str(tmp_path / "Cargo.toml")}
+    real = tc._sh
+
+    def fake(cmd, cwd, env, timeout=None):
+        if cmd[:2] == ["cargo", "test"]:
+            return subprocess.CompletedProcess(cmd, 0, _json.dumps(msg) + "\n", "")
+        return real(cmd, cwd, env, timeout)
+
+    (tmp_path / "src").mkdir()
+    (tmp_path / "src" / "lib.rs").write_text("a\nb\n")
+    (tmp_path / "src" / "cold.rs").write_text("a\n")
+    cov = tmp_path / "fake-llvm-cov"
+    cov.write_text(f'#!/bin/sh\nprintf "SF:{tmp_path}/src/lib.rs\\nDA:1,1\\nend_of_record\\n'
+                   f'SF:{tmp_path}/src/cold.rs\\nDA:1,0\\nend_of_record\\n"\n')
+    cov.chmod(0o755)
+    monkeypatch.setattr(tc, "_sh", fake)
+    monkeypatch.setattr(tc, "_llvm_tool", lambda name, *a: str(cov) if name == "llvm-cov" else "true")
+    out = tc.Collected()
+    tc._cargo(str(tmp_path), tc.Runner(name="cargo", kind="cargo", root="", jobs=1), out, False, lambda *_: None)
+    assert [r.rsplit("::", 1)[1] for r in out.failed] == ["u"] and out.untested_files == {"cargo": untested}
 
 
 def test_go_pass_lines_are_read_without_rescanning_blank_output():
@@ -1400,6 +1539,21 @@ def test_the_tests_run_without_auryns_own_settings(monkeypatch):
     assert env["SOME_PROJECT_SETTING"] == "kept"
 
 
+def test_a_recording_inside_a_recording_leaves_the_outer_ones_hooks_out(monkeypatch, tmp_path):
+    # a test of Auryn's recorded by Auryn: the outer run's folder (its sitecustomize, its hooks) is
+    # on $PYTHONPATH; left there, it would hook the inner run's processes with the inner settings
+    outer, mine = tmp_path / "auryn-cov-outer", tmp_path / "project-lib"
+    monkeypatch.setenv("AURYN_COMPILED_OUT", str(outer / "compiled"))
+    monkeypatch.setenv("AURYN_COV_CHILD_OUT", str(outer / "children"))
+    monkeypatch.setenv("PYTHONPATH", os.pathsep.join([str(outer), str(mine)]))
+    env = test_collect._env(test_collect.Runner(name="t", kind="pytest", root=""))
+    assert env["PYTHONPATH"] == str(mine)
+    monkeypatch.delenv("AURYN_COMPILED_OUT")
+    monkeypatch.delenv("AURYN_COV_CHILD_OUT")  # not inside a recording: $PYTHONPATH as it is
+    env = test_collect._env(test_collect.Runner(name="t", kind="pytest", root=""))
+    assert env["PYTHONPATH"] == os.pathsep.join([str(outer), str(mine)])
+
+
 
 def _alive(pid: int) -> bool:
     """Running -- not gone, and not a zombie (killed, but in a container whose init doesn't reap)."""
@@ -1662,6 +1816,76 @@ def test_vitest_a_run_level_error_fails_the_file(tmp_path):
     test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
     assert out.failed == ["a.test.ts"]
 
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("pending, untested", [(0, {"src/cold.js"}), (1, set())])
+def test_jest_a_failed_file_keeps_the_untested_files_unless_a_test_of_it_was_pending(tmp_path, pending, untested):
+    """b.test.js failed: it runs on every change (#1398). One of its tests pending: what that one
+    runs is unknown, and nothing runs it on every change."""
+    fake = _FAKE_JEST.replace(
+        '"failed": t.endswith("b.test.js"), "coverage": {src: {',
+        f'"failed": t.endswith("b.test.js"), "passing": 1, "pending": {pending} if t.endswith("b.test.js") else 0, '
+        '"coverage": {cold: {"path": cold, "statementMap": {"0": {"start": {"line": 1}}}, "s": {"0": 0}}, src: {').replace(
+        'src = os.path.join(root, "src", "lib.js")', 'src = os.path.join(root, "src", "lib.js")\ncold = os.path.join(root, "src", "cold.js")')
+    assert fake.count("cold") == 4
+    _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
+                      "src/cold.js": "a\n", "fakejest.py": fake})
+    runner = test_collect.Runner(name="jest", kind="jest", root="", command=f"{sys.executable} {tmp_path / 'fakejest.py'}")
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["src/b.test.js"] and out.untested_files == {"jest": untested}
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize("statuses, untested", [
+    (["passed", "failed"], {"src/cold.ts"}),  # failed, every test ran: selected on every change (#1398)
+    (["failed", "skipped"], set()),           # a test skipped: what it runs is unknown
+    (["failed", "pending"], set()),
+])
+def test_vitest_a_failed_file_keeps_the_untested_files_unless_a_test_of_it_skipped(tmp_path, statuses, untested):
+    stmt = '{"0": {"start": {"line": 1, "column": 0}, "end": {"line": 1, "column": 5}}}'
+    fake = _FAKE_VITEST.replace(
+        'json.dump({}, open(os.path.join(dest, "coverage-final.json"), "w"))',
+        'cold = os.path.join(root, "src", "cold.ts")\n'
+        f'json.dump({{cold: {{"path": cold, "statementMap": {stmt}, "s": {{"0": 0}}, "fnMap": {{}}, "f": {{}}}}}}, '
+        'open(os.path.join(dest, "coverage-final.json"), "w"))').replace(
+        '"status": "passed"}]}',
+        f'"status": "failed", "assertionResults": {[{"status": x} for x in statuses]!r}}}]}}')
+    assert fake.count("cold.ts") == 1 and '"status": "failed"' in fake
+    _write(tmp_path, {"package.json": '{"devDependencies": {"vitest": "*"}}', "fakevitest.py": fake,
+                      "a.test.ts": "", "src/cold.ts": "let a = 1\n"})
+    runner = test_collect.Runner(name="vitest", kind="vitest", root="",
+                                 command=f"{sys.executable} {tmp_path / 'fakevitest.py'}")
+    out = test_collect.Collected()
+    test_collect._vitest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["a.test.ts"] and out.untested_files == {"vitest": untested}
+
+
+@_POSIX_ONLY
+def test_jest_that_records_no_coverage_at_all_is_an_error(tmp_path):
+    """Every file passed and none recorded a line (jest-light-runner: Jest's coverage never reaches
+    the tests): not ingested, with the way out named. A failed file's empty coverage doesn't count."""
+    blank = _FAKE_JEST.replace('"coverage": {src: {\n            "path": src, "statementMap": {"0": {"start": {"line": n + 1}}}, "s": {"0": 1}}}}',
+                               '"coverage": {src: {"path": src, "statementMap": {"0": {"start": {"line": 1}}}, "s": {"0": 0}}}}')
+    assert blank != _FAKE_JEST
+    _write(tmp_path, {"package.json": '{"devDependencies": {"jest": "*"}}', "src/lib.js": "a\nb\nc\n",
+                      "fakejest.py": blank})
+    runner = test_collect.Runner(name="jest", kind="jest", root="", command=f"{sys.executable} {tmp_path / 'fakejest.py'}")
+    with pytest.raises(ValueError, match="recorded no coverage for any of them.*Jest without its coverage"):
+        test_collect._jest(str(tmp_path), runner, test_collect.Collected(), False, lambda m: None)
+    # every file that didn't fail had all its tests skipped: they ran nothing, no sign either
+    skipped = blank.replace('"failed": t.endswith("b.test.js"),', '"failed": t.endswith("b.test.js"), "skipped": True, "passing": 0,')
+    (tmp_path / "fakejest.py").write_text(skipped)
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["src/b.test.js"]
+    (tmp_path / "fakejest.py").write_text(blank)
+    # only the failing file ran: its empty coverage is no sign of a setup that records nothing
+    runner.want, runner.subset = (lambda rid: rid == "src/b.test.js"), True
+    out = test_collect.Collected()
+    test_collect._jest(str(tmp_path), runner, out, False, lambda m: None)
+    assert out.failed == ["src/b.test.js"]
 
 
 @_POSIX_ONLY
@@ -2113,6 +2337,40 @@ def test_a_runners_always_patterns_are_read_from_tests_toml(tmp_path):
     assert len(test_collect.runners(str(tmp_path))) == 1
 
 
+def test_the_recording_warns_of_tests_no_runner_lists_by_test_project(tmp_path):
+    """#1334: the test classes no runner listed, counted by test project (the folder of the nearest
+    build file, else the top folder), with examples; `unrecorded` patterns in tests.toml silence the
+    ones another job runs, and nothing else."""
+    (tmp_path / "test/Unit.Tests/Sub").mkdir(parents=True)
+    (tmp_path / "test/Unit.Tests/Unit.Tests.csproj").write_text("<Project />\n")
+    (tmp_path / "test/Java/src/test").mkdir(parents=True)
+    (tmp_path / "test/Java/pom.xml").write_text("<project />\n")
+    ids = ["test/Unit.Tests/Sub/ATest.cs::ATest", "test/Unit.Tests/BTest.cs::BTest",
+           "test/Java/src/test/CTest.java::CTest::works", "loose/DTest.cs::DTest"]
+    assert test_collect.project_folder(str(tmp_path), "test/Unit.Tests/Sub/ATest.cs") == "test/Unit.Tests"
+    assert test_collect.project_folder(str(tmp_path), "loose/DTest.cs") == "loose"
+    assert test_collect.project_folder(str(tmp_path), "Top.cs") == "."
+    text = test_collect.unrecorded_warning(str(tmp_path), ids)
+    assert text.splitlines()[0].startswith("4 tests in 3 test project(s) no runner lists")
+    assert text.splitlines()[1:] == ["  test/Unit.Tests: 2 (e.g. test/Unit.Tests/Sub/ATest.cs::ATest)",
+                                     "  loose: 1 (e.g. loose/DTest.cs::DTest)",
+                                     "  test/Java: 1 (e.g. test/Java/src/test/CTest.java::CTest::works)"]
+    assert test_collect.unrecorded_warning(str(tmp_path), ids, examples=1).splitlines()[1:] == [
+        "  test/Unit.Tests: 2 (e.g. test/Unit.Tests/Sub/ATest.cs::ATest)", "  ... and 2 more test projects"]
+    # acknowledged by id or by file
+    (tmp_path / ".auryn").mkdir()
+    (tmp_path / ".auryn/tests.toml").write_text('unrecorded = ["test/Unit.Tests/*", "*::DTest"]\n')
+    acked = test_collect.acknowledged_unrecorded(str(tmp_path))
+    assert acked == ["test/Unit.Tests/*", "*::DTest"]
+    text = test_collect.unrecorded_warning(str(tmp_path), ids, acked)
+    assert text.splitlines()[0].startswith("1 tests in 1 test project(s)") and "test/Java: 1" in text
+    assert test_collect.unrecorded_warning(str(tmp_path), ids, ["*"]) is None
+    assert test_collect.unrecorded_warning(str(tmp_path), []) is None
+    (tmp_path / ".auryn/tests.toml").write_text("unrecorded = [1]\n")
+    with pytest.raises(ValueError, match="unrecorded"):
+        test_collect.acknowledged_unrecorded(str(tmp_path))
+
+
 def test_gradle_agents_survive_a_build_that_assigns_its_jvm_args():
     """A build that sets `jvmArgs = [...]` on its test tasks (Kafka's does) replaces whatever
     jvmArgs(...) added before it: the agents ride on a provider, which that doesn't touch, and
@@ -2351,9 +2609,20 @@ def test_dotnet_listing_and_junit_report_by_class_and_method(tmp_path):
     assert (got.ran, got.failed, got.skipped, got.secs) == ({"One", "Two"}, {"Two"}, {"Off"}, 1.0)
     report.write_text('<testsuites><testsuite name="t"><testcase name="N.ATest.One"')  # cut short
     assert dotnet_tools.read_junit(str(report)) is None
-    # a test named otherwise (a DisplayName) has no class: refused, not dropped
-    with pytest.raises(ValueError, match="DisplayName"):
-        dotnet_tools.parse_listing("  N.ATest.One\n  adds two numbers\nTest discovery summary: found 2\n")
+    # rows per class: a query may take some rows of a theory, which the method sets can't show
+    assert dotnet_tools.listing_rows("  N.ATest.One(x: 1)\n  N.ATest.One(x: 2)\n  N.BTest.Two\n  adds\n") == {
+        "N.ATest": 2, "N.BTest": 1}
+    # a test named otherwise (a DisplayName) has no class: set aside, the rest still parse
+    unnamed: list[str] = []
+    assert dotnet_tools.parse_listing("  N.ATest.One\n  adds two numbers\nTest discovery summary: found 2\n",
+                                      unnamed) == {"N.ATest": {"One"}}
+    assert unnamed == ["adds two numbers"]
+    # ...and in a class's report, its outcome still counts (a skip leaves the class unmeasured)
+    report.write_text('<testsuites><testsuite name="t"><testcase classname="N.ATest" name="N.ATest.One" time="0"/>'
+                      '<testcase classname="N.ATest" name="adds two numbers" time="0"><skipped message="R"/>'
+                      '</testcase></testsuite></testsuites>')
+    got = dotnet_tools.read_junit(str(report))
+    assert (got.ran, got.skipped) == ({"One"}, {dotnet_tools.UNNAMED + "adds two numbers"})
 
 
 def test_dotnet_project_assemblies_are_the_applications_project_references(tmp_path):
@@ -2469,6 +2738,21 @@ public class PartlyTest
     [InlineData(1)]
     [InlineData(2, Skip = "not here")]
     public void Some(int x) => Assert.Equal(x, Calc.Add(x, 0));
+
+    [Fact(Skip = "Issue#123")]
+    public void Later() => Calc.Sub(1, 1);
+}
+
+public class DynamicTest
+{
+    [Fact]
+    public void Runs() => Assert.Equal(2, Calc.Add(1, 1));
+
+    [Fact]
+    public void SometimesSkips()
+    {
+        Assert.Skip("Issue#123");
+    }
 }
 """,
     ".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\njobs = 2\n',
@@ -2478,8 +2762,8 @@ public class PartlyTest
 @pytest.mark.skipif(not shutil.which("dotnet"), reason="needs the .NET SDK")
 def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     """Each class runs alone against instrumented assemblies: its coverage is what it ran, a class
-    with a test filtered out or skipped here runs on every change, a failing one is marked; the build
-    is left as it was."""
+    with a test filtered out or skipped at run time runs on every change, a failing one is marked; the
+    build is left as it was."""
     proj = tmp_path / "proj"
     _write(proj, _DOTNET)
     restore = subprocess.run(["dotnet", "build", "Tests", "-nologo", "-v:q"], cwd=proj, capture_output=True, text=True)
@@ -2491,20 +2775,82 @@ def test_dotnet_collect_records_each_test_class_alone(tmp_path):
     res = test_collect.collect(str(proj))
     assert res.errors == []
     t = "Tests/CalcTest.cs::"
-    assert sorted(res.listed) == [t + "AddTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped", t + "SubTest"]
+    assert sorted(res.listed) == [t + "AddTest", t + "DynamicTest", t + "Outer::Inner", t + "PartlyTest", t + "Skipped",
+                                  t + "SubTest"]
     assert {6, 7, 8} <= res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert not {11, 12, 13} & res.coverage[t + "AddTest"]["Lib/Calc.cs"]
     assert 19 in res.coverage[t + "AddTest"]["Lib/Calc.cs"]  # [ExcludeFromCodeCoverage] is covered too
     assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]
     assert res.failed == [t + "Outer::Inner"]
-    # one filtered out here, one skipped, one with a skipped case
-    assert sorted(res.unmeasured) == [t + "PartlyTest", t + "Skipped", t + "SubTest"]
+    # one filtered out here, one skipped at run time (with a reason a static Skip elsewhere gives too);
+    # a class whose tests or cases a `Skip = "..."` skips everywhere is whole
+    assert sorted(res.unmeasured) == [t + "DynamicTest", t + "SubTest"]
+    assert {t + "PartlyTest", t + "Skipped", t + "AddTest"} <= set(res.measured)
     assert dll.read_bytes() == before  # the instrumented assembly was put back
     assert not list(dll.parent.glob("*.orig"))
     assert res.durations[t + "AddTest"] > 0.1 and res.durations[t + "AddTest"] != 1  # seconds, not a flag
     # a subset: only the classes asked for run, every class still listed
     res = test_collect.collect(str(proj), tests={t + "AddTest"})
-    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 5
+    assert res.errors == [] and sorted(res.coverage) == [t + "AddTest"] and len(res.listed) == 6
+
+
+@pytest.mark.skipif(not shutil.which("dotnet"), reason="needs the .NET SDK")
+def test_dotnet_a_process_a_test_starts_from_another_application_is_measured(tmp_path):
+    """A test that starts another application the repository builds (a server) as a process of its
+    own: that application's assemblies are instrumented too, so what the process runs is the class's."""
+    proj = tmp_path / "proj"
+    files = {k: v for k, v in _DOTNET.items() if k in ("Lib/Calc.cs", ".auryn/tests.toml")}
+    files["Tests/Tests.csproj"] = _DOTNET["Tests/Tests.csproj"]
+    files["Server/Server.csproj"] = """\
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <RollForward>Major</RollForward>
+    <OutputType>Exe</OutputType>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../Lib/Calc.cs" Link="Calc.cs" />
+  </ItemGroup>
+</Project>
+"""
+    files["Server/Program.cs"] = "System.Console.WriteLine(Demo.Calc.Sub(3, 1));\n"
+    files["Tests/StartsTest.cs"] = """\
+using System.Diagnostics;
+using Xunit;
+
+namespace Demo.Tests;
+
+public class StartsTest
+{
+    [Fact]
+    public void ServerSubtracts()
+    {
+        var dir = System.AppContext.BaseDirectory;
+        var server = System.IO.Path.GetFullPath(System.IO.Path.Combine(dir, "../../../../Server/bin/Debug/net8.0/Server.dll"));
+        var p = Process.Start(new ProcessStartInfo("dotnet", $"\\"{server}\\"") { RedirectStandardOutput = true })!;
+        var output = p.StandardOutput.ReadToEnd().Trim();
+        p.WaitForExit();
+        Assert.Equal("2", output);
+    }
+}
+"""
+    _write(proj, files)
+    for target in ("Server", "Tests"):
+        build = subprocess.run(["dotnet", "build", target, "-nologo", "-v:q"], cwd=proj, capture_output=True, text=True)
+        if build.returncode != 0 and "NU1301" in build.stdout + build.stderr:
+            pytest.skip("NuGet is unreachable")
+        assert build.returncode == 0, build.stdout + build.stderr
+    server = next((proj / "Server" / "bin").rglob("Server.dll"))
+    before = server.read_bytes()
+    res = test_collect.collect(str(proj))
+    assert res.errors == []
+    t = "Tests/StartsTest.cs::StartsTest"
+    assert {11, 12, 13} <= res.coverage[t]["Lib/Calc.cs"]  # Sub, run by the server process only
+    assert server.read_bytes() == before  # put back, as the test application's are
+    # a server without its symbols would run unmeasured: the recording says so, as for a test project
+    server.with_suffix(".pdb").unlink()
+    res = test_collect.collect(str(proj))
+    assert any("no debug symbols (.pdb) beside Server.dll" in e for e in res.errors), res.errors
 
 
 def test_dotnet_instrumenting_keeps_the_originals_and_rewrites_identical_copies_once(tmp_path, monkeypatch):
@@ -2637,3 +2983,345 @@ def test_a_custom_source_root_is_never_dropped_by_a_tie_break(tmp_path):
 def test_the_source_set_comes_from_known_class_folders_only(classdir, source_set):
     """Maven's `target/classes` holds `src/main`, not a `src/classes`; an unknown layout names none."""
     assert test_collect._jvm_source_set(classdir) == source_set
+
+
+def test_dotnet_static_skips_are_read_from_test_attributes(tmp_path):
+    """`Skip = "..."` and [Ignore] skip a test everywhere, by class and what it inherits; a skip
+    decided at run time doesn't count, nor does a reported reason other than the attribute's, a
+    commented-out attribute, another class's method of the same name, or more skipped cases than
+    the attribute skips."""
+    _write(tmp_path, {"T/A.cs": r"""
+namespace N;
+
+public abstract class Base(int x)
+{
+    [Theory(Skip = "Issue#1"), MemberData(nameof(IsAsyncData))]
+    public virtual Task Inherited(bool async) => Task.CompletedTask;
+
+    [Fact(Skip = "Issue#1")]
+    public virtual void Redeclared() { }
+}
+
+public class A(int x) : Base(x)
+{
+    [Fact(Skip = "Issue#1")]
+    public void Off() { }
+
+    [ConditionalTheory(Skip = @"Issue ""2"" [x]"), MemberData(nameof(IsAsyncData))]
+    public async Task Verbatim(bool async) { }
+
+    [Fact(Skip = "Issue#3\t")]
+    public void Escaped() { }
+
+    [Test, Ignore("flaky")]
+    public void NUnitOff() { }
+
+    [Fact(Skip = "Issue#1", SkipUnless = nameof(Supported))]
+    public void Conditional() { }
+
+    // [Fact(Skip = "Issue#1")]
+    [Fact]
+    public void Commented() { Assert.Skip("Issue#1"); }
+
+    [Fact /* Skip = "Issue#1" */]
+    public void InlineComment() { Assert.Skip("Issue#1"); }
+
+    [Theory]
+    [InlineData(1, Skip = "Issue#1")]
+    [InlineData(2)]
+    public void OneCase(int x) { if (x == 2) Assert.Skip("Issue#1"); }
+
+    public override Task Inherited(bool async) => base.Inherited(async);
+
+    [ConditionalFact]
+    public override void Redeclared() { Assert.Skip("Issue#1"); }
+
+    public class Inner
+    {
+        [Fact]
+        public void Off() { Assert.Skip("Issue#1"); }
+    }
+}
+
+public class B
+{
+    [Fact]
+    public void Off() { Assert.Skip("Issue#1"); }
+}
+
+public partial class P : External.Base
+{
+    [Theory, MemberData(nameof(Rows), Skip = "Issue#1"), MemberData(nameof(More))]
+    public void FromSources(int x) { if (x == 2) Assert.Skip("Issue#1"); }
+}
+""", "T/P.More.cs": """
+namespace N;
+
+public partial class P
+{
+    [Fact(Skip = "Issue#4")]
+    public void InAnotherFile() { }
+}
+""", "T/Other.cs": """
+namespace Other
+{
+    public class Base
+    {
+        [Fact(Skip = "same")]
+        public virtual void Check() { }
+    }
+}
+"""})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+
+    def excused(rid, **reasons):
+        out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped=set(reasons), secs=0, reasons=reasons)
+        return static.excused(rid, out)
+
+    a = "T/A.cs::A"
+    assert excused(a, Off={"Issue#1": 1}, Verbatim={'Issue "2" [x]': 2}, Escaped={"Issue#3": 1},
+                   NUnitOff={"flaky": 1}, Inherited={"Issue#1": 2}) == {
+        "Off", "Verbatim", "Escaped", "NUnitOff", "Inherited"}
+    assert excused(a, Off={"another reason": 1}) == set()
+    assert excused(a, Conditional={"Issue#1": 1}, Commented={"Issue#1": 1}, InlineComment={"Issue#1": 1}) == set()
+    assert excused(a, OneCase={"Issue#1": 1}) == {"OneCase"}
+    assert excused(a, OneCase={"Issue#1": 2}) == set()  # case 2 skipped at run time
+    assert excused(a, Redeclared={"Issue#1": 1}) == set()  # its own attributes, without the Skip
+    assert excused("T/A.cs::A::Inner", Off={"Issue#1": 1}) == set()
+    assert excused("T/A.cs::B", Off={"Issue#1": 1}) == set()
+    # a partial class's other file counts; a base of another namespace (another assembly's) doesn't
+    assert excused("T/A.cs::P", InAnotherFile={"Issue#4": 1}, Check={"same": 1}) == {"InAnotherFile"}
+    assert excused("T/A.cs::P", FromSources={"Issue#1": 3}) == set()  # a data source's skip: rows unknown
+
+
+def test_dotnet_static_skip_bases_bind_as_the_compiler_binds_them(tmp_path):
+    """Another project's type of the same name, a sibling namespace's `using`, or a global base a
+    namespace's own `using` hides lends no static skip; a theory's Skip covers its data sources."""
+    _write(tmp_path, {"P1/P1.csproj": "<Project/>", "P1/A.cs": r"""
+namespace N;
+
+public class A
+{
+    [Fact(Skip = "same")]
+    public void Check() { }
+}
+""", "P2/P2.csproj": "<Project/>", "P2/A.cs": r"""
+namespace First
+{
+    using AStatic;
+}
+
+namespace N
+{
+    using ZRuntime;
+
+    public class A : Base
+    {
+        [Theory(Skip = "Issue#1"), MemberData(nameof(Rows), Skip = "Issue#1")]
+        public void Both(int x) { }
+    }
+}
+""", "P2/Bases.cs": r"""
+public class Base
+{
+    [Fact(Skip = "same")]
+    public virtual void Check() { }
+}
+
+namespace AStatic
+{
+    public class Base
+    {
+        [Fact(Skip = "same")]
+        public virtual void Check() { }
+    }
+}
+
+namespace ZRuntime
+{
+    public class Base
+    {
+        [Fact]
+        public virtual void Check() { Assert.Skip("same"); }
+    }
+}
+"""})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+    out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped={"Check", "Both"}, secs=0,
+                                reasons={"Check": {"same": 1}, "Both": {"Issue#1": 2}})
+    assert static.excused("P2/A.cs::A", out) == {"Both"}
+    assert static.excused("P1/A.cs::A", out) == {"Check"}
+
+
+def test_dotnet_static_skips_left_unknown_when_the_sources_alone_cant_tell(tmp_path):
+    """A base named through an alias, a `using` of a namespace nested in the class's, or a skip
+    behind a preprocessor directive: not resolved, so nothing excused."""
+    _write(tmp_path, {"P/P.csproj": "<Project/>", "P/Bases.cs": r"""
+public class Base
+{
+    [Fact(Skip = "same")]
+    public virtual void Check() { }
+}
+
+namespace Static
+{
+    public class Inner
+    {
+        [Fact(Skip = "same")]
+        public virtual void Check() { }
+    }
+}
+""", "P/A.cs": r"""
+using Base = Runtime.Base;
+
+public class Aliased : Base { }
+
+namespace N
+{
+    namespace Sibling
+    {
+        using Static;
+    }
+
+    public class Nested : Inner { }
+
+    public class Directive
+    {
+#if NET
+        [Fact]
+#else
+        [Fact(Skip = "same")]
+#endif
+        public void Check() { }
+    }
+}
+"""})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+    out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped={"Check"}, secs=0, reasons={"Check": {"same": 1}})
+    assert static.excused("P/A.cs::Aliased", out) == set()
+    assert static.excused("P/A.cs::Nested", out) == set()
+    assert static.excused("P/A.cs::Directive", out) == set()
+
+
+def test_dotnet_static_skip_usings_on_one_line_and_relative_to_their_namespace(tmp_path):
+    """`namespace N { using Runtime; class A : Base {} }` imports Runtime; `using Support;` inside
+    namespace N may name N.Support: either way the static global `Base` isn't the only candidate."""
+    _write(tmp_path, {"P/P.csproj": "<Project/>", "P/Bases.cs": r"""
+public class Base
+{
+    [Fact(Skip = "R")]
+    public virtual void Check() { }
+}
+namespace Runtime { public class Base { [Fact] public virtual void Check() { Assert.Skip("R"); } } }
+namespace N.Support { public class Base { [Fact] public virtual void Check() { Assert.Skip("R"); } } }
+#if false
+namespace Q { public class Base { [Fact(Skip = "R")] public virtual void Check() { } } }
+#endif
+""", "P/A.cs": "namespace M { using Runtime; public class A : Base { } }\n"
+                 "namespace N { using Support; public class B : Base { } }\n"
+                 "namespace Q { public class C : Base { } }\n"})
+    static = dotnet_tools.StaticSkips(str(tmp_path))
+    out = dotnet_tools.Outcomes(ran=set(), failed=set(), skipped={"Check"}, secs=0, reasons={"Check": {"R": 1}})
+    assert static.excused("P/A.cs::A", out) == set()
+    assert static.excused("P/A.cs::B", out) == set()
+    assert static.excused("P/A.cs::C", out) == set()  # its base is in an `#if` region: maybe not compiled
+
+
+@pytest.mark.skipif(not shutil.which("dotnet"), reason="needs the .NET SDK")
+def test_dotnet_runner_query_lists_and_runs_only_the_tests_its_traits_match(tmp_path):
+    """A runner with `query` (an xUnit query filter's traits) lists and runs what a CI job filtering
+    by those traits would: a test it filters out isn't this runner's, so its class is whole here. With
+    `framework`, a project that builds for several frameworks is built and run for that one."""
+    proj = tmp_path / "proj"
+    files = dict(_DOTNET)
+    files[".auryn/tests.toml"] = ('[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\njobs = 2\n'
+                                  'query = "[(category!=failing)]"\nframework = "net8.0"\n')
+    # ...and a project that builds for two frameworks runs the one the runner names
+    files["Tests/Tests.csproj"] = files["Tests/Tests.csproj"].replace(
+        "<TargetFramework>net8.0</TargetFramework>", "<TargetFrameworks>net8.0;net9.0</TargetFrameworks>")
+    # the query replaces the project's own trait filter (xUnit takes one or the other)
+    files["Tests/Tests.csproj"] = files["Tests/Tests.csproj"].replace("--filter-not-trait category=failing ", "")
+    # a class the query cuts in two, one test of which skips at run time
+    files["Tests/SlicedTest.cs"] = """\
+using Xunit;
+
+namespace Demo.Tests;
+
+public class SlicedTest
+{
+    [Fact]
+    public void Runs() => Assert.Equal(1, Demo.Calc.Sub(3, 2));
+
+    [Fact]
+    public void Skips() { Assert.Skip("not here"); }
+
+    [Fact]
+    [Trait("category", "failing")]
+    public void Elsewhere() => Assert.Equal(0, Demo.Calc.Add(0, 0));
+}
+"""
+    _write(proj, files)
+    build = subprocess.run(["dotnet", "build", "Tests", "-nologo", "-v:q"], cwd=proj, capture_output=True, text=True)
+    if build.returncode != 0 and "NU1301" in build.stdout + build.stderr:
+        pytest.skip("NuGet is unreachable")
+    if build.returncode != 0 and "NETSDK1045" in build.stdout + build.stderr:
+        pytest.skip("needs a .NET 9 SDK or later")
+    assert build.returncode == 0, build.stdout + build.stderr
+    t = "Tests/CalcTest.cs::"
+    sliced = "Tests/SlicedTest.cs::SlicedTest"
+    res = test_collect.collect(str(proj), tests={t + "SubTest", t + "Outer::Inner", t + "DynamicTest", sliced})
+    assert res.errors == []
+    assert t + "SubTest" in res.measured  # OnlyElsewhere (category=failing) isn't this runner's
+    assert t + "SubTest" not in res.unrecorded
+    # a skip in a class another runner runs the rest of: another's whole run can't clear it (a merge)
+    assert sliced in res.unmeasured and sliced in res.unrecorded
+    assert t + "DynamicTest" in res.unmeasured and t + "DynamicTest" not in res.unrecorded  # not cut in two
+    assert {11, 12, 13} <= res.coverage[t + "SubTest"]["Lib/Calc.cs"]
+    assert {11, 12, 13} <= res.coverage[t + "Outer::Inner"]["Lib/Calc.cs"]  # a nested class, by its query
+    # a query that matches none of a project's tests: the platform exits 8 and the project has nothing to
+    # run (one of a runner's many may be all filtered out); a runner that lists nothing at all still errs
+    _write(proj, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\nframework = "net8.0"\n'
+                                       'query = "[(category=nowhere)]"\n'})
+    res = test_collect.collect(str(proj))
+    assert res.errors == ["dotnet0: the runner lists no tests"]
+    # a filter in the runner's own arguments would widen the class's query (xUnit ORs two queries)
+    _write(proj, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\nframework = "net8.0"\n'
+                                       'query = "[(category!=failing)]"\nargs = "--filter-query /[(x=y)]"\n'})
+    res = test_collect.collect(str(proj))
+    assert len(res.errors) == 1 and "can't go with the runner's `query`" in res.errors[0]
+    with pytest.raises(ValueError, match="query"):
+        _write(proj, {".auryn/tests.toml": '[[runner]]\nkind = "dotnet"\nprojects = ["Tests"]\nquery = "Suite=BVT"\n'})
+        test_collect.runners(str(proj))
+
+
+def test_dotnet_app_folders_any_project_any_depth_of_the_framework(tmp_path):
+    """Every application's output folder below a project's bin/, of the framework its runtimeconfig names."""
+    cfg = lambda tfm: '{"runtimeOptions": {"tfm": "%s"}}' % tfm
+    for f, text in (("packages/Server/Server.csproj", ""), ("packages/Server/bin/Debug/net8.0/Server.runtimeconfig.json", cfg("net8.0")),
+                    ("src/Svc/Svc.csproj", ""), ("src/Svc/bin/Release/net8.0/linux-x64/publish/Svc.runtimeconfig.json", cfg("net8.0")),
+                    ("src/Svc/bin/Release/net9.0/Svc.runtimeconfig.json", cfg("net9.0")),
+                    ("src/Flat/Flat.csproj", ""), ("src/Flat/bin/Debug/Flat.runtimeconfig.json", cfg("net8.0")),  # no framework folder
+                    ("src/Lib/Lib.csproj", ""), ("src/Lib/bin/Debug/net8.0/Lib.dll", ""),
+                    ("node_modules/X/X.csproj", ""), ("node_modules/X/bin/Debug/net8.0/X.runtimeconfig.json", cfg("net8.0"))):
+        (tmp_path / f).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / f).write_text(text)
+    rel = lambda fw: sorted(os.path.relpath(p, tmp_path).replace(os.sep, "/") for p in dotnet_tools.app_folders(str(tmp_path), fw))
+    assert rel("net8.0") == ["packages/Server/bin/Debug/net8.0", "src/Flat/bin/Debug", "src/Svc/bin/Release/net8.0/linux-x64/publish"]
+    assert len(rel(None)) == 4  # every framework; a library's folder (no runtimeconfig) is none
+    assert rel("net9.0-windows") == ["src/Svc/bin/Release/net9.0"]  # its runtimeconfig names net9.0
+
+
+def test_a_bug_failing_most_of_a_subset_is_a_result_not_the_wrong_environment():
+    """A recording of the tests a push reaches: a bug the push brings fails most of them (19 of 34
+    on Valkey), which isn't the wrong environment; all of them failing still is."""
+    from types import SimpleNamespace
+
+    def errors(subset, listed, failed):
+        out = test_collect.Collected()
+        test_collect._check_runs(SimpleNamespace(name="tcl", subset=subset, why=None), listed, failed, out)
+        return out.errors
+
+    assert errors(True, 34, 19) == []
+    assert errors(True, 34, 34) and "34 of 34 tests failed" in errors(True, 34, 34)[0]
+    assert errors(False, 34, 19)  # a whole recording mostly failing: still the environment
+    assert errors(True, 8, 6) == [] and errors(False, 8, 6)  # few tests: more than 5 must fail

@@ -349,5 +349,7 @@ def test_a_stage_records_the_auryn_code_its_window_runs(corpus, tmp_path):
         assert res.returncode == 0, res.stderr[-3000:]
         files[stage] = {ln[3:] for ln in out.read_text().splitlines() if ln.startswith("SF:")}
     assert "packages/core/src/auryn/core/ingest.py" in files["ingest_cold"]
-    assert "packages/core/src/auryn/cli.py" in files["startup"]
+    # the startup probe runs the hook's own path (auryn/__main__.py -> nudge_hook), not the CLI
+    assert {"packages/core/src/auryn/__main__.py", "packages/core/src/auryn/core/nudge_hook.py"} <= files["startup"]
+    assert "packages/core/src/auryn/cli.py" not in files["startup"]
     assert all(f.startswith("packages/") and "/src/" in f for fs in files.values() for f in fs)

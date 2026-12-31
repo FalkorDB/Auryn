@@ -24,6 +24,10 @@ Codex runs the same hook from ~/.codex/hooks.json, as `hook pre-tool-use --agent
 calls arrive as `Bash` and its MCP calls as `mcp__auryn__*`, so only the wording differs (see session_hook._ask_note).
 Copilot runs it from ~/.copilot/hooks/auryn.json with `--agent copilot`; there our tools are `auryn-*`.
 Cursor runs it from ~/.cursor/hooks.json with `--agent cursor`; there they are `MCP:<tool>`, and the shell is `Shell`.
+
+Most calls get nothing, so deciding that stays cheap: `python -m auryn hook pre-tool-use [--agent ...]`
+runs `main` without the CLI (auryn/__main__.py), and nothing before the lookup imports the FalkorDB
+client. Keep this module's top-level imports to the standard library.
 """
 
 from __future__ import annotations
@@ -40,6 +44,7 @@ from pathlib import Path
 
 HOOK_EVENT = "PreToolUse"
 HOOK_ARGS = ("hook", "pre-tool-use")
+AGENTS = ("codex", "copilot", "cursor")  # `--agent`: the agents other than Claude Code that run the hook
 MATCHER = "Grep|Glob|Bash|mcp__auryn__.*"
 CODEX_MATCHER = "Bash|mcp__auryn__.*"
 COPILOT_MATCHER = "Grep|Glob|Bash|auryn-.*"
@@ -67,8 +72,8 @@ module package include require todo fixme xxx main test tests init args kwargs s
 _IDENT = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*")
 _SOURCE_EXT = re.compile(r"\.[A-Za-z0-9]{1,5}$")
 _GLOB_CHARS = re.compile(r"[*?\[\]{}]")
-# containers and data nodes: a grep for a module or parameter name isn't a symbol question
-_NOT_SYMBOLS = ("Parameter", "Attribute", "Module", "Package", "File", "Project", "Directory")
+# containers, data nodes and documentation: a grep for a module, a parameter or a heading isn't a symbol question
+_NOT_SYMBOLS = ("Parameter", "Attribute", "Module", "Package", "File", "Project", "Directory", "Document", "Section")
 
 
 # -- what is the agent searching for? ---------------------------------------------------------
@@ -278,9 +283,10 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path], c
 
     ask = f"{ASK_AGENTS[agent]}ask" if agent in ASK_AGENTS else None
     if symbols:
+        no_docs = " ".join(f"AND NOT n:{label}" for label in gq.DOC_LABELS)  # many may share a heading
         rows = graph.ro_query(
             "MATCH (n:Entity) WHERE (n.name IN $names OR n.qualified_name IN $names) "
-            "AND NOT n.id STARTS WITH 'extern://' RETURN n LIMIT 40",
+            f"AND NOT n.id STARTS WITH 'extern://' {no_docs} RETURN n LIMIT 40",
             {"names": symbols}, timeout=500,
         ).result_set
         hits = [h for h in compact.make_hits(graph, [(r[0], {}) for r in rows])
@@ -354,6 +360,11 @@ def nudge_text(graph, symbols: list[str], paths: list[str], roots: list[Path], c
 
 
 def _with_deadline(fn, seconds: float) -> str:
+    """`fn()`, or '' if `fn` raises or takes longer than `seconds`. The graph client (and the redis
+    library under it) is imported first, before the clock starts: the hook runs without the CLI
+    (see auryn/__main__.py), and on a slow machine that import alone could use up the budget."""
+    import auryn.core.graph_client  # noqa: F401
+
     box: list[str] = []
 
     def run():

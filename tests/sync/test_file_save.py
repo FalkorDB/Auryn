@@ -6,11 +6,12 @@ WorkingTreeSource path; correctness is again vs a full recompute of the current 
 from __future__ import annotations
 
 import pytest
+from click.testing import CliRunner
 
 from ._helpers import (
-    GitRepo, assert_graphs_equal, drop, dump, fresh_graph, ingest_dir, python_report,
+    GitRepo, assert_graphs_equal, drop, dump, fresh_graph, ingest_dir, python_report, run_git,
 )
-from auryn.core.graph_client import GraphWriter
+from auryn.core.graph_client import FalkorDBConfig, GraphWriter
 
 BASE = {
     "app/__init__.py": "",
@@ -148,5 +149,115 @@ def test_gitignored_dependency_resync(repo, falkordb_connection, monkeypatch, re
         assert g.ro_query("MATCH (n:Function {name: 'new_dependency'}) RETURN count(n)").result_set == [
             [0 if remove else 1],
         ]
+    finally:
+        drop(g)
+
+
+def test_a_repository_with_no_commit_yet_is_ingested(tmp_path, falkordb_connection):
+    """Regression: with files but no commit, HEAD names a branch that doesn't exist yet, and asking
+    it for its commit failed the language."""
+    repo = GitRepo.init(tmp_path / "wt").write({"a.py": "def f():\n    return 1\n"})
+    g = fresh_graph(falkordb_connection, "wt")
+    try:
+        assert python_report(_resync(g, repo.root)).error is None
+        assert g.ro_query("MATCH (f:Function) RETURN f.name").result_set == [["f"]]
+    finally:
+        drop(g)
+
+
+@pytest.mark.parametrize("args", [(), ("--if-registered",)], ids=["by-hand-and-watcher", "git-hook"])
+def test_syncs_around_the_first_commit(tmp_path, falkordb_connection, monkeypatch, args):
+    """A graph built before the first commit has no base to diff against, so `auryn sync` recomputes
+    each change in full until a sync after that commit stamps the base. The save watcher runs it as a
+    user does (`auryn sync PATH`), the git hooks with `--if-registered`."""
+    from auryn import cli
+    from auryn.core.app_config import RepoRegistration, register_repo
+
+    repo = GitRepo.init(tmp_path / "wt").write(BASE)
+    g = fresh_graph(falkordb_connection, "wt")
+    monkeypatch.setattr(cli, "_migrate_schema_if_stale", lambda *a: None)
+    monkeypatch.setattr(cli, "_resolve_connection", lambda *a: FalkorDBConfig())
+    monkeypatch.setattr(cli, "connect", lambda config: g)
+    register_repo(RepoRegistration(local_dir=str(repo.root), trigger="commit"))
+
+    def sync():
+        res = CliRunner().invoke(cli.cli, ["sync", *args, str(repo.root)])
+        assert res.exit_code == 0, res.output
+
+    def assert_current(step):
+        f = _ground_truth(falkordb_connection, repo.root)
+        try:
+            assert_graphs_equal(dump(f), dump(g), step)
+        finally:
+            drop(f)
+
+    try:
+        sync()
+        repo.write({_UTIL: "def helper(x):\n    return x + 2\n", "new.py": "def n():\n    return 1\n"})
+        repo.rm("extra.py")
+        sync()
+        assert_current("edits before the first commit")
+
+        repo.commit("first")
+        sync()  # the same files: nothing to do, and still no base
+        repo.write({_UTIL: "def helper(x):\n    return x + 3\n"}).rm("new.py")
+        repo.commit("second")
+        sync()
+        assert_current("edits after the first commit")
+
+        repo.write({_UTIL: "def helper(x):\n    return x + 4\n"})
+        report = _resync(g, repo.root)
+        assert python_report(report).result.files_cached > 0, "expected the incremental path once there is a base"
+        assert_current("the next save")
+    finally:
+        drop(g)
+
+
+def test_a_branch_with_no_commit_drops_the_old_base(repo, falkordb_connection):
+    """On an orphan branch HEAD has no commit again, while the graph still holds the base and the
+    dirty set of the last branch. An edit synced here and then undone is in neither, so diffing
+    against that old base would leave the edit in the graph."""
+    g = fresh_graph(falkordb_connection, "wt")
+    try:
+        _resync(g, repo.root)
+        run_git(repo.root, "checkout", "-q", "--orphan", "fresh")
+        for body in ("def helper(x):\n    return x + 9999\n", BASE[_UTIL]):  # an edit, then undone
+            repo.write({_UTIL: body})
+            assert python_report(_resync(g, repo.root)).error is None
+
+        f = _ground_truth(falkordb_connection, repo.root)
+        try:
+            assert_graphs_equal(dump(f), dump(g), "an edit undone on an orphan branch")
+        finally:
+            drop(f)
+    finally:
+        drop(g)
+
+
+def test_a_file_replaced_by_a_link_out_of_the_working_tree_drops_out(repo, falkordb_connection, tmp_path):
+    """A tracked file replaced by a symlink to a file outside the repo is skipped by the listing, so
+    the save resync must remove the file's old nodes, not keep them, and must not read the target:
+    the incremental result equals a full recompute of the tree as it now is."""
+    outside = tmp_path / "elsewhere" / "secret.py"
+    outside.parent.mkdir()
+    outside.write_text("def leaked():\n    return 1\n")
+    g = fresh_graph(falkordb_connection, "wt")
+    try:
+        _resync(g, repo.root)
+        assert g.ro_query("MATCH (n:Function {name: 'spare'}) RETURN count(n)").result_set == [[1]]
+        repo.rm("extra.py")
+        try:
+            (repo.root / "extra.py").symlink_to(outside)
+        except (OSError, NotImplementedError):  # Windows without the symlink privilege
+            pytest.skip("this system can't create symlinks")
+        report = _resync(g, repo.root)
+        assert python_report(report).result.files_cached > 0, "expected the working-tree incremental path"
+
+        assert g.ro_query("MATCH (n:Function) WHERE n.name IN ['spare', 'leaked'] RETURN count(n)").result_set == [[0]]
+        f = _ground_truth(falkordb_connection, repo.root)
+        try:
+            assert_graphs_equal(dump(f), dump(g), "file replaced by an outside link")
+        finally:
+            drop(f)
     finally:
         drop(g)

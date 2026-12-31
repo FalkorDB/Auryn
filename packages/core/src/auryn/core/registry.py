@@ -58,7 +58,8 @@ class LanguageIngestResult:
     files_cached: int = 0
     commit_sha: str = ""
     elapsed_seconds: float = 0.0
-    broken_files: list[str] = field(default_factory=list)  # changed files that failed to parse (last-good kept)
+    # changed files that failed to parse (last-good kept), or documents that failed to read (dropped, not stamped)
+    broken_files: list[str] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -100,6 +101,12 @@ class GitLanguage:
     patterns across languages (Helm `Chart.yaml` vs k8s `*.yaml`) are NOT exclusive ownership -- each
     producer's `sync` still content-sniffs to decide what it actually owns (ADR 0007 §7). Declared LAST
     (after `deep_sync`) so it never shifts a positional `GitLanguage(...)` registration."""
+    parser_version: Callable[[], str] | None = None
+    """The fast pass's parser: Auryn's version and the grammars' (`core.parser_version.parser_version`).
+    Stamped on the language's Project; a sync that finds another one re-parses the language's files
+    even at the indexed commit. None: never re-parsed for a parser change."""
+    deep_parser_version: Callable[[], str] | None = None
+    """The same for the deep pass (its engine: jedi, Roslyn, a SCIP indexer), compared on a deep graph only."""
 
     def is_two_phase(self) -> bool:
         return self.deep_sync is not None
@@ -250,7 +257,10 @@ class GraphEnrichment:
     `pure` declares the hook a function of the graph and of the source tree at `target_sha` only:
     no other input, no effect outside the graph. A pure hook is skipped by a no-op resync -- nothing
     it reads changed since it last ran (see ingest._hook_stamp). Leave it False for a hook that
-    reads anything else (the network, the clock, other files) or acts outside the graph."""
+    reads anything else (the network, the clock, other files) or acts outside the graph.
+
+    `env` names the environment variables a pure hook reads as settings. Their values are part of
+    what it last ran with, so changing one re-runs it at the same commit."""
 
     name: str
     run: Callable[..., Any]
@@ -258,6 +268,7 @@ class GraphEnrichment:
     order: int = 100          # ascending run order within a phase
     source: str = "plugin"    # "plugin" (entry point) | "local" (~/.auryn/hooks)
     pure: bool = False        # skippable by a no-op resync (see above)
+    env: tuple[str, ...] = ()  # the settings a pure hook reads (see above)
 
 
 def register_graph_enrichment(enrichment: GraphEnrichment) -> None:

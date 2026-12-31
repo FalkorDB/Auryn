@@ -1,0 +1,21 @@
+{
+  "mcpServers": {
+    "auryn": {
+      "command": "uvx",
+      "args": [
+        "--python",
+        "3.12",
+        "--from",
+        "falkordb-auryn[embedded]==1.15.8",
+        "python",
+        "-P",
+        "-c",
+        "import os, runpy, sys; folder = sys.argv[1]; home = os.environ.get('AURYN_HOME'); home and os.environ.update(AURYN_HOME=os.path.abspath(os.path.expanduser(home))); os.path.isdir(folder) and os.chdir(folder); sys.argv = ['auryn', 'mcp']; runpy.run_module('auryn', run_name='__main__')",
+        "${workspaceFolder}"
+      ],
+      "env": {
+        "AURYN_MCP_TOOLS": "ask"
+      }
+    }
+  }
+}

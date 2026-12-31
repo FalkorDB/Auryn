@@ -1,0 +1,20 @@
+{
+  "name": "auryn",
+  "version": "1.15.8",
+  "description": "Answers structural questions about your code from a local code graph: where a symbol is defined, who calls it, what it calls, and what a change affects.",
+  "author": {
+    "name": "FalkorDB"
+  },
+  "homepage": "https://github.com/FalkorDB/Auryn",
+  "repository": "https://github.com/FalkorDB/Auryn",
+  "license": "MIT",
+  "logo": "assets/logo.png",
+  "keywords": [
+    "code-graph",
+    "code-intelligence",
+    "static-analysis",
+    "impact-analysis",
+    "falkordb",
+    "mcp"
+  ]
+}

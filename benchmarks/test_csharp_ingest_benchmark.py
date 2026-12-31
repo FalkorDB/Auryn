@@ -76,9 +76,11 @@ def test_cold_ingest(benchmark, benchmark_config, benchmark_graph, benchmark_cac
 def test_noop_resync(benchmark, benchmark_config, benchmark_graph, benchmark_cache_root):
     """Re-syncs to the *same* ref test_cold_ingest just landed on -- proves the
     fast-path (an unchanged commit costs one property lookup, not a re-parse).
-    Depends on test_cold_ingest having already run in this same session."""
+    Reuses test_cold_ingest's graph and cache; lands on `cold_ref` first, as a runner may order the
+    cases differently (the test-impact runner sorts them by name)."""
     config = _project_config(benchmark_config)
     writer = GraphWriter(benchmark_graph)
+    sync(writer, config, ref=benchmark_config.cold_ref, cache_root=benchmark_cache_root)
 
     stats = benchmark.pedantic(
         lambda: sync(writer, config, ref=benchmark_config.cold_ref, cache_root=benchmark_cache_root),
@@ -96,10 +98,11 @@ def test_incremental_resync(benchmark, benchmark_config, benchmark_graph, benchm
     """Moves the same graph from `cold_ref` to `warm_ref` (a newer real tag) with
     a warm parse cache already in place -- the number that actually demonstrates
     the point of git_sync's blob-sha parse cache: files_cached should dwarf
-    files_parsed even though the whole repo is large. Depends on test_cold_ingest
-    having already run in this same session."""
+    files_parsed even though the whole repo is large. Reuses test_cold_ingest's graph and cache;
+    starts from `cold_ref` whatever ran before it."""
     config = _project_config(benchmark_config)
     writer = GraphWriter(benchmark_graph)
+    sync(writer, config, ref=benchmark_config.cold_ref, cache_root=benchmark_cache_root)
 
     stats = benchmark.pedantic(
         lambda: sync(writer, config, ref=benchmark_config.warm_ref, cache_root=benchmark_cache_root),
@@ -108,11 +111,11 @@ def test_incremental_resync(benchmark, benchmark_config, benchmark_graph, benchm
     )
 
     _record(benchmark, "Incremental resync (adjacent real release)", config, benchmark_config.warm_ref, stats)
-    # A real run between these two adjacent tags: nodes_added=30, nodes_removed=8 --
-    # a small fraction of test_cold_ingest's ~188k. 1000 gives headroom for normal
+    # A real run between these two adjacent tags (2026-12, the Roslyn engine): nodes_added=3,200,
+    # nodes_removed=9 -- under 2% of test_cold_ingest's ~192k. 10,000 gives headroom for normal
     # drift while still catching a regression back to a near-total replacement (a
     # real bug this benchmark caught once already: GraphWriter.read_fingerprints()
     # (then read_subgraph()) silently truncated at FalkorDB's default 10000-row
     # RESULTSET_SIZE cap, making ~178k already-existing nodes look "new").
-    assert stats.nodes_added < 1000
-    assert stats.nodes_removed < 1000
+    assert stats.nodes_added < 10_000
+    assert stats.nodes_removed < 10_000

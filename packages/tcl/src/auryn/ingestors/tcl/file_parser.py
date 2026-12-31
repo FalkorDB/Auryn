@@ -425,17 +425,50 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         return lo + 1
 
     main = _Src(text, line_of)
+    # literal argument words that may hand on a proc of this file, read once every proc is known:
+    # (the calls they'd join, the word, its namespace, its source)
+    pending_refs: list[tuple[dict, tuple, str, _Src]] = []
+    proc_calls: list[tuple[dict, RawFunction]] = []  # each proc's calls, for the references added last
 
-    def note_call(calls: dict[tuple[str, str, bool], RawCall], name: str, line: int, ns: str):
+    def note_call(calls: dict[tuple, RawCall], name: str, line: int, ns: str, reference: bool = False):
         # `::name` is rooted: it never resolves in the calling namespace, nor by a namespace tail.
         rooted = name.startswith("::")
         name, ns = (name[2:], "") if rooted else (name, ns)
         if not name:
             return
-        call = calls.get((ns, name, rooted))
+        key = (ns, name, rooted, True) if reference else (ns, name, rooted)
+        call = calls.get(key)
         if call is None:
-            call = calls[(ns, name, rooted)] = RawCall(name=name, namespace=ns, rooted=rooted, line_start=line)
+            call = calls[key] = RawCall(name=name, namespace=ns, rooted=rooted, line_start=line, reference=reference)
         call.lines.append(line)
+
+    def note_refs(src: _Src, word, calls, ns: str):
+        """Keep a literal argument word for `bind_refs`: it may name a proc handed on as a value."""
+        k, w, _ = word
+        if _static(k, w) is not None:
+            pending_refs.append((calls, word, ns, src))
+
+    def bind_refs():
+        """The procs of this file the kept words name -- the word, or each element of the Tcl list it
+        is (`{test_a {test_b}}`) -- as references of the code holding them (RawCall.reference)."""
+        own = {fn.name for fn in rf.functions}
+        if not own:
+            return
+        tails = {n.rsplit("::", 1)[-1] for n in own}
+
+        def owned(el: str, ns: str) -> bool:
+            if el.startswith("::"):
+                return el[2:] in own
+            return el in own or bool(ns) and f"{ns}::{el}" in own
+
+        for calls, (k, w, woff), ns, src in pending_refs:
+            if owned(w, ns):  # the whole word (`set cb {run one}` for `proc {run one}`)
+                note_call(calls, w, src.line(woff), ns, reference=True)
+            if not any(x.strip('{}"').rsplit("::", 1)[-1] in tails for x in w.split()):
+                continue  # (the common case: no element can name one)
+            for ek, el, eoff in src.reader.list_words(woff, woff + len(w)):
+                if _static(ek, el) is not None and owned(el, ns):
+                    note_call(calls, el, src.line(eoff), ns, reference=True)
 
     def subst(src: _Src, word, calls, ns: str, depth: int, spec: bool):
         """Read the `[...]` substitutions of a word: they run in the enclosing scope."""
@@ -533,6 +566,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 elif k != "brace" or idx in exprs or (name in _SUBST_BRACED and subst_cmds):
                     # braces are literal, but not in `expr {[x]}`
                     subst(src, (k, w, woff), calls, ns, depth, spec)
+                    if idx and idx not in exprs:
+                        note_refs(src, (k, w, woff), calls, ns)
+                elif idx:  # a braced data word (`set procs {test_a test_b}`)
+                    note_refs(src, (k, w, woff), calls, ns)
             if tail is not None and tail < len(words):
                 walk_concat(src, words[tail:], calls, ns, ns, depth, spec)
 
@@ -567,17 +604,21 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         stop = boff + len(body) + (1 if body_kind != "bare" else 0)
         rf.functions.append(RawFunction(
             name=qual,
-            calls=list(calls.values()),
+            calls=[],
             source=src.text[start:stop],
             doc=_leading_comment(src.text, start),
             line_start=src.line(start),
             line_end=src.line(max(start, stop - 1)),
             speculative=spec,
         ))
+        proc_calls.append((calls, rf.functions[-1]))
 
-    top: dict[tuple[str, str, bool], RawCall] = {}
+    top: dict[tuple, RawCall] = {}
     walk(main, 0, len(text), top, "")
+    bind_refs()
     rf.calls = list(top.values())
+    for calls, fn in proc_calls:
+        fn.calls = list(calls.values())
     return rf
 
 

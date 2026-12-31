@@ -27,9 +27,18 @@ gave, though a case's id may differ in the run), a listed case keeps every case 
 
 Ids are repository-relative (`/` on every platform). pytest's node ids are relative to its rootdir,
 which can be a folder below the repository: a test matches by either. When the selection names tests
-but none is left to run (all of them deselected, or their modules skipped in this environment),
-pytest's exit code 5 ("no tests collected") becomes 0. An error, in collection or in a test, still
-fails the run.
+but none is left to run (their modules skipped in this environment, or pytest given paths that
+hold none of them), pytest's exit code 5 ("no tests collected") becomes 0. An error, in collection
+or in a test, still fails the run.
+
+Never a pass for a selection that doesn't fit this checkout, though:
+
+- a selected test file or folder doesn't exist here (pytest run where the repository-relative
+  ids don't resolve: a container built from a subfolder, no `.git` above it): the plugin selects
+  nothing and pytest runs every test it would without it (another runner's ids are not checked);
+- a selected test file is collected but none of its tests matches the selection (an id written
+  for another layout): every test of that file runs;
+- a selected test file imports fine but holds no test at all: exit code 5 stays.
 
 The selection is read from $AURYN_TESTS_FILE, else from `auryn_tests.txt` beside this file. One id
 per line (an id may start with `#`); blank lines are ignored. A missing file is an error (exit 4),
@@ -157,6 +166,12 @@ def _rel(path, roots: list[str]):
 
 
 def pytest_configure(config):
+    _state.clear()  # (pytest.main() run again in one process: not the last session's selection)
+    pm = config.pluginmanager
+    if (pm.hasplugin("xdist") or pm.hasplugin("xdist.plugin")) and not pm.has_plugin("auryn_select_xdist"):
+        # (registered here, not defined at import: xdist's hook is unknown without xdist, and Auryn
+        # itself imports this module, where pytest isn't loaded)
+        pm.register(_XdistRelay(), "auryn_select_xdist")
     here = os.path.dirname(os.path.abspath(__file__))
     path = os.environ.get(ENV) or os.path.join(here, TESTS_FILE)
     cases = os.environ.get(CASES_ENV) or os.path.join(here, CASES_FILE)
@@ -177,8 +192,55 @@ def pytest_configure(config):
     for p in paths:
         parts = p.split("/")
         folders.update("/".join(parts[:n]) for n in range(1, len(parts)))
+    # a selected test file that isn't here: the ids don't resolve in this checkout, and whatever
+    # they meant, matching nothing must not pass as "no test needed". Every test runs, as pytest
+    # would without the plugin. (Python files only: another runner's ids, `crate::tests::t` or a Go
+    # package, are no paths of this checkout's to check.)
+    missing = [p for p in _own_paths(ids) if not any(os.path.exists(os.path.join(r, p)) for r in roots)]
+    if missing:
+        _state.update(path=path, fallback=(
+            f"auryn_select: {len(missing)} selected test file(s) don't exist here (e.g. {missing[0]}, looked for "
+            f"under {', '.join(roots)}): the selection's repository-relative ids don't match this checkout. "
+            "Running every test. Run pytest from the repository's root (or a folder below it with `.git` above)."))
+        return
     match = matcher(ids, measured, os.environ.get(WHOLE_ENV) == "1")
-    _state.update(path=path, ids=ids, match=match, roots=roots, paths=paths, folders=folders)
+    _state.update(path=path, ids=ids, match=match, roots=roots, paths=paths, folders=folders,
+                  rootdir=os.path.abspath(str(config.rootpath)))
+
+
+# test files of other runners a selection may hold (Jest, Vitest, Go, Rust, JVM, .NET...): a Python
+# job's checkout may lack them. Any other bare path is a Python file or a folder (`tests/unit.v2`).
+_OTHER_TESTS = frozenset((".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".vue", ".svelte",
+                          ".go", ".rs", ".java", ".kt", ".kts", ".scala", ".groovy", ".cs", ".fs", ".vb",
+                          ".rb", ".php", ".swift", ".c", ".cc", ".cpp", ".cxx", ".h", ".hpp", ".m", ".mm",
+                          ".jl", ".ex", ".exs", ".erl", ".dart", ".lua", ".pl", ".sh", ".bats", ".tcl", ".r"))
+
+
+def _own_paths(ids) -> list[str]:
+    """The paths of the selection's ids that must exist in this checkout: a Python test file's
+    (`f.py::test_x`, `f.py`) and a folder's (`tests/unit`: no extension). Not another runner's
+    ids: `name::name` (`crate::tests::t`, `pkg/dir::TestX`), whose first part is no path, nor a
+    file of another language (`web/a.test.ts`), which a Python job's checkout may lack."""
+    out = set()
+    for t in ids:
+        path, sep, _ = normalize(t).partition("::")
+        ext = os.path.splitext(path.rsplit("/", 1)[-1])[1].lower()
+        if path.endswith(".py") or (path and not sep and ext not in _OTHER_TESTS):
+            out.add(path)
+    return sorted(out)
+
+
+def pytest_collectreport(report):
+    """A selected test file pytest imported without error or skip: if it yields no test at all, a
+    stale selection named it, which is never a pass (pytest_sessionfinish)."""
+    if "paths" not in _state or report.outcome != "passed" or not report.nodeid.endswith(".py"):
+        return
+    rootdir = _state.get("rootdir")
+    if rootdir is None:
+        return
+    rels = set(_rel(os.path.join(rootdir, report.nodeid), _state["roots"]))
+    if rels & _state["paths"]:
+        _state.setdefault("imported", set()).update(rels & _state["paths"])
 
 
 def pytest_ignore_collect(collection_path, config):
@@ -203,6 +265,8 @@ def pytest_ignore_collect(collection_path, config):
 
 
 def pytest_report_header(config):
+    if "fallback" in _state:
+        return _state["fallback"]
     if "ids" in _state:
         return f"auryn_select: {len(_state['ids'])} selected test ids from {_state['path']}"
     return None
@@ -211,25 +275,74 @@ def pytest_report_header(config):
 def pytest_collection_modifyitems(session, config, items):
     if "match" not in _state:
         return
-    match, roots = _state["match"], _state["roots"]
+    match, roots, paths = _state["match"], _state["roots"], _state["paths"]
     kept, dropped = [], []
+    by_file: dict[str, list] = {}  # a selected file -> its collected tests
+    matched: set[str] = set()  # the selected files a collected test of which is selected
     for item in items:
-        (kept if match(_keys(item, roots)) else dropped).append(item)
+        keys = _keys(item, roots)
+        files = {k.split("::", 1)[0] for k in keys} & paths
+        _state.setdefault("with_tests", set()).update(files)
+        if match(keys):
+            kept.append(item)
+            matched |= files
+        else:
+            dropped.append(item)
+            for f in files:
+                by_file.setdefault(f, []).append(item)
+    # a selected file none of whose tests the selection matches: its ids were written for another
+    # layout (or name tests this file no longer has). Never "nothing to run": all of it runs.
+    whole = sorted(f for f in by_file if f not in matched)
+    if whole:
+        rescued = {id(i) for f in whole for i in by_file[f]} | {id(i) for i in kept}
+        kept = [i for i in items if id(i) in rescued]
+        dropped = [i for i in dropped if id(i) not in rescued]
+        _state["whole_files"] = whole
+        reporter = config.pluginmanager.get_plugin("terminalreporter")
+        if reporter is not None:
+            reporter.write_line(f"auryn_select: no test of {len(whole)} selected file(s) matches the selection "
+                                f"(e.g. {whole[0]}): every test of them runs")
     if dropped:
         config.hook.pytest_deselected(items=dropped)
         items[:] = kept
 
 
+def _empty_files() -> list[str]:
+    """The selected test files imported here without a skip or error that hold no test."""
+    return sorted(_state.get("imported", set()) - _state.get("with_tests", set()))
+
+
+class _XdistRelay:
+    """pytest-xdist's controller: a worker's collection is its own, and it tells the controller
+    the selected files it found holding no test (pytest_sessionfinish's workeroutput)."""
+
+    def pytest_testnodedown(self, node, error):
+        _state.setdefault("worker_empty", set()).update(getattr(node, "workeroutput", {}).get("auryn_empty", ()))
+
+
 def pytest_sessionfinish(session, exitstatus):
-    # 5: nothing ran. With a selection, that's every selected test deselected here or its module
-    # skipped in this environment: a pass. A collection error is exit 2 (or 1, counted in
+    # 5: nothing ran. With a selection (that fits this checkout: see pytest_configure and
+    # pytest_collection_modifyitems), that's every selected module skipped in this environment, or
+    # pytest given paths that hold none of them: a pass. A collection error is exit 2 (or 1, counted in
     # testsfailed), never 5, so it still fails.
+    workeroutput = getattr(session.config, "workeroutput", None)
+    if workeroutput is not None:  # an xdist worker
+        workeroutput["auryn_empty"] = _empty_files()
+    reporter = session.config.pluginmanager.get_plugin("terminalreporter")
+    if "fallback" in _state and reporter is not None:
+        reporter.write_line(_state["fallback"])
+    empty = sorted(set(_empty_files()) | _state.get("worker_empty", set()))
+    if exitstatus == _NO_TESTS_COLLECTED and empty:
+        # a selected file, imported here (not skipped), that holds no test: the selection is stale
+        if reporter is not None:
+            reporter.write_line(f"auryn_select: {len(empty)} selected test file(s) hold no test (e.g. {empty[0]}): "
+                                "the selection doesn't match this checkout; exit code 5")
+        return
     if exitstatus == _NO_TESTS_COLLECTED and _state.get("ids") and not session.testsfailed:
         session.exitstatus = 0
-        reporter = session.config.pluginmanager.get_plugin("terminalreporter")
         if reporter is not None:
             reporter.write_line("auryn_select: none of the selected tests runs in this environment "
-                                "(deselected or skipped); exit code 0")
+                                "(skipped, or outside the paths pytest was given); exit code 0")
 
 
 if __name__ == "__main__":

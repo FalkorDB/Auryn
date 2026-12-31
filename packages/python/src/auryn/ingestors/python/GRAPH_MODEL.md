@@ -62,8 +62,10 @@ from lean list results by `serialize_node_lean`).
   `unresolved_bases`, `is_abstract`, `is_protocol`, `is_dataclass`, `decorators`, `source`.
 - **Function / Method** — `name`, `qualified_name`, `signature`, `return_type`,
   `return_type_source`, `is_async`, `is_generator`, `decorators`, `unresolved_calls`,
-  `source`. Method also: `kind` (`instance|static|class|property`), `is_abstract`,
-  `overrides`.
+  `source`, `memoized` (true when a call may answer from a cache instead of running it: a
+  caching decorator such as `functools.lru_cache`/`cache`/`cached_property`, named directly or
+  through an alias import, or a cache dict of its module that stores its result). Method also:
+  `kind` (`instance|static|class|property`), `is_abstract`, `overrides`.
 - **Field** — `name`, `type`, `type_source`, `defined_in` (`class_body` | method name),
   `is_classvar`.
 - **Parameter** — `name`, `type`, `type_source`, `kind`, `position`, `has_default`.
@@ -191,5 +193,13 @@ trace_entrypoint(POST /widgets) -> { create_widget, get_connection, execute }
 
 i.e. request → handler → call closure is one traceable path. (`impact_of` stays generic:
 it already traverses `CALLS` from any handler/function.) Framework *dynamic dispatch*
-beyond decorator routes — Django `urls.py`, DI/`Depends`, Celery tasks — is not yet
-modelled; those are future enrichment passes.
+beyond decorator routes — Django `urls.py`, DI/`Depends` — is not yet modelled; those are
+future enrichment passes. Celery tasks are: the message-bus stitch (`auryn-events`) links a
+task's sender to the task by its name (`Topic`, `PUBLISHES_TO`/`SUBSCRIBES_TO`, `INVOKES
+{via: "celery"}`), reading the `decorators`, `source` and the hidden `_toplevel_source` below.
+
+`Module`/`Package` also carry a hidden `_toplevel_source`: the lines of the module's
+top-level statements other than its imports, defs, classes and docstring (what it runs at
+import that no `source` holds: a settings dict, `app = Celery()`, `send = app.task(fn)`),
+verbatim, capped at 64 KB. It is for the hooks that read stored source;
+answers never carry it.

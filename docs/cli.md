@@ -81,8 +81,8 @@ so the first agent session there starts with a graph.
   holds earlier runs. `--no-wait` returns at once (for scripts). Open the agent once the index is
   done. One that is already open has to be closed and opened again: an agent connects to Auryn
   when it starts. In Claude Code, `claude --continue` keeps the conversation. A repo
-  with no files in a language Auryn can read has nothing to index: `install` says so, and leaves the
-  repo unregistered and its git hooks as they were. When its files need a plugin that is not
+  with no code, infrastructure files or Markdown that Auryn can read has nothing to index: `install`
+  says so, and leaves the repo unregistered and its git hooks as they were. When its files need a plugin that is not
   installed, `install` names the plugin and the commands to run.
 - `-y/--yes` — non-interactive (local backend unless `--backend` is given; an omitted `--trigger`
   or `--git-info` keeps the saved setting). Indexes the repository it runs in unless `--no-index`
@@ -461,7 +461,11 @@ Runs the whole test suite with each test's coverage recorded apart, then ingests
 normally runs (its dependencies installed), on the commit the graph is at. Runners come from
 `.auryn/tests.toml` when the repository has one, else are detected: **pytest** (a pytest
 configuration or a top-level `conftest.py`; one run with per-test contexts), **Go** (every
-`go.mod`; each package's test binary built once, each test run alone), **Cargo** (a workspace or
+`go.mod`; each package's test binary built once, each test run alone; a test that starts its own
+test binary again as the program under test, as a `TestMain` that runs `main()` allows, is measured
+in that process too, through `$GOCOVERDIR`; when the test kills such a process before it exits, what
+it ran is lost and the test runs on every change (not on Windows, where such a kill goes unnoticed); a test that skips here (`t.Skip`: a flag, a
+platform) runs on every change until a recording sees it run), **Cargo** (a workspace or
 package; test binaries built once with `-C instrument-coverage` in `target/auryn-cov`, each test run
 alone and exported as LCOV; needs `rustup component add llvm-tools`), **Jest** and **Vitest** (a
 `package.json` that depends on one, or a `jest.config.*` / `vitest.config.*`; the project's own
@@ -471,7 +475,22 @@ coverage, Vitest runs each file alone (it needs a coverage provider, `@vitest/co
 file's Module node is the test, and the code a file runs as it loads (a module of constants) is
 covered through its own Module node: a change there selects the test files that loaded it. A
 changed test file runs; a new one is found by Jest's and Vitest's naming (`*.test.*`, `*.spec.*`,
-`__tests__/`). **Maven** and **Gradle** (a `pom.xml`, or a `settings.gradle(.kts)` / `build.gradle(.kts)`;
+`__tests__/`). A Jest run that records no coverage for any test file that passed stops the recording
+with an error. That is a setup where Jest's coverage doesn't reach the tests: a custom `runner`
+(`jest-light-runner` runs native ESM without Jest's instrumentation) or a `transform` that skips
+babel-jest. **Jest without its coverage:** record each test file under c8 (Node's own V8 coverage,
+written as LCOV) with a command runner:
+
+```toml
+[[runner]]
+name = "jest"
+kind = "command"
+list = "npx jest --listTests"            # absolute paths: read as repository-relative test files
+run = "npx c8 -r lcovonly -o {coverage_out}.d --temp-directory {coverage_out}.t npx jest --ci --runTestsByPath {id}; s=$?; mv {coverage_out}.d/lcov.info {coverage_out}; exit $s"
+format = "lcov"
+```
+
+**Maven** and **Gradle** (a `pom.xml`, or a `settings.gradle(.kts)` / `build.gradle(.kts)`;
 the wrapper `./mvnw` / `./gradlew` when the repository has one) run JUnit 5 tests (any JUnit Platform
 engine, so JUnit 4 tests through the vintage engine too) in one `test` run: two Java agents join the
 test JVMs (through `JAVA_TOOL_OPTIONS`, or a Gradle init script), JaCoCo's and a small one of
@@ -487,7 +506,9 @@ checked against their ingestors. Tests run in parallel
 `--runner NAME` runs only that one (the other runners' tests keep their marks). Nothing is ingested
 when a runner's list command fails, a configured runner lists no tests, a test passes without
 writing its coverage, or more than half of a runner's tests fail -- and more than five (six tests with
-four failures are still ingested) -- or pytest stops before every listed test ran (its own `-x` or
+four failures are still ingested; of a `--tests` run (with or without `--since`), which a bug in the
+change can mostly fail, more than nine in ten, even when it names every test; a run that falls back
+to the whole suite keeps the half) -- or pytest stops before every listed test ran (its own `-x` or
 `--maxfail` in `addopts` is overridden): that is the wrong environment, and wrong
 coverage is worse than none.
 
@@ -558,6 +579,8 @@ args = "--max-threads 1"                 # optional: more arguments for each tes
 build = true                             # default: `dotnet build` each project first
 jobs = 4                                 # test classes at a time; 1 for a suite that shares a database
 timeout = 1800                           # seconds per test class
+query = "[(Suite=BVT)&(Provider=None)]"  # optional: the traits of an xUnit query filter, as a CI job filters
+framework = "net10.0"                    # optional: the target framework of projects that build for several
 ```
 
 It builds each project (`dotnet build`, with the `dotnet` on `PATH`), lists its tests
@@ -566,7 +589,10 @@ built application with `--filter-class`, the project's own `TestingPlatformComma
 `args`), with a JUnit report (`--report-xunit-junit`). Coverage comes from Microsoft's
 [`dotnet-coverage`](https://learn.microsoft.com/dotnet/core/additional-tools/dotnet-coverage): before
 the runs, `dotnet-coverage instrument` rewrites every assembly the test projects build (each needs its
-symbols, a `.pdb`), which needs no profiler (there is none for arm64 Linux or macOS) and covers
+symbols, a `.pdb`), and every assembly with symbols in the output folder of any other application
+the repository builds (a `bin/` folder holding a `*.runtimeconfig.json`, of the runner's `framework`
+when it names one): a test that starts one as a process (a server, an older version of a service)
+is then measured in that process too. This needs no profiler (there is none for arm64 Linux or macOS) and covers
 optimized builds too. Each class
 then runs under `dotnet-coverage collect`, which also covers the processes it starts, and its report
 is converted to Microsoft's XML coverage format (`dotnet-coverage merge -f xml`). Cobertura holds the
@@ -584,8 +610,25 @@ base class defines runs, and is selected, under each class that extends it; a ne
 `[TestMethod]`) selects those classes, whatever the coverage saw, and so does a new constructor,
 `Dispose` or `InitializeAsync` of a base class. A class some of whose tests didn't run (skipped, or
 filtered out by the project's own arguments, such as another platform's tests) runs on every change,
-as a skipped test does. Only test projects with one target framework are supported, and only xUnit v3
-(VSTest projects and other frameworks are not yet).
+as a skipped test does. A project that builds for several target frameworks needs `framework` (it is
+built with `dotnet build -f` and that framework's application runs). With `query`, the runner lists
+only the tests the query's traits match and runs each class with `--filter-query
+/*/<namespace>/<class>/<traits>` (xUnit takes no simple filter beside a query, so a project whose own
+arguments use one is refused). Runners whose queries split one class between them record it in parts: record them together (one recording, or shards merged with `--merge`), not each into the graph alone, which would keep only the last part. Only xUnit v3 is supported (VSTest projects and other frameworks are
+not yet).
+
+**Build-time code.** A Roslyn source generator or analyzer runs inside the compiler, so no test's coverage names its code. A change to one runs the whole suite (`run_all`, "a build-time code generator/analyzer"), as a build file does. A project counts as one when it says `<IsRoslynComponent>true</IsRoslynComponent>`, when it packs its assembly under `analyzers/`, or when a project or MSBuild file references it with `OutputItemType="Analyzer"`. Sources it links in with `<Compile Include="../Shared/X.cs">` count too.
+
+A process started from an application the repository doesn't build in place (one copied elsewhere
+first, or built during the test) runs code no recording measures. If a suite does that, a fallback
+is to list its classes in `always` so that they run on every change.
+
+**Known limitation: state shared across processes.** Each class runs alone, once. Tests that share
+state across processes through a persistent store (a database or file that whichever class runs
+first creates, and the later ones find and clean) record only the path each class took in that run.
+The class that created the store never covers the cleaning path, though in CI any class may take
+either, so a change to that path may not select it. Mitigation: have the fixture create or clean its
+store per class.
 
 `always` is for tests one coverage recording can't bound -- a fuzzer sending random commands, a
 test that samples its inputs: what they reach changes from run to run, so `tests-for` adds them to
@@ -599,6 +642,18 @@ coverage ties them to it, and a change that only touches docstrings or comments 
 otherwise. `tests-for` adds them whenever a changed line that is not blank is a docstring or a
 whole-line comment, with code beside it or not. Read like `always`.
 
+**Tests no runner lists.** After a recording of every runner (no `--runner`), Auryn looks in the
+graph for test classes of the class-based languages (C#, and the JVM's) that no runner listed, in the
+languages a runner listed tests for: a concrete class with a test method of its own or inherited
+(`[Fact]`, `@Test`, ...). A test project no runner covers (an `exclude` glob that caught it, a
+folder no runner is rooted at) has no coverage, so no change can be traced to it. `coverage collect`
+warns, with a count per test project (the folder of the nearest `.csproj`, `pom.xml`, ... file) and
+an example, and `tests-for` selects each of them on every change (`never recorded (no runner lists
+it)`; also with `--test-list`), until a recording's runners list it. `tests-for --json` lists them in
+`unrecorded_tests`. A top-level `unrecorded = ["test/Functional.Tests/*"]` in `.auryn/tests.toml`
+(patterns on a test's id or its file) acknowledges the ones only another job runs: it silences the
+warning, and they are still selected.
+
 `tests` is for a runner whose test ids are files (a Tcl suite run one file at a time): the files that
 are its tests, as patterns from the repository's root. No name marks such a file as a test, so a
 pull request's new one would be unknown until a recording saw it, and only the tests near it would
@@ -610,20 +665,40 @@ Read like `always`.
 ### `tests-for`
 The tests a diff needs (same `--base/--head/--staged` as `impact`): tests that `COVERS` a changed
 function, changed and new tests, the tests known to run the nearest callers of a changed function
-no coverage has seen, the tests of a file whose module-level code changed (in Python, a function's
+no coverage has seen (and for a method of a test class whose methods are the tests -- its setup,
+teardown or a helper -- the tests of that class and of the classes extending it), the tests of a file whose module-level code changed (in Python, a function's
 decorators and its non-literal default values and annotations count: they run at import -- but not
 those of a test, or a plain module-level function, that a change only inserts into a test module under
 a name the module didn't use, with pytest marks as its only decorators and a header that neither calls
 nor rebinds the module's own names; a plain function also needs a new test beside it or a header that
 can't fail. The new test is selected), and the tests under the
-folder of a changed config/data file (every test for one at the top of the repository; a Python file
-the coverage measured that no test ran a line of -- a script nothing imports -- is code no test runs,
-listed in `uncovered`, and selects only the tests that import it or whose files name it), and every
+folder of a changed config/data file (every test for one at the top of the repository; a file the
+coverage measured that no test ran a line of is code no test runs, listed in `uncovered`, and selects
+only the tests that import it or whose files name it: a Python script nothing imports, or a file every
+test's per-test report -- LCOV, Cobertura, Go, istanbul, Microsoft XML -- has with every count 0. So
+does a new file, or one with no function in it (a Rust `mod.rs`), in a folder of such code no test runs
+a line under, instead of the folder above it. A changed constant there also selects the tests running
+code or tests that name it, since a compiled language inlines it. A recording of per-test reports in
+which a test was skipped or wrote no report, or one of only part of the suite or its runners, tells no
+file untested; a test that failed doesn't stop it, its report counted (it runs on every change, "failed
+last run") (pytest's coverage tells its own: the files of its `source` that no test ran a
+line of); a file no report has at all (not built with coverage) still widens to the folders above it.
+The coverage is that of the build and platform it was recorded on: code only another feature set or
+architecture runs looks untested there, as code they alone run in a measured file looks unrun. Record
+each in a shard of its own and `--merge` them, and only what every shard saw unrun counts; a CI
+pipeline's definition -- `.github/workflows/**`, a local action (`.github/actions/**`), `.gitlab-ci.yml`,
+CircleCI, Azure Pipelines, Buildkite, Travis, AppVeyor, Bitbucket, a `Jenkinsfile`, ... -- runs every
+test, since it can change the environment they run in (the Python version, environment variables,
+install steps): `--json` lists it in `ci_workflow` and `run_all_reason` says so; a CI service's other
+config -- `.github/dependabot.yml`, `codecov.yml`, a labeler's -- selects only the tests whose files, or
+the code they run, name it, even beside code the tests run, such as `.github/scripts`), and for a Python module whose changed code runs at import
+and has no function a test runs (dataclasses, constants) the tests importing it and the tests running
+the code of the files that import it or use what it defines (every test when no file does), and every
 test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
 its package for a changed Go build directive (`//go:build`, `// +build`), and for a JavaScript lockfile (`yarn.lock` from Yarn 2+, `package-lock.json` from npm 7+, `pnpm-lock.yaml`) the tests of the workspaces whose dependencies now resolve differently, plus the tests that run their code (when the change reaches the lockfile's root workspace, or the lockfile can't be read: every test, or for a lockfile in a subfolder every test under it); docs (`*.md`, `*.rst`,
 `README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a
 `.txt` by its suffix alone), licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci.yml`,
-`.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing. Prints one
+`.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing; a `pyproject.toml` whose change is only descriptive metadata (`[project]`'s `description`, `readme`, `keywords`, `classifiers`, `authors`, `maintainers`, `license`, `license-files`, `urls`, and Poetry's equivalents under `[tool.poetry]`), told by parsing both sides (values compared with their types), selects only what may read its metadata (the tests whose files name it, those running code that names it, and those whose files or code name its distribution beside `importlib.metadata` or `pkg_resources`), unless it is under a tests or test-data folder; any other change to it (a version, a dependency, an entry point, `requires-python`, `[build-system]`, any other `[tool.*]` table), or a side that doesn't parse, selects as any build file does. Prints one
 test id per line, or `--json` with each test's reasons and `durations`: the seconds the last
 recording measured for each test the run will run (every timed test on a full run), for a CI job to
 split the run across machines by time. A key is the whole test, without a parameter case (`test_x`
@@ -631,12 +706,49 @@ for `test_x[1]`), with the time of all its cases. A test never timed is absent. 
 touches a function no test runs. When the change needs every test (`run_all` in `--json`: a build
 file at the top of the repository, a submodule, once-per-process code), plain output prints nothing
 and **exits 3**, with or without `--test-list` -- a script must run the whole suite then, not read
-the empty output as "no tests". In a graph shared by several
+the empty output as "no tests". `run_all_code` in `--json` lists those of them that may change which functions a test runs: code the
+graph holds, a file with a reason (`uv.lock (its code runs once per process)`), a dependency
+file when any of the repository's code runs once per process or is shared setup, the coverage's commit
+missing, `(.auryn/tests.toml couldn't be read)` (no complete selection then), and any file the code may
+read (a root `settings.json`). The rest only change how the suite runs: CI and deployment configuration
+(`.github/`, `.gitlab-ci.yml`, `codecov.yml`), lockfiles and requirements files, plugin manifests
+(not a package manifest such as `pyproject.toml` or `package.json`: its entry points and settings
+can change what runs). When those are all there is, a coverage recording can keep the coverage of the tests they
+don't otherwise select, as the GitHub Action does with `full-recording: code`. `tests` is then still
+the complete selection as if they hadn't changed, and `run_all_rest` gives its size (`selected_tests`
+and the suite's `known_tests`, counted as `known_tests` is) and `time`; it is null otherwise. In a graph shared by several
 repositories, `--project` (default: the registered project, else the folder's name) keeps
 `tests-for` and `coverage` to this repository's tests.
 
+The graph needn't be synced to the change: its functions are matched to the change's lines through
+git, from the commit it was last synced at. A synced graph selects fewer tests for a function the change
+adds or renames, which an older graph doesn't know: there it counts as code that runs as its file loads.
+When it isn't known which version of a changed file the graph holds (synced with uncommitted edits, and edited
+again since; a commit this clone doesn't have; a folder's sync of C#, Kotlin, PHP, Ruby or Swift, which records
+no commit), all of the file's code counts as changed: every test that runs it is selected, and each of its
+functions the graph has that no test runs is reported, with a note on stderr.
+
 `--merge-base REF` diffs from where the branch left `REF` (e.g. `origin/main`): the branch's own
 changes only, as a pull request shows them.
+
+The coverage is of the commit it was recorded at. When that isn't the base (the base branch moved on
+while its coverage was still being recorded), the change is counted from the coverage's commit by
+default, so the base branch's changes since count too: a lockfile or a workflow another pull request
+changed runs every test. `--own-changes` (with `--base`/`--head` or `--merge-base`) counts only
+base..head, and runs every test the changes between the coverage's commit and the base select too:
+from the first function a test enters that those changes touched, its run may reach this change by any
+route (a dispatch table, a `getattr`) that no call edge or name shows, so none of them is left out. Only
+their lockfiles and workflows no longer run every test. Code the base branch removed selects nothing.
+When the coverage's commit is newer than the base (not an ancestor of it: a re-run of an old merge, a
+branch checked out from before the recording), the graph also lacks what only the older code ran: the
+tests that ran any code of the files the change touches run too, and every test runs when the change
+touches code no recorded test runs, when the code under test has code no recorded test runs (what main
+removed since: its tests' recordings lost it), or when the graph isn't known to hold the code under test. A
+shallow clone can't show the ancestry, so the coverage counts as newer there; `--coverage-ancestor`
+says the caller checked (the GitHub Action does, through GitHub's API). Every test runs too when
+the change touches code no recorded test runs and the base's code changed since the coverage's commit
+by changes that select no test. `--json` reports it as `coverage_commit_lag`:
+the coverage's commit and how many tests those changes selected (`left_out` is always 0).
 
 `--pytest-plugin DIR` also writes, into `DIR`, a pytest plugin (`auryn_select.py`, standard
 library only, pytest 7+), the selection (`auryn_tests.txt`) and its Python test files
@@ -672,8 +784,11 @@ fixture, code every case runs or code outside any function (a module runs once, 
 `known_tests` and the new `selected_tests` in `--json` then count cases (a test selected whole by
 its measured cases), for a "run everything above N%" rule. `coverage collect --tests` keeps every
 case of a listed case's test ($AURYN_SELECT_WHOLE_TESTS=1). When the selection names tests but none runs
-here (all of them deselected or skipped), exit code 5 ("no tests collected") becomes 0; a collection
-error or a failing test still fails. The ids never reach a command line, so thousands of them are
+here (their modules skipped at import, or outside the paths pytest was given), exit code 5 ("no
+tests collected") becomes 0; a collection error or a failing test still fails. A selection that
+doesn't fit the checkout never passes that way: when a selected Python test file doesn't exist
+here (a container built from a subfolder, no `.git` above it), pytest runs every test; when a selected file is
+collected but none of its tests matches, all of that file runs. The ids never reach a command line, so thousands of them are
 fine (pytest 9 also refuses a path argument with `[...]` in it). Paths given to pytest still work:
 the plugin narrows what they collect. `$AURYN_TESTS_FILE` points it at another list; a missing list
 is an error (exit 4). When every test must run (exit 3) the lists are empty. The

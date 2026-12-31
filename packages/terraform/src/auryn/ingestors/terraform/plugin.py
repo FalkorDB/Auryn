@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from auryn.core.parser_version import parser_version
 from auryn.core.registry import GitLanguage, match_patterns, register_git_language
 
 LANGUAGE = "terraform"
@@ -20,5 +21,6 @@ def _sync(*args, **kwargs):
 
 register_git_language(
     GitLanguage(language=LANGUAGE, file_suffixes=FILE_SUFFIXES, file_globs=FILE_GLOBS,
-                excluded_dir_names=EXCLUDED_DIR_NAMES, sync=_sync)
+                excluded_dir_names=EXCLUDED_DIR_NAMES, sync=_sync,
+                parser_version=parser_version("auryn-terraform", "python-hcl2"))
 )

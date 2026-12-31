@@ -21,7 +21,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from auryn.core import progress
-from auryn.core.git_source import DEFAULT_CACHE_ROOT, GitRepoCache, cache_home, repos_cache_dir
+from auryn.core.git_source import DEFAULT_CACHE_ROOT, GitRepoCache, cache_home, parser_tag, repos_cache_dir
 from auryn.core.parallel import make_process_pool, resolve_workers
 from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, write_chunked
 from auryn.core.graph_model import GraphEdge, GraphNode
@@ -76,12 +76,15 @@ DEFAULT_ENGINE = "roslyn"
 # yet a genuine re-ingest of an unchanged, already-deep project stays a no-op.
 _DEPTH_RANK = {None: 0, "": 0, "fast": 1, "deep": 2}
 
-_PARSE_CACHE_VERSION = 7  # 7: methods' and types' lines
+_PARSE_CACHE_VERSION = 10
 """Bump when what `parse_source` extracts into a `RawFile` changes shape, so a stale
 on-disk pickle cache (which bypasses dataclass defaults on unpickle) can't feed back
 `RawFile`s missing a newly added field. v2 = the `doc` property was added; v3 = local receiver
 typing (RawCall.receiver_local/receiver_type), method type_parameters, using aliases/global usings; v4 = namespace-block usings on RawType, global aliases; v5 = RawType.base_refs,
-RawCall.receiver_type_variable; v6 = RawCall.line (call-site evidence, #950). The version is
+RawCall.receiver_type_variable; v6 = RawCall.line (call-site evidence, #950);
+v7 = methods' and types' lines;
+v8 = `using static` types, RawCall.chained; v9 = tree-sitter-c-sharp 0.25's file-scoped namespaces;
+v10 = `#else` and `#elif` branches. The version is
 part of the cache dir name, so bumping it simply starts a fresh cache."""
 
 # DEFAULT_CACHE_ROOT and repos_cache_dir now live in core/git_source.py (shared infra,
@@ -135,7 +138,12 @@ def sync(
     repo = GitRepoCache(config.repo_uri, repos_cache_dir(cache_root))
     repo.fetch()
     target_sha = repo.resolve_ref(ref)
-    return sync_at(writer, config, repo, target_sha, ref, cache_root, engine)
+    # (core ingest checks the parser for its own syncs; this entry point is called directly too)
+    from auryn.core import parser_version
+
+    return parser_version.standalone(writer, "csharp", project_id(config.project_name, config.solution_name),
+                                     lambda: sync_at(writer, config, repo, target_sha, ref, cache_root, engine),
+                                     deep_runs=engine == "roslyn")
 
 
 def sync_at(
@@ -167,6 +175,7 @@ def sync_at(
     current_sha = writer.get_property("Project", {"id": proj_id}, "commit_sha")
     current_depth = writer.get_property("Project", {"id": proj_id}, "depth")
     requested_depth = "deep" if engine == "roslyn" else "fast"
+    # (a graph another parser made has no commit by now: core/parser_version.py forgot it)
     if current_sha == target_sha and _DEPTH_RANK.get(current_depth, 0) >= _DEPTH_RANK[requested_depth]:
         return SyncStats(commit_sha=target_sha, elapsed_seconds=time.monotonic() - started)
 
@@ -326,7 +335,7 @@ def _treesitter_sync_at(
     started: float,
 ) -> SyncStats:
     workers = resolve_workers(config.workers)
-    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_csharp.v{_PARSE_CACHE_VERSION}"
+    parse_cache_dir = (cache_root or cache_home()) / f"parse_cache_csharp.v{cache_version()}"
     raw_files, files_parsed, files_cached = _build_raw_files(repo, target_sha, parse_cache_dir, workers)
 
     target_items = _project_items(config, proj_id, target_sha, ref, "fast")
@@ -387,6 +396,15 @@ def _is_root_item(item: GraphNode | GraphEdge) -> bool:
 def _parse_blob(entry: tuple[str, bytes]) -> RawFile:
     path, source = entry
     return parse_source(source, path)
+
+
+def cache_version() -> str:
+    """The parse cache's version, the grammar's and Auryn's (a release may change what a parse extracts).
+    The cache version is also part of the fast pass's parser version (plugin.py), so bumping it
+    re-parses a graph already at the indexed commit."""
+    from auryn.core.parser_version import installed
+
+    return f"{_PARSE_CACHE_VERSION}{parser_tag('tree-sitter-c-sharp')}-a{installed('auryn-csharp')}-c{installed('auryn-core')}-t{installed('tree-sitter')}"
 
 
 def _cache_path(parse_cache_dir: Path, blob_sha: str) -> Path:

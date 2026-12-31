@@ -14,6 +14,7 @@ Suffix/exclude constants live here (single source of truth); git_sync imports th
 
 from __future__ import annotations
 
+from auryn.core.parser_version import parser_version
 from auryn.core.registry import GitLanguage, register_git_language
 
 LANGUAGE = "tcl"
@@ -34,5 +35,6 @@ register_git_language(
         file_suffixes=FILE_SUFFIXES,
         excluded_dir_names=EXCLUDED_DIR_NAMES,
         sync=_sync,
+        parser_version=parser_version("auryn-tcl"),
     )
 )

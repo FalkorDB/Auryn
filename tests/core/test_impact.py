@@ -13,6 +13,7 @@ from click.testing import CliRunner
 from auryn.cli import cli
 from auryn.core import graph_client
 from auryn.core import impact as impact_mod
+from auryn.core.graph_queries import ASYNC_VIA
 from auryn.core.impact import (
     DiffSides,
     git_diff,
@@ -424,6 +425,36 @@ def test_impact_of_diff_unmapped_file(graph):
     assert report["changed_symbols"] == []
     assert report["unmapped_files"] == ["README.md"]
     assert report["impact"]["total_affected"] == 0
+
+
+@pytest.mark.parametrize("via", ASYNC_VIA)
+def test_impact_of_diff_does_not_walk_back_over_an_async_hop(graph, via):
+    """A publisher does not depend on its subscribers: changing a listener must not report the
+    publisher (or the callers above it) as broken, though impact_of follows the same message-bus hop
+    (INVOKES via "message-bus", or "celery" from a task's sender to the task)."""
+    graph.query(
+        "MATCH (place:Function {name:'place_order'}) "
+        "CREATE (on:Method:Entity {id:'inventory://inventory/Listener.on_order', name:'on_order', "
+        "file_path:'inventory/listener.py', line_start:3, line_end:9}), "
+        "(place)-[:INVOKES {provenance:$via, via:$via, topics:['order.placed']}]->(on)", {"via": via}
+    )
+    report = impact_of_diff(graph, {"inventory/listener.py": [(4, 5)]})
+    assert [s["name"] for s in report["changed_symbols"]] == ["on_order"]
+    assert report["impact"]["total_affected"] == 0
+    assert report["impact"]["cross_service_consumers"] == []
+
+
+def test_impact_of_diff_still_walks_back_over_an_http_hop(graph):
+    # only the message-bus hop is left out: a caller does wait on the handler an HTTP INVOKES reaches
+    graph.query(
+        "MATCH (place:Function {name:'place_order'}) "
+        "CREATE (h:Method:Entity {id:'inventory://inventory/Api.reserve', name:'reserve', "
+        "file_path:'inventory/api.py', line_start:3, line_end:9}), "
+        "(place)-[:INVOKES {provenance:'http-stitch', via:'http'}]->(h)"
+    )
+    report = impact_of_diff(graph, {"inventory/api.py": [(4, 5)]})
+    assert [s["name"] for s in report["changed_symbols"]] == ["reserve"]
+    assert "place_order" in {a["name"] for a in report["impact"]["affected"]}
 
 
 def test_symbols_in_ranges_reports_mapped_paths(graph):
@@ -1199,6 +1230,14 @@ def test_impact_of_diff_keeps_a_kotlin_class_for_its_primary_constructor(tmp_pat
     assert [(s["name"], s["kind"]) for s in in_body["changed_symbols"]] == [("label", "Method")]
 
 
+def test_impact_of_diff_finds_a_changed_kotlin_top_level_function(tmp_path):
+    """It is in no type, and nothing ties its package to a file: only its own DEFINED_IN edge says which file
+    it is in."""
+    g = _ingested(tmp_path, {"Text.kt": "package demo\n\nfun trimmed(s: String): String {\n    return s\n}\n"})
+    changed = impact_of_diff(g, {"Text.kt": [(4, 4)]})["changed_symbols"]
+    assert [(s["name"], s["kind"]) for s in changed] == [("trimmed", "Function")]
+
+
 def test_impact_of_diff_includes_measured_covers_edges(graph):
     """#1029: COVERS edges recorded by `auryn coverage ingest` are reported as measured test
     coverage per changed symbol, distinct from name-matched tests in the CALLS blast radius."""
@@ -1535,3 +1574,29 @@ def test_a_file_without_line_spans_stays_unmapped(tmp_path):
                           "-[:DEFINES]->(:Class {id:'cs://shop/Svc', name:'Svc'})")
     report = impact_of_diff(g, {"Svc.cs": [(3, 3)]})
     assert (report["unmapped_files"], report["no_symbol_files"]) == (["Svc.cs"], [])
+
+
+@pytest.mark.parametrize("old, new, path, at", [
+    # a statement added below a one-line function, indented: not the function's
+    ("function a() { return 0; }\n\nfunction b() {\n  return limit;\n}\n",
+     "// c\nfunction a() { return 0; }\n  limit = 2;\n\nfunction b() {\n  return limit;\n}\n", "a.js", (2, 2)),
+    # comments after the closing brace
+    ("class A {\n    int one() { return 1; } /* end */ // note\n    int v;\n}\n",
+     "// c\nclass A {\n    int one() { return 1; } /* end */ // note\n    {\n        v = 2;\n    }\n    int v;\n}\n",
+     "A.java", (3, 3)),
+    # a string with `//` in it before the brace
+    ("class A {\n    String one() { return \"https://x\"; }\n    int v;\n}\n",
+     "// c\nclass A {\n    String one() { return \"https://x\"; }\n    {\n        v = 2;\n    }\n    int v;\n}\n",
+     "A.java", (3, 3)),
+    # its closing line rewritten, a statement added below it
+    ("function a() {\n  return 0;\n} // old\n\nfunction b() {\n  return limit;\n}\n",
+     "// c\nfunction a() {\n  return 0;\n} // updated\n  limit = 2;\n\nfunction b() {\n  return limit;\n}\n", "a.js", (2, 4)),
+])
+def test_a_brace_delimited_function_ends_at_its_closing_brace(tmp_path, old, new, path, at):
+    (tmp_path / "a").write_text(old)
+    (tmp_path / "b").write_text(new)
+    diff = subprocess.run(["git", "diff", "--no-index", "-U0", str(tmp_path / "a"), str(tmp_path / "b")],
+                          capture_output=True, text=True).stdout
+    hunks = next(iter(impact_mod._hunks(diff).values()))
+    lo = 1 if path.endswith(".js") else 2
+    assert impact_mod._Side(new.split("\n"), hunks, path, {lo}).place(lo, lo) == at

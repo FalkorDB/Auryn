@@ -8,14 +8,15 @@ Turns a git diff into a blast-radius report:
      symbols -- and enrich it with API endpoints reached, tests covering it, and cross-service
      consumers (`impact_of_diff`).
 
-Reuses the same edge set as graph_queries.impact_of and the graph's existing `line_start`/
-`line_end` + cross-repo id-prefix convention; only the diff->symbol mapping and report assembly
-are new. The symbol mapping handles the ways ingestors attach a file to a symbol: a `file_path`
+Reuses the same edge set as graph_queries.impact_of (less the message-bus hops, see _ASYNC_HOP)
+and the graph's existing `line_start`/`line_end` + cross-repo id-prefix convention; only the
+diff->symbol mapping and report assembly are new.
+The symbol mapping handles the ways ingestors attach a file to a symbol: a `file_path`
 on the symbol itself (C/C++/TS), a containing `Module`/`File` via `HAS_*` (Python, PL/SQL), an
-outgoing `DEFINED_IN` (the types of Java/Kotlin/C#/Go/Rust/PHP/Ruby/Swift), an incoming `DEFINES`
-from the `File` (C/C++/Go/Java/Rust functions and methods), and the members a type in the file
-holds (`HAS_METHOD`, ...; Kotlin/PHP/Ruby/Swift/Python/C# methods). A change inside a method
-body is that method's change, not its class's (see _innermost).
+outgoing `DEFINED_IN` (the types of Java/Kotlin/C#/Go/Rust/PHP/Ruby/Swift, and the functions of
+Kotlin/PHP), an incoming `DEFINES` from the `File` (C/C++/Go/Java/Rust functions and methods), and
+the members a type in the file holds (`HAS_METHOD`, ...; Kotlin/PHP/Ruby/Swift/Python/C# methods).
+A change inside a method body is that method's change, not its class's (see _innermost).
 
 A diff path is matched against the paths each project stores, which are relative to the folder
 the project was indexed from (see _resolve_paths). A diff taken above that folder -- a monorepo,
@@ -29,6 +30,7 @@ import json
 import re
 import subprocess
 from bisect import bisect
+from collections.abc import Iterator
 from functools import cache, partial
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
@@ -41,13 +43,17 @@ from auryn.core.graph_client import (
     ro_rows_chunked,
     semantic_label,
 )
-from auryn.core.graph_queries import DEFAULT_IMPACT_EDGE_TYPES, check_page, page_bounds
+from auryn.core.graph_queries import ASYNC_VIA, DEFAULT_IMPACT_EDGE_TYPES, check_page, page_bounds
 from auryn.core.source_filter import is_storable_path
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@")
 _FULL_SPAN = (0, 10**9)  # a deleted file: treat every symbol it held as changed
 _DEFAULT_MAX_DEPTH = 4
 _DEFAULT_LIMIT = 500
+# The reverse-dependency walk reads every edge as "dep uses the changed symbol". A message-bus hop
+# (INVOKES via "message-bus" or "celery", publisher -> subscriber) is not one: a publisher does not depend on its
+# subscribers, so a change to a listener must not report the publisher and its callers as broken.
+_ASYNC_HOP = "coalesce(r.via, '') IN [" + ", ".join(f"'{v}'" for v in ASYNC_VIA) + "]"  # our constants: safe
 
 _CALLABLE_KINDS = frozenset({"Function", "Method", "Procedure", "Constructor", "Routine"})
 """Kinds whose span is a body of code. A change inside one is its own change, never its type's."""
@@ -371,7 +377,8 @@ def _file_symbols(graph, path: str) -> list[dict]:
         # (b) symbol under a Module/File container (Python, PL/SQL)
         "MATCH (m)-[:HAS_FUNCTION|HAS_METHOD|HAS_PROCEDURE|HAS_TYPE]->(n) "
         "WHERE (m.file_path = $p OR m.path = $p)",
-        # (c) a type -> its File via DEFINED_IN (Java/Kotlin/C#/Go/Rust/PHP/Ruby/Swift)
+        # (c) a type (Java/Kotlin/C#/Go/Rust/PHP/Ruby/Swift) or a function (Kotlin/PHP) -> its File via
+        #     DEFINED_IN
         "MATCH (n)-[:DEFINED_IN]->(f) WHERE (f.path = $p OR f.file_path = $p)",
         # (d) File -DEFINES-> its functions, methods and types (C/C++/Go/Java/Rust)
         "MATCH (f)-[:DEFINES]->(n) WHERE (f.path = $p OR f.file_path = $p)",
@@ -457,6 +464,20 @@ def _touches(s: dict, change) -> bool:
 _NO_CODE = re.compile(r"\s*(#(?!\[)|//|/\*|\*(?!\w)|--|$)")
 _NO_CODE_JS = re.compile(r"\s*(//|/\*|\*(?!\w)|$)")
 _CLOSES = re.compile(r"\s*([)\]}{]|end\b)")
+
+
+def _closes_block(line: str) -> bool:
+    """Whether `line` ends with a `}` (and maybe `;`), comments after it or not."""
+    at = len(line)
+    while (at := line.rfind("}", 0, at)) >= 0:
+        rest = line[at + 1:].strip().removeprefix(";").lstrip()
+        while rest.startswith("/*") and (end := rest.find("*/", 2)) >= 0:
+            rest = rest[end + 2:].lstrip()
+        if not rest or rest.startswith("//"):
+            return True
+    return False
+
+
 _ATTRIBUTE = {".cs": "[", ".rs": "#[", ".php": "#["}  # what a decorator starts with, where that isn't `@`
 # a declaration up to its parameters; a Go method has its receiver before its name
 _DECLARED = re.compile(r"(?:\s*func\s*\([^)]*\)\s*)?[^(]*(?=\()")
@@ -518,6 +539,7 @@ class _Side:
                 self.held.pop(i, None)
         self._held_lines = sorted(self.held)
         self._decorated: dict[int, int | None] = {}  # _declaration's answers
+        self.here = {held: line for line, held in self.held.items()}  # `held` the other way round
 
     def _within(self, line: int) -> list[int]:
         """`line`, the line it is indented under, the one that is under, ..."""
@@ -570,6 +592,33 @@ class _Side:
             return None  # in a declaration that version doesn't have
         return self._around(line)
 
+    def place(self, lo: int, hi: int) -> tuple[int, int] | None:
+        """The lines of this side that are the declaration on lines `lo` to `hi` of the version the
+        graph holds; None when nothing is left of it."""
+        kept = (i for at in range(lo, hi + 1) if (i := self.here.get(at)) and not self.no_code.match(self.lines[i - 1]))
+        first = self.here.get(lo) or next(kept, None)
+        if first is None:
+            return None
+        # on through the lines indented under it, and those that were in it (a string's, at the margin),
+        # up to the last of those at least: a line edited at the margin between them is in it too
+        last, depth = first, _depth(self.lines[first - 1])
+        tail = max((i for at in range(lo, hi + 1) if (i := self.here.get(at))), default=first)
+        if (end := self.here.get(hi)) and end >= first and _closes_block(self.lines[end - 1]):
+            return first, end  # its closing brace is still its last line: what follows isn't in it
+        for i in range(first + 1, len(self.lines) + 1):
+            text = self.lines[i - 1]
+            if not self.python and text.lstrip().startswith("}") and _depth(text) == depth + 1 and _closes_block(text) \
+                    and not lo <= self.held.get(i, 0) < hi:
+                return first, i  # its closing brace, rewritten: what follows isn't in it
+            if not self.no_code.match(text):
+                # a `{` as deep as the `}` above it is another block (Java's `{ x = 1; }` in a class)
+                block = text.lstrip().startswith("{") and _closes_block(self.lines[last - 1])  # `int one() { return 1; }` too
+                if (block and _depth(text) == depth + 1 or i > tail and _depth(text) <= depth) \
+                        and not lo <= self.held.get(i, 0) <= hi:
+                    break
+                last = i
+        return first, last
+
     def _around(self, line: int) -> _Between | None:
         """Between the lines of that version nearest above and below `line`; None at the end."""
         at = bisect(self._held_lines, line)
@@ -578,11 +627,12 @@ class _Side:
         return _Between(self.held[self._held_lines[at - 1]] if at else 0, self.held[self._held_lines[at]])
 
 
-def _translate(asked: list[_Hunk], old: _Side, new: _Side) -> list:
+def _translate(asked: list[_Hunk], old: _Side, new: _Side, no_code=((), ())) -> list:
     """The `asked` hunks, a diff's own, as changes to the version the graph holds: the lines they
-    remove by the diff's old side, those they add by its new side."""
-    found = {old.change(i) for h in asked for i in range(h.start, h.start + h.count)}
-    found |= {new.change(i) for h in asked for i in range(h.new_start, h.new_start + h.new_count)}
+    remove by the diff's old side, those they add by its new side. `no_code`: the lines of either
+    side whose change doesn't count."""
+    found = {old.change(i) for h in asked for i in range(h.start, h.start + h.count) if i not in no_code[0]}
+    found |= {new.change(i) for h in asked for i in range(h.new_start, h.new_start + h.new_count) if i not in no_code[1]}
     return [c for c in found if c]
 
 
@@ -636,10 +686,28 @@ def _as_synced(graph, symbols, resolved: dict[str, tuple[str, set[str]]], change
     out: dict[tuple[str, str], list] = {}
     unsure: set[str] = set()
     asked, renamed = _hunks(sides.diff), _old_paths(sides.diff)
+    files = {p: found for p, found in resolved.items() if changed[p] != [_FULL_SPAN]}  # deleted: every symbol, wherever it was
+    for path, pid, known, from_old, from_new in _since_sync(files, projects, repo, sides):
+        lines = _file_lines(repo, sides.new, path)
+        if not known and not _in_place(graph, resolved[path][0], pid, projects, lines):
+            unsure.add(path)
+        hunks = asked.get(path, [])
+        # no `from_new`: the graph holds the new side
+        to_old = from_old if from_new else [h.reversed() for h in hunks]
+        starts = {s["lo"] for s in symbols(resolved[path][0])}
+        old_lines = _file_lines(repo, sides.old, renamed.get(path, path))  # a renamed file's old side
+        out[path, pid] = _translate(hunks, _Side(old_lines, to_old, path, starts),
+                                    _Side(lines, from_new, path, starts))
+    return out, unsure
+
+
+def _since_sync(files: dict[str, tuple[str, set[str]]], projects: dict[str, _Project], repo: str, sides: DiffSides
+                ) -> Iterator[tuple[str, str, bool, list[_Hunk], list[_Hunk]]]:
+    """(diff path, project id, whether a commit holds the version of the file that project holds, the
+    hunks from that version to the diff's old side, those to its new side), for each project of each
+    file. No hunks to the new side: that version is the new side, or isn't known."""
     by_commit: dict[str | None, list[tuple[str, str]]] = {}
-    for path, (graph_path, owners) in resolved.items():
-        if changed[path] == [_FULL_SPAN]:  # deleted: every symbol, wherever it was
-            continue
+    for path, (graph_path, owners) in files.items():
         for pid in owners:
             pr = projects.get(pid)
             commit = pr.commit if pr and graph_path not in pr.dirty else None
@@ -653,19 +721,9 @@ def _as_synced(graph, symbols, resolved: dict[str, tuple[str, set[str]]], change
                 if from_new:
                     from_old = _hunks(git_diff(repo, commit, sides.old, **among))
             except (subprocess.CalledProcessError, OSError):
-                commit = None  # a commit this clone doesn't have
+                commit, from_old, from_new = None, {}, {}  # a commit this clone doesn't have
         for path, pid in pairs:
-            lines = _file_lines(repo, sides.new, path)
-            if not commit and not _in_place(graph, resolved[path][0], pid, projects, lines):
-                unsure.add(path)
-            hunks = asked.get(path, [])
-            # not in `from_new`: the graph holds the new side
-            to_old = from_old.get(path, []) if path in from_new else [h.reversed() for h in hunks]
-            starts = {s["lo"] for s in symbols(resolved[path][0])}
-            old_lines = _file_lines(repo, sides.old, renamed.get(path, path))  # a renamed file's old side
-            out[path, pid] = _translate(hunks, _Side(old_lines, to_old, path, starts),
-                                        _Side(lines, from_new.get(path, []), path, starts))
-    return out, unsure
+            yield path, pid, bool(commit), from_old.get(path, []), from_new.get(path, [])
 
 
 def _in_place(graph, graph_path: str, pid: str, projects, lines: list[str]) -> bool:
@@ -878,7 +936,7 @@ def impact_of_diff(
         rows = ro_rows_chunked(
             reader,
             f"MATCH (c:{SHARED_NODE_LABEL}) WHERE c.id IN $ids "
-            f"MATCH (dep:{SHARED_NODE_LABEL})-[:{pattern}]->(c) "
+            f"MATCH (dep:{SHARED_NODE_LABEL})-[r:{pattern}]->(c) WHERE NOT {_ASYNC_HOP} "
             f"RETURN DISTINCT c.id, {semantic_label('c')}, dep.id, dep.name, {semantic_label('dep')}, dep.test_role",
             {"ids": sorted({i for i, _k in frontier})},
             "ids",

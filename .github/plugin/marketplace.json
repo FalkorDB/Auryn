@@ -1,0 +1,19 @@
+{
+  "name": "auryn",
+  "owner": {
+    "name": "FalkorDB",
+    "url": "https://www.falkordb.com"
+  },
+  "metadata": {
+    "description": "Auryn, the codegraph for coding agents, packaged as a GitHub Copilot plugin."
+  },
+  "plugins": [
+    {
+      "name": "auryn",
+      "source": "./copilot-plugin",
+      "description": "Auryn: the codegraph for GitHub Copilot and VS Code. Where is X, who calls it, what breaks if it changes, in one call instead of many searches.",
+      "version": "1.15.8",
+      "homepage": "https://github.com/FalkorDB/Auryn"
+    }
+  ]
+}

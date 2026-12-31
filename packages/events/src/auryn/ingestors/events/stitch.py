@@ -11,29 +11,36 @@ under the client's own package name, so another package's `Topic` field is no pu
 That set never runs on other languages, where a capitalised `Publish("x", ...)` is not reliably a broker
 call.
 
+Python Celery tasks get a pass of their own (celery.py): a task's sender is linked to the task through a
+Topic keyed by the task name (`topic://celery/<name>`), with `provenance: "celery"` and a `celery` INVOKES.
+
 Golden path:
 
     publisher -PUBLISHES_TO-> Topic <-SUBSCRIBES_TO- subscriber
+    publisher -INVOKES {via: "message-bus", topics}-> subscriber   (derived, like the HTTP seam's)
 
 Reads each callable's stored `source` (no file I/O, like auryn-orm). Comments are stripped first (a
 commented-out publish must not mint an edge), only a COMPLETE string literal is accepted as a topic (a
 concatenated `"orders." + tenant` is ignored, not captured as `orders.`), and a multi-topic
 `subscribe(['a','b'])` / `@KafkaListener(topics={'a','b'})` links to EVERY topic. Idempotent +
-order-independent (owns its whole Topic + PUBLISHES_TO/SUBSCRIBES_TO layer). Heuristic by nature: only a
-string-literal topic is resolved (a topic held in a variable/constant is not)."""
+order-independent (owns its whole Topic + PUBLISHES_TO/SUBSCRIBES_TO layer and its `message-bus` and
+`celery` INVOKES edges). Heuristic by nature: only a string-literal topic is resolved (a topic held in a
+variable/constant is not)."""
 
 from __future__ import annotations
 
 import logging
 import re
+from collections import defaultdict
 
-from auryn.core.graph_client import GraphWriter, semantic_label
-from auryn.core.graph_model import EdgeSchema, GraphEdge, GraphNode, NodeSchema
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, ro_rows_chunked, semantic_label
+from auryn.core.graph_model import GraphEdge, GraphNode, NodeSchema
+from auryn.ingestors.events import celery
 
 logger = logging.getLogger("auryn.events")
 
 _SCHEMA = [NodeSchema(label="Topic", indexed_properties=("name",))]
-_EDGES = [EdgeSchema(rel_type="PUBLISHES_TO"), EdgeSchema(rel_type="SUBSCRIBES_TO")]
+_OWN_PROVENANCES = ("message-bus", celery.PROVENANCE)  # the INVOKES edges this stitch writes (and clears)
 
 # A COMPLETE string-literal argument/element: a quoted run bounded on BOTH sides by an arg/list delimiter
 # (or string ends), so a concatenation is never captured -- neither a trailing `"orders." + x` (no right
@@ -313,12 +320,12 @@ def run(writer: GraphWriter, source, target_sha: str) -> dict | None:
 def stitch(writer: GraphWriter) -> dict | None:
     _clear_prior_layer(writer)
     callables = _read_callables(writer)
-    if not callables:
-        return None
 
     topics: set[str] = set()
     edges: list[GraphEdge] = []
     n_pub = n_sub = 0
+    # topic -> the (id, label) of every callable that publishes / subscribes to it, for INVOKES
+    ends = {"PUBLISHES_TO": defaultdict(set), "SUBSCRIBES_TO": defaultdict(set)}
     for cid, clabel, src in callables:
         pubs, subs = _extract(src, go=cid.startswith("go://"))
         for rel, found in (("PUBLISHES_TO", pubs), ("SUBSCRIBES_TO", subs)):
@@ -326,18 +333,125 @@ def stitch(writer: GraphWriter) -> dict | None:
                 topics.add(topic)
                 edges.append(GraphEdge(rel, clabel, {"id": cid}, "Topic", {"id": f"topic://{topic}"},
                                        {"provenance": "message-bus", "topic": topic}))
+                ends[rel][topic].add((cid, clabel))
                 n_pub += rel == "PUBLISHES_TO"
                 n_sub += rel == "SUBSCRIBES_TO"
-    if not edges:
-        return None
+    invokes = _invokes_edges(ends["PUBLISHES_TO"], ends["SUBSCRIBES_TO"])
+    nodes = [GraphNode("Topic", {"id": f"topic://{t}"}, {"name": t, "provenance": "message-bus"})
+             for t in sorted(topics)]
 
+    failed = None
+    try:
+        layer = celery.extract(writer)
+    except Exception as e:  # the broker layer still gets written: one pass can't take down the other
+        logger.exception("message-bus stitch: the Celery pass failed")
+        layer, failed = None, {"error": f"Celery pass: {type(e).__name__}: {e}"}  # the next run retries
+    report_celery = _celery_edges(layer, nodes, edges, invokes) if layer else None
+    if not edges:
+        return failed
+
+    invokes = _without_other_stitches_pairs(writer, invokes)
     writer.setup_schema(_SCHEMA)
-    writer.merge_nodes([GraphNode("Topic", {"id": f"topic://{t}"}, {"name": t, "provenance": "message-bus"})
-                        for t in sorted(topics)])
-    writer.merge_edges(edges)
-    report = {"topics": len(topics), "publishes_edges": n_pub, "subscribes_edges": n_sub}
+    writer.merge_nodes(nodes)
+    writer.merge_edges(edges + invokes)
+    report = {"topics": len(topics), "publishes_edges": n_pub, "subscribes_edges": n_sub,
+              "invokes_edges": sum(e.properties["provenance"] != celery.PROVENANCE for e in invokes)}
+    if report_celery:
+        report["celery"] = {**report_celery,
+                            "invokes_edges": sum(e.properties["provenance"] == celery.PROVENANCE for e in invokes)}
+    if failed:
+        report.update(failed)
     logger.info("message-bus stitch: %s", report)
     return report
+
+
+def _celery_edges(layer: celery.CeleryLayer, nodes: list[GraphNode], edges: list[GraphEdge],
+                  invokes: list[GraphEdge]) -> dict | None:
+    """Add the Celery pass's Topic nodes, PUBLISHES_TO/SUBSCRIBES_TO edges and its `celery` INVOKES to the
+    lists the stitch writes. A Celery topic is keyed by the task name under its own `topic://celery/`
+    prefix, so a task and a Kafka topic of the same name stay apart. A pair the broker pass already
+    links keeps that edge (one INVOKES per pair). The pair's INVOKES is `via: "celery"`, an
+    asynchronous hop impact_of_diff leaves out, unless the sender runs the task eagerly (`.apply()`):
+    `via: "celery-eager"` is a dependency."""
+    ends = {"PUBLISHES_TO": defaultdict(set), "SUBSCRIBES_TO": defaultdict(set)}
+    names: set[str] = set()
+    counts = {"PUBLISHES_TO": 0, "SUBSCRIBES_TO": 0}
+    for rel, side in (("PUBLISHES_TO", layer.publishes), ("SUBSCRIBES_TO", layer.subscribes)):
+        for (nid, label), by_name in sorted(side.items()):
+            for name, facts in sorted(by_name.items()):
+                props = {"provenance": celery.PROVENANCE, "topic": name, "how": sorted(facts["how"]),
+                         "resolution": facts["resolution"]}
+                if facts["queues"]:
+                    props["queues"] = sorted(facts["queues"])
+                edges.append(GraphEdge(rel, label, {"id": nid}, "Topic", {"id": celery.TOPIC_PREFIX + name}, props))
+                ends[rel][name].add((nid, label))
+                names.add(name)
+                counts[rel] += 1
+    if not names:
+        return None
+    nodes.extend(GraphNode("Topic", {"id": celery.TOPIC_PREFIX + n}, {"name": n, "provenance": celery.PROVENANCE})
+                 for n in sorted(names))
+    taken = {(e.from_label, e.from_key["id"], e.to_label, e.to_key["id"]): e for e in invokes}
+    own = []
+    for e in _invokes_edges(ends["PUBLISHES_TO"], ends["SUBSCRIBES_TO"], via=celery.PROVENANCE):
+        sent = layer.publishes[(e.from_key["id"], e.from_label)]
+        eager = any(sent[t]["how"] & celery.EAGER_METHODS for t in e.properties["topics"])
+        broker = taken.get((e.from_label, e.from_key["id"], e.to_label, e.to_key["id"]))
+        if broker is not None:  # one INVOKES per pair: the broker's, a dependency if the task runs eagerly
+            if eager:
+                broker.properties["via"] = celery.EAGER_VIA
+            continue
+        if eager:  # a sender that runs the task in its own process (`.apply()`) depends on it
+            e.properties["via"] = celery.EAGER_VIA
+        own.append(e)
+    invokes.extend(own)
+    return {"tasks": len({n for n in ends["SUBSCRIBES_TO"]}), "topics": len(names),
+            "publishes_edges": counts["PUBLISHES_TO"], "subscribes_edges": counts["SUBSCRIBES_TO"]}
+
+
+def _invokes_edges(publishers: dict[str, set[tuple[str, str]]],
+                    subscribers: dict[str, set[tuple[str, str]]], via: str = "message-bus") -> list[GraphEdge]:
+    """A direct, traversable `publisher -[:INVOKES {via: "message-bus"}]-> subscriber` edge for every
+    pair that shares a topic. The Topic node forms a "V" -- both sides point INTO it -- so a
+    single-direction walk (`related`, `path_between`, traces, impact) stops at the topic. This collapses
+    the V into one edge, as the HTTP and GraphQL seams do with their `INVOKES`. `via` tells it apart:
+    the publisher never waits on, or depends on, its subscribers, so a dependency walk (impact_of_diff)
+    leaves `via: "message-bus"` out (graph_queries.ASYNC_VIA) while the reachability walks follow it.
+    Where an HTTP or GraphQL call also links the pair, the pair keeps that stitch's edge.
+
+    One edge per pair, `topics` lists every topic they share. A callable that subscribes to its own
+    topic gets no self-loop. Built from the same extraction as the raw edges, so it is a pure function
+    of the current callables' source."""
+    shared: dict[tuple[tuple[str, str], tuple[str, str]], set[str]] = defaultdict(set)
+    for topic, pubs in publishers.items():
+        for pub in pubs:
+            for sub in subscribers.get(topic, ()):
+                if pub != sub:  # (id, label): two nodes may share an id
+                    shared[(pub, sub)].add(topic)
+    return [
+        GraphEdge("INVOKES", pub_label, {"id": pub_id}, sub_label, {"id": sub_id},
+                  {"provenance": via, "via": via, "topics": sorted(found)})
+        for ((pub_id, pub_label), (sub_id, sub_label)), found in sorted(shared.items())
+    ]
+
+
+def _without_other_stitches_pairs(writer: GraphWriter, invokes: list[GraphEdge]) -> list[GraphEdge]:
+    """`invokes` less the pairs another stitch already links with its own INVOKES (an HTTP or GraphQL
+    call between the same two callables). Those stitches run before this one (order), and a merge would
+    take their edge over: its `via` would read "message-bus", so impact_of_diff would stop treating the
+    call as a dependency, and this stitch's next clear would delete it. The pair keeps their edge."""
+    if not invokes:
+        return invokes
+    rows = ro_rows_chunked(
+        writer,
+        f"MATCH (a:{SHARED_NODE_LABEL})-[r:INVOKES]->(b) WHERE a.id IN $ids "
+        f"AND NOT coalesce(r.provenance, '') IN {list(_OWN_PROVENANCES)} "
+        f"RETURN DISTINCT a.id, {semantic_label('a')}, b.id, {semantic_label('b')}",
+        {"ids": sorted({e.from_key["id"] for e in invokes})},
+        "ids",
+    )
+    taken = {tuple(row) for row in rows}  # (label, id) on both ends: two nodes may share an id
+    return [e for e in invokes if (e.from_key["id"], e.from_label, e.to_key["id"], e.to_label) not in taken]
 
 
 def _read_callables(writer: GraphWriter):
@@ -356,7 +470,10 @@ def _read_callables(writer: GraphWriter):
 
 
 def _clear_prior_layer(writer: GraphWriter) -> None:
-    """Drop this hook's whole layer so a re-run rebuilds from the current graph (idempotent)."""
+    """Drop this hook's whole layer so a re-run rebuilds from the current graph (idempotent). Runs
+    before the early returns, so the last publish or subscribe removed from the code takes its
+    derived INVOKES edges with it."""
     writer.query("MATCH ()-[r:PUBLISHES_TO]->() DELETE r")
     writer.query("MATCH ()-[r:SUBSCRIBES_TO]->() DELETE r")
+    writer.query(f"MATCH ()-[r:INVOKES]->() WHERE r.provenance IN {list(_OWN_PROVENANCES)} DELETE r")
     writer.query("MATCH (n:Topic) DETACH DELETE n")

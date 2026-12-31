@@ -818,15 +818,15 @@ def test_an_index_in_which_every_language_failed_is_a_failed_index(tmp_path, mon
 @pytest.mark.parametrize("files, missing", [
     (["main.go"], ["auryn-go"]),
     (["main.go", "build.sh", "README.md"], ["auryn-bash", "auryn-go"]),
-    (["README.md"], []),
-], ids=["Go files only", "Go and shell files", "documents only"])
+    (["notes.txt"], []),
+], ids=["Go files only", "Go and shell files", "text files only"])
 def test_a_repo_whose_language_plugin_is_missing_is_told_which_one(tmp_path, monkeypatch, files, missing,
                                                                    registered_before):
     """An index with no plugin for any of the repo's files ends well over an empty graph, and its
     report doesn't say why: auto-install is off or failed, or the run is a `sync`, which installs
     none. The repo has files Auryn can read, so it is not called one with nothing to index: the
     install names the plugins and both commands, and says to index the repo first. A repo of
-    documents has nothing to index, whatever is installed."""
+    text files has nothing to index, whatever is installed."""
     from auryn.core import ingest
 
     repo = tmp_path / "shop"
@@ -975,6 +975,7 @@ def local_database(monkeypatch):
     monkeypatch.setattr("auryn.core.platform_support.unsupported_platform", lambda: None)
     monkeypatch.setattr(graph_client, "EMBEDDED_MODULE", module)
     monkeypatch.setattr(graph_client, "EMBEDDED_PACKAGE", package)
+    monkeypatch.setattr(graph_client, "_embedded_version_is_supported", lambda: module in sys.modules)
     monkeypatch.delenv("AURYN_AUTO_INSTALL", raising=False)  # conftest turns it off for the whole suite
     _installers(monkeypatch, uv=True, pip=False)  # as after `uv tool install`, in a shell that has uv
     asked: list[tuple[str, str]] = []
@@ -1071,6 +1072,7 @@ def test_nothing_is_fetched_for_a_database_that_is_there_or_for_a_remote_backend
     repo = _repo(tmp_path / "shop")
     monkeypatch.chdir(repo)
     monkeypatch.setattr(graph_client, "EMBEDDED_MODULE", module)
+    monkeypatch.setattr(graph_client, "_embedded_version_is_supported", lambda: True)
 
     result = CliRunner().invoke(cli, ["install", "--backend", backend, "-y", "--index"])
 
@@ -1251,6 +1253,12 @@ def test_the_local_backend_fetches_its_database_however_it_was_chosen(tmp_path, 
     assert load_config().backend.mode == "local" and local_database == [(_NO_DATABASE[1], "dependency")]
 
 
+def test_install_handles_interrupted_database_upgrade(monkeypatch, capsys):
+    monkeypatch.setattr(plugins, "_ensure_version_floor", lambda *args: (_ for _ in ()).throw(KeyboardInterrupt))
+    assert cli_module._install_local_database() is False
+    assert "Stopped upgrading" in capsys.readouterr().err
+
+
 def test_the_local_server_opens_the_database_install_fetches(monkeypatch):
     """`install` fetches what the local server opens on first use (graph_client.open_embedded):
     one module and one package with one minimum version, named once."""
@@ -1265,6 +1273,7 @@ def test_the_local_server_opens_the_database_install_fetches(monkeypatch):
                                FalkorDB=lambda path, **options: SimpleNamespace(path=path, connection=None))
 
     monkeypatch.setattr(plugins, "ensure_importable", importable)
+    monkeypatch.setattr(graph_client, "_embedded_version_is_supported", lambda: True)  # no falkordblite here
     monkeypatch.setattr(embedded_watchdog, "watch", lambda *args: None)  # no server starts here: none to stop
 
     assert graph_client.open_embedded("store.db").path == "store.db"
@@ -1392,7 +1401,7 @@ def test_a_plain_uv_tool_gets_the_database_added_to_the_tool_itself(tmp_path, mo
     pytest.param(_receipt('{ name = "falkordb-auryn", url = "https://example.com/falkordb_auryn-1.1.1.tar.gz" }'),
                  id="a url"),
     pytest.param(_receipt('{ name = "falkordb-auryn", extras = ["all"] }'), id="an extra of its own"),
-    pytest.param(_receipt('{ name = "falkordb-auryn" }, { name = "falkordblite", specifier = ">=0.13.1" }'),
+    pytest.param(_receipt('{ name = "falkordb-auryn" }, { name = "falkordblite", specifier = ">=1.0.0" }'),
                  id="two requirements"),
     pytest.param(_receipt('{ name = "another-tool" }'), id="another tool"),
     pytest.param(_receipt(lines='python = "3.9"\n'), id="another Python request"),
@@ -1737,11 +1746,11 @@ def test_stopping_uv_stops_the_fetch_and_not_the_install(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("code, said, named, error", [
-    (1, "error: Failed to download `falkordblite==0.13.1`\n  hint: it was included because\n", False,
-     "uv removed Auryn itself from its tool (exit code 1: Failed to download `falkordblite==0.13.1`). "
+    (1, "error: Failed to download `falkordblite==1.0.0`\n  hint: it was included because\n", False,
+     "uv removed Auryn itself from its tool (exit code 1: Failed to download `falkordblite==1.0.0`). "
      "Install it again:  " + plugins._shell_command(_UV_ADDS)),
-    (1, "error: Failed to download `falkordblite==0.13.1`\n  hint: it was included because\n", True,
-     "uv removed Auryn itself from its tool (exit code 1: Failed to download `falkordblite==0.13.1`). "
+    (1, "error: Failed to download `falkordblite==1.0.0`\n  hint: it was included because\n", True,
+     "uv removed Auryn itself from its tool (exit code 1: Failed to download `falkordblite==1.0.0`). "
      "Install it again:  " + plugins._shell_command(_UV_ADDS_NAMED)),
     (0, "Installed 103 packages in 2s\nInstalled 1 executable: auryn\n", False,
      "uv built the Auryn tool anew, and this run is of the one it replaced. Run `auryn install` again, so that "
@@ -2022,12 +2031,32 @@ def test_install_leaves_the_repo_indexed_and_registered_so_the_session_hook_spea
     assert _HAS_A_GRAPH in result.output
 
 
+def test_a_repo_with_no_commit_yet_is_indexed(tmp_path, monkeypatch, graph):
+    """A new user may run `install` right after `git init`. Python failed there, for want of a commit
+    to record, so `install` said that the index had failed and took the repo off the registry again."""
+    repo = tmp_path / "shop"
+    repo.mkdir()
+    _git(repo, "init", "-q")
+    (repo / "billing.py").write_text("def charge(amount):\n    return amount\n")
+    monkeypatch.chdir(repo)
+    runs = _index_for_real(monkeypatch, graph)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    [(args, ran)] = runs
+    assert args == ["ingest", "dir", str(repo.resolve())] and ran.exit_code == 0, ran.output
+    assert re.search(r"^Indexed shop in \d+ s: 1 python file, 1 function\.$", result.output, re.M), result.output
+    said = session_hook.session_start(json.dumps({"cwd": str(repo)}))
+    assert said.startswith("[auryn] This repository has an Auryn code graph.")
+
+
 @pytest.mark.parametrize("files", [
-    {"README.md": "# The shop\n"},
-    {"README.md": "# The shop\n", "mkdocs.yml": "site_name: The shop\n"},
-], ids=["documents only", "documents and a YAML file that is no manifest"])
+    {"notes.txt": "The shop\n"},
+    {"notes.txt": "The shop\n", "mkdocs.yml": "site_name: The shop\n"},
+], ids=["text files only", "text files and a YAML file that is no manifest"])
 def test_a_repo_with_nothing_to_index_is_not_called_indexed(tmp_path, monkeypatch, graph, files):
-    """An index of a repo of documents, or of a language Auryn doesn't know, ends well over an
+    """An index of a repo of text files, or of a language Auryn doesn't know, ends well over an
     empty graph: it prints its report, registers the repo and writes to its git hooks. `install`
     says that there was nothing to index, takes both back, and proposes no question about this repo.
     The session hook would tell every session that a registered repo has a graph."""
@@ -2058,3 +2087,20 @@ def test_a_repo_with_nothing_to_index_is_not_called_indexed(tmp_path, monkeypatc
             "If it is already open, close it and open it again.\n"
             "Another repo: run `auryn ingest dir .` in it") in result.output
     assert "Indexed shop" not in result.output and _HAS_A_GRAPH not in result.output
+
+
+def test_a_repo_of_documents_alone_is_indexed(tmp_path, monkeypatch, graph):
+    """Markdown is read as code is: the repo gets a graph, and stays registered."""
+    repo = _repo(tmp_path / "shop")
+    _git(repo, "rm", "-q", "billing.py")
+    (repo / "README.md").write_text("# The shop\n")
+    _git(repo, "add", ".")
+    _git(repo, "commit", "-q", "-m", "documents only")
+    monkeypatch.chdir(repo)
+    _index_for_real(monkeypatch, graph)
+
+    result = _install("-y")
+
+    assert result.exit_code == 0, result.output
+    assert re.search(r"^Indexed shop in \d+ s: 1 docs file\.$", result.output, re.M), result.output
+    assert [r.local_dir for r in load_config().repos] == [str(repo)]

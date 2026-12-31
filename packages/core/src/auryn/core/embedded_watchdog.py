@@ -234,8 +234,25 @@ def _command(pid: int) -> str:
     the server from a later process given the same pid."""
     if not pid:
         return ""
+    # One source per host, so the reads at arming and at shutdown compare alike: /proc where there
+    # is one (Linux), else `ps` by its absolute path, never looked up on PATH -- test impact credits
+    # this script to its fixture's tests only while every program it starts is a known system one
+    # (child_coverage), each path written out (a literal is what that check reads).
+    if os.path.isdir("/proc/self"):
+        try:
+            with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                return b" ".join(fh.read().split(b"\0")).decode(errors="replace").strip()
+        except OSError:
+            return ""
     try:
-        return subprocess.run(["ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+        return subprocess.run(["/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
+                              timeout=5).stdout.strip()
+    except subprocess.SubprocessError:
+        return ""
+    except OSError:  # missing (no merged /usr) or not executable
+        pass
+    try:
+        return subprocess.run(["/usr/bin/ps", "-o", "command=", "-p", str(pid)], capture_output=True, text=True,
                               timeout=5).stdout.strip()
     except (OSError, subprocess.SubprocessError):
         return ""
@@ -258,6 +275,10 @@ def _read_pid(pidfile: str) -> int:
         return 0
 
 
+def _is_server_command(command: str) -> bool:
+        return "redis-server" in command or "valkey-server" in command
+
+
 def _stop(sock: str, pidfile: str, pid: int, command: str = "") -> int:
     """Stop the server; return its pid (0 if unknown). `command` is its command line as read when it
     was named: a fallback signal goes only to a process that still has it."""
@@ -266,7 +287,7 @@ def _stop(sock: str, pidfile: str, pid: int, command: str = "") -> int:
     if not command:  # not read while watching (named by the settings file only, or the owner died
         pid = pid or _read_pid(pidfile)  # at once): read now, while the server is up
         command = _command(pid)
-        if "redis-server" not in command:
+        if not _is_server_command(command):
             command = ""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
