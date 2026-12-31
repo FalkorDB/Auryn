@@ -531,10 +531,10 @@ def commit_resync_targets(work_tree) -> list[str]:
     top = Path(work_tree).resolve()
     return [r.local_dir for r in cfg.repos
             if (r.trigger or cfg.resync_trigger) == "commit"
-            and _in_work_tree(Path(r.local_dir).resolve(), top)]
+            and in_work_tree(Path(r.local_dir).resolve(), top)]
 
 
-def _in_work_tree(path, top) -> bool:
+def in_work_tree(path, top) -> bool:
     """Whether `path` is `top` or below it with no `.git` of its own on the way down."""
     if not path.is_dir():  # deleted (or never checked out) without a `forget`: nothing to resync
         return False

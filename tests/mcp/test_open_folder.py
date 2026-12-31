@@ -402,3 +402,19 @@ def test_a_graph_chosen_for_a_folder_is_kept_when_several_are_open(falkordb_conn
     _call(server, "use_graph", {"name": graph.name}, root)
     done = _call(server, "index_repository", {"path": str(root), "deep": "off"}, *repos.values()).structured_content
     assert done["graph"] == graph.name
+
+
+def test_a_part_goes_to_the_open_folder_around_it_whatever_else_is_open(falkordb_connection, graph, repos):
+    server = _follower(falkordb_connection, graph, resync="manual")
+    root, part = repos["two"], repos["two"] / "part"
+    part.mkdir()
+    (part / "a.py").write_text("def a():\n    return 1\n")
+    done = _call(server, "index_repository", {"path": str(part), "deep": "off"}, repos["one repo"], root)
+    assert done.structured_content["graph"] == default_graph_name(root)
+
+
+def test_a_repo_inside_the_open_folder_is_a_project_of_its_own(falkordb_connection, graph, repos):
+    server = _follower(falkordb_connection, graph, resync="manual")
+    root = repos["two"]
+    done = _call(server, "index_repository", {"path": root.name, "deep": "off"}, root.parent).structured_content
+    assert done["graph"] == default_graph_name(root)

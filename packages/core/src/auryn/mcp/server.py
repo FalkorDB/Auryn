@@ -221,13 +221,14 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         return _graph_of(_open_folder())
 
     def _graph_for(root: Path) -> str:
-        """The graph a write of the local `root` acts on without `graph`: the default one for a part of the
-        one open folder, or when use_graph chose it. Any other `root` is another project, with its own graph."""
+        """The graph a write of the local `root` acts on without `graph`: the one use_graph chose, or that of
+        the open folder `root` is a part of. Any other `root` is another project, with its own graph: a
+        repository of its own (inside the folder too), or one that was indexed into a graph of its own."""
         folders = open_folders.get()
-        if graph_per_folder and not (len(folders) == 1 and folders[0] in chosen):
-            part = len(folders) == 1 and root.is_relative_to(folders[0]) and get_repo(str(root)) is None
-            return _graph_of(folders[0] if part else root)
-        return _default_graph()
+        if not graph_per_folder or (len(folders) == 1 and folders[0] in chosen):
+            return _default_graph()
+        around = [f for f in folders if lifecycle.in_work_tree(root, f)] if get_repo(str(root)) is None else []
+        return _graph_of(max(around, key=lambda f: len(f.parts), default=root))
 
     def _graph_of(folder: Path) -> str:
         """The default graph of an open folder: what use_graph chose for it, else its own."""
