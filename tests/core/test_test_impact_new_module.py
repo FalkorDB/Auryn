@@ -1,0 +1,177 @@
+"""A Python file new in a change runs the tests that can load it, not every test. No test ran it yet, and
+`from pkg import mod` leaves the graph no import of the module itself, so adding a module to a package ran
+the whole suite (15 of Auryn's own pull requests). Where what loads it can't be told, every test still runs.
+A real pytest recording of a small project."""
+
+from __future__ import annotations
+
+import json
+import sys
+import textwrap
+
+import git
+import pytest
+from click.testing import CliRunner
+
+from auryn import cli
+from auryn.core import ingest, new_module, test_collect, test_impact
+from auryn.core.graph_client import GraphWriter
+
+A = '''\
+from ns.core import b
+
+
+def run():
+    return b.value() + 1
+
+
+def other():
+    return 5
+'''
+FILES = {
+    "pyproject.toml": '[project]\nname = "proj"\nversion = "0"\n\n[tool.pytest.ini_options]\npythonpath = ["src"]\n',
+    "src/ns/core/__init__.py": "",
+    "src/ns/core/a.py": A,
+    "src/ns/core/b.py": "def value():\n    return 1\n",
+    "src/ns/core/c.py": "try:\n    from ns.core import speed\nexcept ImportError:\n    speed = None\n\n\n"
+                        "def fast():\n    return speed is None\n",
+    "src/ns/core/d.py": "def alone():\n    return 4\n",
+    "src/ns/top.py": "from ns.core import a\n\n\ndef top():\n    return a.other()\n",
+    "tests/test_a.py": "from ns.core import a\n\n\ndef test_run():\n    assert a.run() == 2\n\n\ndef test_other():\n    assert a.other() == 5\n",
+    "tests/test_top.py": "from ns import top\n\n\ndef test_top():\n    assert top.top() == 5\n",
+    "tests/test_c.py": "from ns.core import c\n\n\ndef test_fast():\n    assert c.fast() in (True, False)\n",
+    "tests/test_d.py": "from ns.core import d\n\n\ndef test_alone():\n    assert d.alone() == 4\n",
+    "tests/test_tree.py": "from pathlib import Path\n\n\ndef test_every_file_ends_with_a_newline():\n"
+                          "    for f in (Path(__file__).parents[1] / 'src').rglob('*.py'):\n"
+                          "        assert f.read_text()[-1:] in ('', '\\n')\n",
+}
+LOADING = {"tests/test_a.py::test_run", "tests/test_a.py::test_other", "tests/test_top.py::test_top"}
+TREE = "tests/test_tree.py::test_every_file_ends_with_a_newline"
+EXTRA = "import os\n\nLIMIT = len(os.sep)\n\n\ndef more():\n    return LIMIT\n"
+
+
+def _commit(repo):
+    repo.git.add(A=True)
+    who = git.Actor("T", "t@example.com")
+    return repo.index.commit("c", author=who, committer=who).hexsha
+
+
+def _write(root, files):
+    for rel, text in files.items():
+        (root / rel).parent.mkdir(parents=True, exist_ok=True)
+        (root / rel).write_text(textwrap.dedent(text))
+
+
+@pytest.fixture
+def select(graph, tmp_path, monkeypatch):
+    """The selection for a change (new texts of files) to a project recorded with `more` files."""
+    def run(change, more=None):
+        pytest.importorskip("pytest_cov")
+        root = tmp_path / "proj"
+        _write(root, {**FILES, **(more or {})})
+        repo = git.Repo.init(str(root), initial_branch="main")
+        base = _commit(repo)
+
+        def sync():
+            ingest.ingest_repository(GraphWriter(graph), str(root), project_name="proj", deep="off", embed="off",
+                                     cache_root=tmp_path / "cache")
+        sync()
+        runner = test_collect.Runner(name="pytest", kind="pytest", root="", command=sys.executable, jobs=1)
+        out = test_collect.Collected()
+        test_collect._pytest(str(root), runner, out, False, lambda m: None)
+        assert not out.errors and not out.failed, (out.errors, out.failed)
+        test_impact.mark_tests(graph, out.listed, str(root))
+        test_impact.ingest_coverage(graph, out.coverage, everywhere=out.everywhere, complete=True,
+                                    unmeasured=out.unmeasured, measured=out.measured, unrecorded=out.unrecorded)
+        _write(root, change)
+        head = _commit(repo)
+        monkeypatch.setattr(cli, "_repo_graph", lambda *a: (root, graph, None))
+        sync()  # (as a pull request's job does before asking)
+        res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+        assert res.exit_code in (0, 3), res.output
+        return json.loads(res.stdout)
+    return run
+
+
+def _uses(statement, call="extra.more()"):
+    return A.replace("from ns.core import b\n", f"from ns.core import b\n{statement}\n").replace("b.value() + 1", f"b.value() + {call}")
+
+
+@pytest.mark.parametrize("a", [
+    _uses("from ns.core import extra"),
+    _uses("from . import extra"),
+    _uses("from ns.core import (\n    b as _b,  # (kept)\n    extra,\n)"),
+    _uses("from ns.core.extra import more", "more()"),
+    _uses("import importlib", 'importlib.import_module("ns.core.extra").more()'),
+], ids=["from-package", "relative", "parenthesized", "from-module", "by-string"])
+def test_a_new_module_runs_the_tests_that_can_load_it(select, a):
+    sel = select({"src/ns/core/extra.py": EXTRA, "src/ns/core/a.py": a})
+    assert not sel["run_all"], sel["run_all"]
+    assert {"tests/test_a.py::test_run"} <= set(sel["tests"]) <= LOADING | {TREE}
+
+
+def test_through_the_modules_loading_it_and_the_tests_reading_the_tree(select):
+    sel = select({"src/ns/core/extra.py": EXTRA, "src/ns/core/a.py": _uses("from ns.core import extra")})
+    assert set(sel["tests"]) == LOADING | {TREE}  # test_top loads it through ns.top and a
+
+
+def test_a_module_an_unchanged_file_was_ready_to_import(select):
+    """`try: from ns.core import speed`: the new file changes what that import does."""
+    sel = select({"src/ns/core/speed.py": "FAST = 1\n"})
+    assert not sel["run_all"] and set(sel["tests"]) == {"tests/test_c.py::test_fast", TREE}
+
+
+def test_one_nothing_loads_runs_only_the_tests_reading_the_tree(select):
+    sel = select({"src/ns/core/extra.py": EXTRA})
+    assert not sel["run_all"] and set(sel["tests"]) == {TREE}
+    assert any("extra" in f for f in sel["uncovered"])  # (still flagged: no test runs it)
+
+
+EVERY = LOADING | {"tests/test_c.py::test_fast", "tests/test_d.py::test_alone", TREE}
+DISCOVERS = ("import importlib\nimport pkgutil\n\nimport ns.core\n\n\ndef load():\n"
+             "    return [importlib.import_module(f'ns.core.{m.name}') for m in pkgutil.iter_modules(ns.core.__path__)]\n")
+
+
+@pytest.mark.parametrize("change, more", [
+    ({"src/ns/core/extra.py": EXTRA}, {"src/ns/found.py": DISCOVERS}),
+    ({"src/ns/core/extra.py": EXTRA}, {"pyproject.toml": FILES["pyproject.toml"].replace(
+        "\n[tool", '\n[project.entry-points."ns.plugins"]\nx = "ns.core.extra:more"\n\n[tool')}),
+    ({"src/ns/core/extra.py": EXTRA, "src/ns/core/d.py": "from ns.core import extra\n\n\ndef alone():\n    return 3 + extra.more()\n"},
+     {"tests/conftest.py": "from ns.core import d  # noqa: F401\n"}),
+    ({"src/ns/__init__.py": "X = 1\n"}, {}),
+    ({"conftest.py": "X = 1\n"}, {}),
+], ids=["listed-by-pkgutil", "entry-point", "loaded-by-conftest", "package-init", "conftest"])
+def test_every_test_runs_when_any_may_load_it(select, change, more):
+    sel = select(change, more)
+    assert sel["run_all"] or set(sel["tests"]) >= EVERY, (sel["run_all"], sorted(sel["tests"]))
+
+
+# -- who loads a file, by the text alone -----------------------------------------------------------
+def _loaders(path, files, configs=None):
+    files = {path: "", **files}
+    return new_module.Loaders(files, configs or {}).of(path)
+
+
+@pytest.mark.parametrize("text, loads", [
+    ("import pkg.mod", True), ("import os, pkg.mod as m", True), ("import os, \\\n    pkg.mod", True),
+    ("from pkg import other, \\\n    mod", True), ("if x:\n    from pkg.mod import f", True), ("try: import pkg.mod\nexcept E: pass", True),
+    ("from pkg import *", False), ("from pkg import model", False), ("import mod", False), ("x = 'mode'", False),
+    ("patch('pkg.mod.f')", True), ('run([f"{here}/mod.py"])', True), ('NAMES = ["mod"]', True),
+])
+def test_what_loads_a_module_of_a_package(text, loads):
+    files = {"src/pkg/__init__.py": "", "tests/test_x.py": text}
+    assert _loaders("src/pkg/mod.py", files) == ({"tests/test_x.py"} if loads else set())
+
+
+def test_a_bare_name_is_a_module_where_no_package_is():
+    """A new `json.py` in a folder on the path stands in for the library's, in every file importing it."""
+    files = {"tools/run.py": "import json", "tests/test_x.py": "import json"}
+    assert _loaders("tools/json.py", files) == set(files)
+    assert _loaders("tools/json.py", {**files, "tools/__init__.py": ""}) == {"tools/run.py"}  # (its own folder's script)
+
+
+def test_a_command_is_no_plugin_but_an_entry_point_and_a_pytest_plugin_are():
+    files = {"pkg/__init__.py": "", "pkg/cli.py": "from pkg import mod"}
+    assert _loaders("pkg/mod.py", files, {"pyproject.toml": '# pkg/cli.py\n[project.scripts]\nx = "pkg.cli:main"\n'}) == {"pkg/cli.py"}
+    assert _loaders("pkg/mod.py", files, {"pyproject.toml": '[project.entry-points.pytest11]\nx = "pkg.cli"\n'}) is None
+    assert _loaders("pkg/mod.py", files, {"tox.ini": "[pytest]\naddopts = -p pkg.cli\n"}) is None

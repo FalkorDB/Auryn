@@ -53,7 +53,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
 
-from auryn.core import auryn_select, lockfiles
+from auryn.core import auryn_select, lockfiles, new_module
 # the coverage data and its snapshot/restore around a resync live there (an ingest imports only that);
 # every name is re-exported here, as before
 from auryn.core.coverage_graph import (  # noqa: F401
@@ -6191,6 +6191,51 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         decl_resolved.add(path)
         return leftover
 
+    loaders: list[new_module.Loaders | None] = []
+
+    def tests_loading_new(path: str) -> list[str] | None:
+        """The tests a Python file new in the change can reach (new_module.Loaders): those of the files
+        loading it, directly or through others, or listing the folder it is in, with those below such a
+        conftest; and those running any code of such a file. None when it isn't one, or that can't be told."""
+        from auryn.core import impact
+
+        if (not path.endswith(".py") or old_root is None or not (repo and sides) or _read(old_root, path) is not None
+                or raw_text(path) is None or _TEST_FILE.search(path) or path in impact._old_paths(sides.diff)
+                or path in _moved_away(sides.diff)[1]):
+            return None
+        if not loaders:
+            files = _file_inventory(source_root, repo, sides)
+            texts = {f: raw_text(f) for f in files if f.endswith(".py")}
+            configs = {f: raw_text(f) for f in files if new_module.CONFIGS.search(f)}
+            unread = not files or None in texts.values() or None in configs.values()
+            loaders.append(None if unread else new_module.Loaders(texts, configs))  # type: ignore[arg-type]
+        found = loaders[0].of(path) if loaders[0] is not None else None
+        if loaders[0] is None or found is None:
+            return None
+        reading = loaders[0].scanning(path, lambda f: test_module(f) or looks_like_test_file(f)
+                                      or _TEST_FILE.search(f) is not None) - found
+        listing: list[str] = []  # what lists the files: those functions of a file, when that's all that does
+        for f in sorted(reading):
+            lines = text_of(f).split("\n")
+            own = [s for s in spans.get(f, ()) if new_module.LISTS_FILES.search("\n".join(lines[max(s.lo - 1, 0):s.hi]))]
+            if any(new_module.LISTS_FILES.search(ln) and not any(s.lo <= n <= s.hi for s in own)
+                   for n, ln in enumerate(lines, 1)):
+                own = list(spans.get(f, ()))
+                listing += [modules[f]] if f in modules else []
+            listing += [s.id for s in own]
+        shared = shared_by(listing)
+        if shared is None:  # one runs once per process: what it listed, any test may read
+            return None
+        files_ = found | reading
+        below = [posixpath.dirname(f) for f in files_ if posixpath.basename(f) == "conftest.py"]
+        known = set(spans) | set(modules) | ({r.split("::", 1)[0] for r in listed.ids} if listed else set())
+        in_files = files_ | {f for f in known if any(not d or f.startswith(d + "/") for d in below)}
+        out = _tests_in_files(graph, spans, in_files, listed, project)
+        ids = [s.id for f in found for s in spans.get(f, ())] + [modules[f] for f in found if f in modules] + listing
+        out += [r for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) "
+                                              "RETURN DISTINCT t.test_ids", ids) for r in tids or ()]
+        return [r for r in dict.fromkeys(out + shared) if live(r) and _runnable(r, listed)]
+
     def cold_folder(path: str, scope: str) -> bool:
         """A file new in the change, or with no function the graph knows of (declarations only: a Rust `mod.rs`),
         in a folder the coverage measured code of -- files of its kind, of which no test ran a line
@@ -6867,6 +6912,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         around it (a function of a script changed), so no more than the tests of that folder."""
         if path in declared:
             return True  # a test that runs itself (add_test_files), not a change to its folder
+        if (loading := tests_loading_new(path)) is not None:  # a new Python file: what loads it, not its folder
+            sel.add(loading, f"may load {path}, which is new")
+            return True
         while scope:
             found = folder_tests(scope)
             if not found and cold_folder(path, scope):
