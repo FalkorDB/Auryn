@@ -696,7 +696,9 @@ def test_what_a_probe_may_run():
     assert test_impact._std_roots(ast.parse("import os\nfrom os import path\npath.exists('x')\n")) == {"os"}
     for text in ("import os\nfrom unittest import mock\nmock.patch('os.access', os.rename).start()\n",
                  "import os\nfrom unittest.mock import patch\npatch('os.path.exists', print).start()\n",
-                 "import os\ndef test(monkeypatch):\n    monkeypatch.setattr('os.access', print)\n"):
+                 "import os\ndef test(monkeypatch):\n    monkeypatch.setattr('os.access', print)\n",
+                 "import os\nfrom unittest import mock\nmock.patch.object(os.path, 'isfile', print).start()\n",
+                 "import os\ndef test(monkeypatch):\n    monkeypatch.setattr(os.path, 'isfile', print)\n"):
         assert test_impact._std_roots(ast.parse(text)) == set(), text
 
     def fn(body, head="import os\nimport platform\nimport importlib.util\n"):
@@ -710,6 +712,8 @@ def test_what_a_probe_may_run():
                      ("return importlib.util.find_spec(p)\n", False)):
         node, trusted = fn(body)
         assert test_impact._changes_nothing(node, set(), trusted) is ok, body
+    node, trusted = fn("return os.path.join(p, 'x')\n", head="import os\nos.path.join = print\n")
+    assert not test_impact._changes_nothing(node, set(), trusted)  # (patched: not str.join's read)
 
 
 def test_a_load_time_change_selects_the_tests_that_ran_its_readers_at_import(selection_for):

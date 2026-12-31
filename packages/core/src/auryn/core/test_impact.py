@@ -4112,10 +4112,16 @@ def _std_roots(tree) -> set[str]:
             if isinstance(x, ast.Name):
                 other.add(x.id)  # (`os.access = os.rename`: patched, no longer the library)
                 reached.add(x.id)
-        elif isinstance(n, ast.Call) and n.args and isinstance(n.args[0], ast.Constant) \
-                and isinstance(n.args[0].value, str) and (n.func.attr if isinstance(n.func, ast.Attribute) else
-                                                          getattr(n.func, "id", "")) in ("patch", "setattr", "delattr"):
-            other.add(n.args[0].value.split(".")[0])  # (`mock.patch("os.access", writer).start()`)
+        elif isinstance(n, ast.Call) and n.args and (n.func.attr if isinstance(n.func, ast.Attribute) else getattr(
+                n.func, "id", "")) in ("patch", "setattr", "delattr", "object", "dict"):
+            # (`mock.patch("os.access", writer).start()`, `patch.object(os.path, "isfile", writer)`)
+            target = n.args[0]
+            while isinstance(target, (ast.Attribute, ast.Subscript)):
+                target = target.value
+            if isinstance(target, ast.Name):
+                other.add(target.id)
+            elif isinstance(target, ast.Constant) and isinstance(target.value, str):
+                other.add(target.value.split(".")[0])
         elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
             other.add(n.name)
         elif isinstance(n, ast.MatchMapping) and n.rest:
@@ -4256,6 +4262,8 @@ def _changes_nothing(fn, project_calls: set[str], trusted: set[str] | None = Non
                         and "." not in n.args[0].value and len(n.args) == 1 and not n.keywords:
                     continue
                 return False
+            if not std and name.split(".")[0] in _STD_ROOTS:
+                return False  # (a standard module patched here: `os.path.join = writer`, not str.join)
             prefixed = any(name.startswith(p) and "." not in name[len(p):] for p in _SAFE_DOTTED_PREFIXES)
             if (std and (name in _SAFE_DOTTED or prefixed) or f.attr in _READ_METHODS
                     or f.attr in project_calls or owned(f.value)
