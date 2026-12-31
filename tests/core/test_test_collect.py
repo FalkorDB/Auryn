@@ -287,6 +287,24 @@ def test_go_a_test_that_has_the_go_tool_build_or_run_code_is_unrecorded(tmp_path
     assert res.coverage[".::TestPlain"]["lib.go"]
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the shim is a shell script")
+def test_go_the_go_a_test_starts_is_the_one_its_path_names_where_it_runs(monkeypatch, tmp_path):
+    """A relative folder on PATH: the package's, or that of a folder a script changes to, not Auryn's."""
+    import subprocess
+
+    for d in ("auryn", "pkg", "pkg/sub"):
+        go = tmp_path / d / "bin" / "go"
+        _write(tmp_path, {f"{d}/bin/go": f"#!/bin/sh\necho {d} $PATH \"$@\"\n"})
+        go.chmod(0o755)
+    monkeypatch.chdir(tmp_path / "auryn")
+    env = {"PATH": "bin:/usr/bin:/bin"}
+    test_collect._go_tool_shim(str(tmp_path / "tally"), str(tmp_path / "shim"), env, str(tmp_path / "pkg"))
+    for d in ("pkg", "pkg/sub"):
+        out = subprocess.run(["sh", "-c", "go build 'a b'"], cwd=tmp_path / d, env=env, capture_output=True, text=True, check=True)
+        assert out.stdout == f"{d} {env['PATH']} build a b\n"  # with the PATH it was started with
+    assert test_collect._go_started(str(tmp_path / "tally")) == {"?"}
+
+
 @pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
 def test_cargo_times_passing_tests_only_and_every_binary_an_id_runs_in(monkeypatch, tmp_path):
     """An `#[ignore]` test exits 0 having run nothing: no time. A test module built into a library

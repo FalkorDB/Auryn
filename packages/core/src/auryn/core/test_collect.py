@@ -1618,22 +1618,22 @@ def _go_relauncher(binary: str, tally: str, folder: str) -> str | None:
 _GO_HARMLESS = "bug|clean|doc|env|fmt|get|help|list|mod|telemetry|version|work"
 
 
-def _go_tool_shim(tally: str, folder: str, env: dict[str, str]) -> None:
-    """Put a `go` first on the PATH of one test (`env`): it marks `?` in `tally` (see _go_started)
+def _go_tool_shim(tally: str, folder: str, env: dict[str, str], cwd: str) -> None:
+    """Put a `go` first on the PATH of one test (`env`, run in `cwd`): it marks `?` in `tally` (see _go_started)
     when the test, or a script or program it starts, has the go tool build or run code, whose
     coverage nothing records; then it execs the go that PATH had. Not seen: a go started by its path
     ($GOROOT/bin/go), or after the test replaced its PATH, and any on Windows (no POSIX shell)."""
-    real = None if os.name == "nt" else shutil.which("go", path=env.get("PATH"))
-    if not real:
+    had = env.get("PATH", "")  # a relative folder on it is relative to where a command runs
+    if os.name == "nt" or not shutil.which("go", path=os.pathsep.join(os.path.join(cwd, p) for p in had.split(os.pathsep))):
         return
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, "go")
     with open(path, "w") as f:
         f.write('#!/bin/sh\ncase "$1" in -C|--C) cmd=$3 ;; -C=*|--C=*) cmd=$2 ;; *) cmd=$1 ;; esac\n'
                 f'case "$cmd" in ""|-h|-help|--help|{_GO_HARMLESS}) ;; *) echo "?" >> {shlex.quote(tally)} ;; esac\n'
-                f'exec {shlex.quote(os.path.abspath(real))} "$@"\n')
+                f'exec "$(PATH={shlex.quote(had)}; command -v go)" "$@"\n')
     os.chmod(path, 0o755)
-    env["PATH"] = folder + os.pathsep + env["PATH"]
+    env["PATH"] = folder + os.pathsep + had
 
 
 def _go_started(tally: str) -> set[str]:
@@ -1711,7 +1711,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             # again as the program under test) writes its coverage there as it exits
             env = _env(r, {"GOCOVERDIR": covdir})
             relaunch = _go_relauncher(bins[pkg], tally, base + ".bin")
-            _go_tool_shim(tally, base + ".bin", env)
+            _go_tool_shim(tally, base + ".bin", env, os.path.join(cwd, pkg))
             start = time.monotonic()
             try:
                 res = _sh([relaunch or bins[pkg], "-test.run", f"^{re.escape(name)}$", "-test.count=1", "-test.v",
