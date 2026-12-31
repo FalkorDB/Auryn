@@ -617,11 +617,12 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         # A local repo takes its turn, like index_repository: its graph and trigger are the registered ones.
         with _repo_turn(root, _deep) if root is not None else contextlib.nullcontext():
             g, gname = _write_graph(graph or (_graph_for(root) if root is not None else None))
+            writer = GraphWriter(g)
             try:
                 # An agent's request: only https/ssh remotes on public hosts (see core/remote_guard.py)
                 with remote_guard.enforced():
-                    report = ingest.ingest_repository(GraphWriter(g), repo_uri, ref=ref, project_name=project_name,
-                                                      deep=_deep, embed=embed)
+                    report = ingest.ingest_repository(writer, repo_uri, ref=ref, project_name=project_name,
+                                                      deep=_deep, embed=embed, defer_embed=True)
             except git.GitCommandError as e:
                 raise ValueError(f"couldn't access git repository {repo_uri!r}: {e}") from e
             # Parity with the CLI: wire the resync trigger onto a local checkout when the URI is one;
@@ -629,6 +630,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             local = root if root is not None and hooks.is_git_repo(root) else None
             wired = lifecycle.wire_trigger(local, gname, report.project_name,  # the name the graph holds
                                            _trigger(local) if local is not None else None)
+        ingest.embed_after_ingest(writer, _deep, embed)  # past the turn, as in index_repository
         return {"graph": gname, "resync": wired, **report.to_dict()}
 
     # -- lookup --------------------------------------------------------------------

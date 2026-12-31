@@ -440,3 +440,26 @@ def test_a_local_ingest_repository_takes_its_turn_too(falkordb_connection, graph
     assert (done["graph"], done["resync"]["trigger"]) == (graph.name, "manual")
     assert [(r.graph_name, r.trigger) for r in registered_in_turn] == [(graph.name, "manual")]
     assert _hooks(root) == []
+
+
+def test_a_local_ingest_repository_embeds_after_its_turn(falkordb_connection, graph, repos, monkeypatch):
+    root, events = repos["two"], []
+    git.Repo(root).git.add(A=True)
+    git.Repo(root).git.execute(["git", "-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"])
+
+    @contextlib.contextmanager
+    def turn(*_args, **_kwargs):
+        yield True
+        events.append("turn over")
+
+    def embed(_writer, _deep, embed=None, *, lexical=True):
+        if embed != "off":  # "off" builds the text index only
+            events.append(("vectors", embed))
+        return True
+
+    monkeypatch.setattr("auryn.mcp.server.sync_lock", turn)
+    monkeypatch.setattr("auryn.core.ingest._maybe_embed", embed)
+    server = _follower(falkordb_connection, graph, tools="all", resync="manual", embed="inline")
+    done = _call(server, "ingest_repository", {"repo_uri": ".", "deep": "off"}, root)
+    assert not done.is_error, done.content
+    assert events == ["turn over", ("vectors", "inline")]
