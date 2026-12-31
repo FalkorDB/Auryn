@@ -237,6 +237,35 @@ def test_probe():
 def test_probe_other():
     assert True
 """
+# what a test module computes as it loads, from values passed on at load time
+ALIAS = """\
+HINT = "a"
+ALIAS = HINT
+HINTS = ["a"]
+
+
+def find():
+    return ALIAS
+
+
+def first():
+    return HINTS[0]
+"""
+TESTS_ALIAS = """\
+from pkg import alias
+
+VALUE = alias.find() + alias.first()
+
+
+def test_alias():
+    assert VALUE
+"""
+TESTS_ALIAS_RUN = """\
+def test_alias_run():
+    from pkg import alias
+
+    assert alias.find() and alias.first()
+"""
 TESTS_REGISTRY = """\
 from pkg import registry
 
@@ -311,7 +340,8 @@ def _project(tmp_path):
                       "tests/test_hidden.py": TESTS_HIDDEN, "tests/test_hidden_direct.py": TESTS_HIDDEN_DIRECT,
                       "pkg/registry.py": REGISTRY, "pkg/mark.py": MARK, "tests/test_mark.py": TESTS_MARK,
                       "tests/test_registry.py": TESTS_REGISTRY, "pkg/probe.py": PROBE,
-                      "tests/test_probe.py": TESTS_PROBE}.items():
+                      "tests/test_probe.py": TESTS_PROBE, "pkg/alias.py": ALIAS, "tests/test_alias.py": TESTS_ALIAS,
+                      "tests/test_alias_run.py": TESTS_ALIAS_RUN}.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(textwrap.dedent(text))
     repo = git.Repo.init(str(root), initial_branch="main")
@@ -656,6 +686,7 @@ def test_what_a_probe_may_run():
                  "import os\ntry:\n    pass\nexcept Exception as os:\n    pass\n",
                  "import os\nmatch 1:\n    case os:\n        pass\n"):
         assert test_impact._std_roots(ast.parse(text)) == set(), text
+    assert test_impact._std_roots(ast.parse("import subprocess\nrunner = subprocess\nrunner.run = print\n")) == set()
 
     def fn(body, head="import os\nimport platform\nimport importlib.util\n"):
         tree = ast.parse(head + "def f(p):\n" + textwrap.indent(body, "    "))
@@ -682,10 +713,11 @@ def test_a_load_time_change_selects_the_tests_that_ran_its_readers_at_import(sel
 
 
 @pytest.mark.parametrize("change", [
-    ('HINT = "install it"', 'HINT = "install it ".strip()\nALIAS = HINT'),        # passed on under another name
-    ('HINT = "install it"', 'HINT = "install it ".strip()\nX = globals()["HINT"]'),  # read through the namespace
-])
+    ('HINT = "a"\n', 'HINT = "a ".strip()\n'),                    # passed on at load: `ALIAS = HINT`, which find() reads
+    ('HINTS = ["a"]\n', 'HINTS = ["a"]\nUNUSED = HINTS.append("b")\n'),  # a call at load changing what first() reads
+], ids=["passed-on", "changed-by-a-call"])
 def test_a_load_time_change_passed_on_reaches_every_function_that_may_read_it(selection_for, change):
-    sel = selection_for({"pkg/tool.py": change})
-    wanted = {"tests/test_tool.py::test_tool", "tests/test_tool.py::test_also_here", "tests/test_uses.py::test_uses"}
-    assert sel["run_all"] or wanted <= set(sel["tests"]), sel
+    """test_alias.py computed VALUE from find() and first() as it loaded (no coverage holds that run):
+    a change neither function names, but that reaches what they read, selects it too."""
+    sel = selection_for({"pkg/alias.py": change})
+    assert sel["run_all"] or "tests/test_alias.py::test_alias" in sel["tests"], sel

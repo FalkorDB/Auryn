@@ -4068,7 +4068,10 @@ def _std_roots(tree) -> set[str]:
     import ast
 
     imported, other = set(), set()
+    attr_bases = {id(n.value) for n in ast.walk(tree) if isinstance(n, ast.Attribute)}
     for n in ast.walk(tree):
+        if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load) and id(n) not in attr_bases:
+            other.add(n.id)  # (passed on as a value: `runner = subprocess`, then `runner.run = writer`)
         if isinstance(n, ast.Import):
             for a in n.names:
                 top = a.name.split(".")[0]
@@ -7151,7 +7154,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 if any(a.name == "*" for a in st.names):
                     return list(file_spans)
             elif isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and all(
-                    isinstance(t, ast.Name) for t in (st.targets if isinstance(st, ast.Assign) else [st.target])):
+                    isinstance(t, ast.Name) for t in (st.targets if isinstance(st, ast.Assign) else [st.target])) \
+                    and not any(isinstance(x, (ast.Call, ast.Await, ast.Yield, ast.YieldFrom, ast.NamedExpr))
+                                for x in ast.walk(st)):
+                # (a value computed by calls may change what else it touches: `X = HINTS.append(...)`)
                 names |= {t.id for t in (st.targets if isinstance(st, ast.Assign) else [st.target])}
             elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 headers.add((st.name, st.lineno))
@@ -7663,6 +7669,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     # (a function reading what changed outside any function of its file, its COVERS selected above:
     # one run once per process too)
     once_per_process(load_readers)
+    for fid, files in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n._order_scope IS NOT NULL "
+                                   "RETURN n.id, n._order_scope", [k for k in load_readers if k not in changed_spans]):
+        prefixes = tuple(f + "::" for f in files)  # (setup shared by a class's or module's tests: all of them)
+        sel.add([t for tids in _marked(graph, project) for t in tids if t.startswith(prefixes)]
+                + _tests_in_files(graph, spans, files, listed, project),
+                f"shares {load_readers[fid].name}'s setup with the test that ran it first")
     if not changed_spans:
         return finish()
     ids = list(changed_spans)
