@@ -6466,9 +6466,10 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
 
     def runs_site(f: str, at: int, edited: bool) -> bool:
         """Whether tests are known to run file `f`'s function at line `at` (0: what it does as it loads)."""
-        if test_module(f) and (at == 0 or edited):
-            return True  # (its tests, or the changed function's own rules)
-        return bool(ran_of(s for s in spans.get(f, ()) if s.lo == at) if at else live_importers(f))
+        own = [s for s in spans.get(f, ()) if s.lo == at]
+        if test_module(f) and (at == 0 or edited and any(map(looks_like_test, own))):
+            return True  # (its tests, or a changed test: selected as one)
+        return bool(ran_of(own) if at else live_importers(f))
 
     def ran_of(own: Iterable[Span]) -> list[Span]:
         """The functions of `own` a recording saw run."""
