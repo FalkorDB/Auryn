@@ -333,6 +333,30 @@ def test_wire_trigger_under_a_pinned_graph_keeps_the_registered_graph(monkeypatc
     assert get_repo(str(fresh)).graph_name is None
 
 
+@pytest.mark.parametrize("saved, asked", [(None, "manual"), ("commit", "manual"), ("manual", "commit"), ("save", "manual")])
+def test_under_a_pinned_graph_the_trigger_reported_is_the_one_in_force(monkeypatch, tmp_path, saved, asked):
+    """The registration keeps its trigger under `AURYN_GRAPH`, so asking for another one changes nothing: say
+    so, instead of reporting `manual` while each commit still resyncs (galshubeli, #1425)."""
+    monkeypatch.setenv("AURYN_HOME", str(tmp_path / "home"))
+    monkeypatch.setattr("auryn.core.watcher.ensure_watcher", lambda: True)
+    from auryn.core import hooks
+    from auryn.core.app_config import get_repo, set_resync_trigger
+
+    repo = _git_repo(tmp_path / "r")
+    set_resync_trigger("commit")
+    lifecycle.wire_trigger(str(repo), "main-graph", "proj", saved)
+    before = hooks.is_installed(str(repo)), lifecycle.commit_resync_targets(repo)
+    monkeypatch.setenv("AURYN_GRAPH", "pr-42")
+
+    status = lifecycle.wire_trigger(str(repo), "pr-42", "proj", asked)
+
+    in_force = saved or "commit"
+    assert status["trigger"] == in_force and "AURYN_GRAPH" in status["note"]
+    assert (hooks.is_installed(str(repo)), lifecycle.commit_resync_targets(repo)) == before
+    assert (get_repo(str(repo)).trigger or "commit") == in_force
+    assert "note" not in lifecycle.wire_trigger(str(repo), "pr-42", "proj", in_force)
+
+
 @pytest.mark.parametrize("skipped", [1, 4])
 def test_wire_trigger_commit_is_not_reported_when_post_commit_was_left_alone(monkeypatch, tmp_path, skipped):
     """The repo's own post-commit hook is a Python script: it is skipped, so an ordinary commit

@@ -129,7 +129,8 @@ def test_every_test_runs_when_what_may_load_it_belongs_to_no_test(select, more):
 
 
 @pytest.mark.parametrize("used", [False, True], ids=["run-by-no-test", "run-by-a-test"])
-@pytest.mark.parametrize("text", ["return 'extra'", "from vendor import extra"], ids=["string", "import"])
+@pytest.mark.parametrize("text", ["return 'extra'", "from vendor import extra", "from . import extra"],
+                         ids=["string", "import", "relative-import"])
 def test_a_word_that_is_only_its_name_does_not_account_for_it(select, text, used):
     # (a framework may load it by its place: as if nothing named it)
     more = {"src/pkg/old.py": f"def load():\n    return 0\n\n\ndef mode(on=False):\n    if on:\n        {text}\n    return 0\n"}
@@ -170,6 +171,7 @@ def test_a_file_moved_with_edits_runs_them_too(select):
 @pytest.mark.parametrize("text, sites", [
     ("import glob\nglob.glob('*.json')\nglob.glob(p)", [3]), ("import ast\nast.walk(t)\nos.walk(t)", [3]),
     ("import_module('x')\n__import__(n)", [2]), ("from importlib import import_module\nmap(import_module, names)", [2]),
+    ("import ast as syntax\nsyntax.walk(t)", []), ("from glob import *\nglob(p)", [2]), ("X = {'glob', 'ls-files'}", []),
     ("from ast import walk as w\nw(t)", []), ("from importlib import import_module as load\nload('x')\nload(n)", [3]),
     ("__import__('x')\n__import__('x', fromlist=n)\n__import__('x', g, l, n)\n__import__('x', **k)", [2, 3, 4]),
     ("a = \"git ls-files '*.py'\"\nb = 'tools-files'", [1]),
@@ -185,6 +187,21 @@ def test_what_loads_or_lists_files_by_a_computed_name(text, sites):
 ])
 def test_what_names_a_module(text, named):
     assert test_impact._names_module(text, NEW) is named
+
+
+@pytest.mark.parametrize("text, names", [
+    ("from . import extra", {"src/pkg/kit", "src/pkg/kit/extra"}), ("from ..kit.extra import more", {"src/pkg/kit.extra", "src/pkg/kit.extra.more"}),
+    ("from pkg.kit import extra", {"pkg.kit", "pkg.kit.extra"}),
+])
+def test_an_import_is_read_from_its_files_folder(text, names):
+    (_, _, got), = test_impact._load_sites(text, "src/pkg/kit/first.py")
+    assert set(got) == names and any(test_impact._names_module(n, NEW) for n in got)
+
+
+def test_auryns_own_code_does_not_make_every_new_file_run_every_test():
+    source = test_impact.__file__
+    with open(source, encoding="utf-8") as f:
+        assert not [ln for ln, at, names in test_impact._load_sites(f.read()) if not at and not names]
 
 
 def test_a_file_that_does_not_parse_can_not_be_read():

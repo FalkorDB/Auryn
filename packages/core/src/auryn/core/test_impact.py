@@ -6227,7 +6227,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if text is not None and not (stem in text and word.search(text)) and (
                     config or again or not _LISTS_WORD.search(text)):
                 continue
-            found = None if text is None or config else _load_sites(text)
+            found = None if text is None or config else _load_sites(text, f)
             unread, sites = found is None, [x for x in found or () if not x[2] or any(map(word.search, x[2]))]
             named = named or any(runs_site(f, at) for at in {at for _, at, names in sites if any(
                 _names_module(n, path) for n in names)})
@@ -8125,7 +8125,7 @@ def _names_module(text: str, path: str) -> bool:
     return False
 
 
-def _load_sites(text: str) -> list[tuple[int, int, list[str]]] | None:
+def _load_sites(text: str, path: str = "") -> list[tuple[int, int, list[str]]] | None:
     """Where Python code may load a module: (line, the `def` line of the innermost function whose body holds
     it or 0, its names) for each import and string, and with no name, each use of _LISTS_FILES (not
     `glob("*.json")` or `import_module("other")`). None: it doesn't parse."""
@@ -8137,25 +8137,31 @@ def _load_sites(text: str) -> list[tuple[int, int, list[str]]] | None:
     lists = {"__import__": "__import__"} | {  # each name one is imported as: its own
         a.asname or a.name: a.name for n in ast.walk(tree) if isinstance(n, ast.ImportFrom) and n.module != "ast"
         for a in n.names if a.name in _LISTS_FILES}
+    if any(isinstance(n, ast.ImportFrom) and n.names[0].name == "*" for n in ast.walk(tree)):
+        lists = {**{n: n for n in _LISTS_FILES}, **lists}  # (it may bind any of them)
+    trees = {"ast"} | {a.asname for n in ast.walk(tree) if isinstance(n, ast.Import) for a in n.names if a.name == "ast"}
     out, stack, skip = [], [(tree, 0)], set()
     while stack:
         node, at = stack.pop()
         if isinstance(node, ast.Import):
             out.append((node.lineno, at, [a.name for a in node.names]))
-        elif isinstance(node, ast.ImportFrom):  # (a relative one as a path is: `./fast`)
-            module = "./" * bool(node.level) + (node.module + "." if node.module else "")
-            out.append((node.lineno, at, [module.rstrip("."), *(module + a.name for a in node.names)]))
+        elif isinstance(node, ast.ImportFrom):  # (a relative one by its path from the repository's root)
+            folder = path.split("/")[:-node.level] if node.level else []
+            module = "".join(d + "/" for d in folder) + (node.module + "." if node.module else "")
+            out.append((node.lineno, at, [module.rstrip("./"), *(module + a.name for a in node.names)]))
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             out.append((node.lineno, at, [node.value]))
-            if re.search(r"\bls-files\b", node.value):
+            if id(node) not in skip and re.search(r"\bls-files\b", node.value):
                 out.append((node.lineno, at, []))
         elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
             name = getattr(node.func, "attr", None) or lists.get(getattr(node.func, "id", ""), "")
             alone = len(node.args) == 1 and not node.keywords  # (its argument written out; `fromlist` names more)
             if name in _BY_NAME and (alone or name != "__import__") or "glob" in name and re.search(r"\.(?!py)\w+$", str(node.args[0].value)):
                 skip.add(id(node.func))
+        elif isinstance(node, ast.Set):  # (a set of words is no command)
+            skip.update(map(id, node.elts))
         elif isinstance(node, ast.Attribute):  # (the `glob` of `glob.glob` is no use; `ast.walk` walks no folder)
-            skip.add(id(node) if getattr(node.value, "id", None) == "ast" else id(node.value))
+            skip.add(id(node) if getattr(node.value, "id", None) in trees else id(node.value))
         if id(node) not in skip and (getattr(node, "attr", None) in _LISTS_FILES or getattr(node, "id", None) in lists):
             out.append((node.lineno, at, []))
         body = node.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else []
