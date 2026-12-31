@@ -12,6 +12,7 @@ Each keeps every test when what reads the change can't be told. Real pytest runs
 
 from __future__ import annotations
 
+import ast
 import json
 import shutil
 import sys
@@ -738,3 +739,112 @@ def test_a_load_time_change_passed_on_reaches_every_function_that_may_read_it(se
     a change neither function names, but that reaches what they read, selects it too."""
     sel = selection_for({"pkg/alias.py": change})
     assert sel["run_all"] or "tests/test_alias.py::test_alias" in sel["tests"], sel
+
+
+KEPT = """\
+import os
+from pkg.tool import HINT
+
+
+class Box:
+    size = 1
+
+    def get(self):
+        return self.size
+
+    def put(self, value):
+        return value
+
+
+def place():
+    return os.sep + HINT
+
+
+PLACE = place()
+"""
+
+
+@pytest.mark.parametrize("old, new, readers", [
+    # an import line that gains a name: what reads the new one
+    ("import HINT", "import HINT, find", []),
+    ("from pkg.tool import HINT", "from pkg.other import HINT", ["place"]),
+    ("import os", "import posixpath as os", ["place"]),
+    # an annotation passes the name on to nothing
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool) -> Tool:\n    return 1\n", ["new"]),
+    ("import HINT\n", "import HINT, Tool\n\nALIAS = Tool\n", None),
+    # a method's header: what names the method
+    ("def get(self):", "def get(self, by=None):", ["get"]),
+    ("def get(self):", "@register\n    def get(self):", None),
+    ("def get(self):", "def __len__(self):\n        return 1\n\n    def get(self):", None),
+    ("def get(self):", "def get(self, by=SEEN.append(1)):", None),
+    ("def get(self):", "@property\n    def get(self):", ["get"]),
+    ("def get(self):", "@property\n    def get(self, by=1):\n        pass\n\n    property = 1\n\n    def got(self):", None),
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool(SEEN)):\n    return 1\n", None),
+    # what reads a function may read its annotations
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool):\n    return 1\n\n\ndef describe():\n    return str(new)\n", ["new", "describe"]),
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool):\n    return 1\n\n\nNEW = new\n", None),
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: \"list[Tool]\"):\n    return 1\n", ["new"]),
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: \"list\"):\n    return 1\n\n\nNEW = 1\n", ["new"]),
+    # a method's body, changed too, is that method's own change
+    ("        return value\n", "        return [value]\n\n\ndef new():\n    return 1\n", ["new"]),
+    # an annotation of an annotation; one whose name is gone fails
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool):\n    return 1\n\n\ndef next(t: new):\n    return 1\n\n\ndef last():\n    return str(next)\n",
+     ["new", "next", "last"]),
+    ("size = 1", "size = make()", None),
+    ("class Box:", "@register\nclass Box:", None),
+])
+def test_the_readers_of_a_load_time_change_are_those_of_what_it_changes(old, new, readers):
+    """`place()` runs once, as the module loads: a change it doesn't read must not select every test."""
+    after = KEPT.replace(old, new, 1)
+    tree, had = ast.parse(after), KEPT.split("\n")
+    spans = [test_impact.Span(n.name, n.name, "m.py", n.lineno, n.end_lineno, None, None) for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    lines = {k for k, line in enumerate(after.split("\n"), 1) if line not in had}
+    seen = {s.name for s in test_impact._readers_of_change(tree, KEPT, lines, spans)}
+    assert seen == (set(readers) if readers is not None else {s.name for s in spans})
+
+
+@pytest.mark.parametrize("before, old, new", [
+    # the last of two imports of a name is the one that counts
+    (KEPT.replace("import os\n", "import posixpath as os\nimport ntpath as os\n"),
+     "import posixpath as os\nimport ntpath as os\n", "import ntpath as os\nimport posixpath as os\n"),
+    # a base may read the methods as the class is made, and so may a `dataclass` of the project's
+    (KEPT.replace("class Box:", "class Box(Base):"), "def get(self):", "def get(self, by=None):"),
+    ("from pkg.names import *\n" + KEPT, "def get(self):", "def get(self, by=None):"),
+    (KEPT + "\n\ndef visit(box, kind):\n    return getattr(box, 'visit_' + kind)()\n", "def get(self):", "def get(self, by=None):"),
+    # an import further down: what runs between two of a name reads the first
+    (KEPT.replace("class Box:", "X = 1\nimport posixpath as os\nY = 2\nclass Box:"), "X = 1\nimport posixpath as os\nY = 2\n", "import posixpath as os\nX = 1\nY = 2\n"),
+    (KEPT + "\n\ndef visit(box, kind):\n    return builtins.getattr(box, 'visit_' + kind)()\n", "def get(self):", "def get(self, by=None):"),
+    (KEPT + "\n\nREG = register(Box)\n", "def get(self):", "def get(self, by=None):"),
+    (KEPT.replace("import HINT", "import HINT, Tool").replace("value)", "value: Tool)"), "import HINT, Tool", "import HINT"),
+    # what a class binds to a method's name, before it or after
+    (KEPT.replace("class Box:", "class Box:\n    put = 1\n") + "\n\ndef use(box):\n    return place(box.put)\n", "    put = 1\n\n    size = 1\n\n    def get(self):\n        return self.size\n",
+     "    size = 1\n    put = 1\n\n    def get(self):\n        return self.size\n\n"),
+    # a star import may bind the name
+    (KEPT.replace("import os\n", "from ntpath import sep as HINT\nfrom a import *\n").replace("from pkg.tool import HINT\n", ""), "from ntpath import sep as HINT\nfrom a import *\n",
+     "from a import *\nfrom ntpath import sep as HINT\n"),
+    ("def property(f):\n    return f\n\n\n" + KEPT.replace("    def get(", "    @property\n    def get("), "return self.size\n", "return self.size + 1\n"),
+    # a decorator may read a method's body
+    (KEPT.replace("    def get(", "    @register\n    def get("), "return self.size\n", "return self.size + 1\n"),
+    # the class's decorator may read the annotation
+    (KEPT.replace("class Box:", "@register\nclass Box:").replace("value)", "value: HINT)"), "import HINT", "import HINT_2 as HINT"),
+    ("from pkg.tool import dataclass\n" + KEPT.replace("class Box:", "@dataclass\nclass Box:"), "def get(self):", "def get(self, by=None):"),
+])
+def test_a_load_time_change_that_may_reach_further_keeps_its_readers(before, old, new):
+    after = before.replace(old, new, 1)
+    tree, had = ast.parse(after), before.split("\n")
+    spans = [test_impact.Span(n.name, n.name, "m.py", n.lineno, n.end_lineno, None, None) for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    lines = {k for k, (a, b) in enumerate(zip(after.split("\n"), had, strict=True), 1) if a != b}
+    assert "place" in {s.name for s in test_impact._readers_of_change(tree, before, lines, spans)}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="type parameters are Python 3.12's")
+@pytest.mark.parametrize("old, new, readers", [
+    ("def get(", "def get[T: int](", {"get"}),
+    ("class Box:", "class Box[T: int]:", {"get", "put", "place"}),
+])
+def test_a_type_parameter_is_part_of_the_header(old, new, readers):
+    after = KEPT.replace(old, new)
+    tree, had = ast.parse(after), KEPT.split("\n")
+    spans = [test_impact.Span(n.name, n.name, "m.py", n.lineno, n.end_lineno, None, None) for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    lines = {k for k, line in enumerate(after.split("\n"), 1) if line not in had}
+    assert {s.name for s in test_impact._readers_of_change(tree, KEPT, lines, spans)} == readers

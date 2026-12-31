@@ -207,6 +207,7 @@ def test_a_file_moved_with_edits_runs_them_too(select):
     ("def a():\n    from os import listdir as load\n    load('src')\ndef b():\n    from importlib import import_module as load\n    load('x')", [3, 6]),
     ("def a():\n    import ast as lib\n    lib.walk(t)\ndef b():\n    import os as lib\n    lib.walk(p)", [3, 6]),
     ("from ast import *\nwalk(t)", []), ("import importlib\nimportlib.import_module(name='x')\nimportlib.import_module(name=n)", [3]),
+    ("import importlib\nimportlib.import_module(package='p', name='.' + n)\nimportlib.import_module(package='p', name='.x')\nimportlib.import_module(package='p', **k)", [2, 4]),
 ])
 def test_what_loads_or_lists_files_by_a_computed_name(text, sites):
     assert sorted(lines[0] for lines, _, names in test_impact._load_sites(text) if not names) == sites
