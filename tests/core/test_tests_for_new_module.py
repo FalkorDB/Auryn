@@ -111,6 +111,19 @@ def test_changed_code_importing_it_runs_its_own_tests(select, imports):
     assert not sel["run_all"] and set(sel["tests"]) == {USE}
 
 
+def test_changing_where_a_name_is_imported_from_runs_its_own_tests(select):
+    use = "from pkg.{} import (\n    one,\n)\n\n\ndef use():\n    return one()\n"
+    sel = select({NEW: "def one():\n    return 1\n", "src/pkg/user.py": use.format("kit.extra")}, {"src/pkg/user.py": use.format("kit.first")})
+    assert not sel["run_all"] and set(sel["tests"]) == {USE}
+
+
+def test_the_order_of_new_files_decides_nothing(select):
+    more = {"src/pkg/old.py": "import importlib.util\n\n\ndef load():\n    return importlib.util.find_spec('pkg.kit.ex' 'tra') is None\n"}
+    sel = select({NEW: EXTRA, "src/pkg/kit/alpha.py": EXTRA, "tests/test_new.py": IMPORTS["from-module"],
+                  "tests/test_new2.py": IMPORTS["from-module"].replace("extra", "alpha")}, more)
+    assert not sel["run_all"] and OLD in sel["tests"]
+
+
 def test_a_test_listing_the_source_runs_and_the_others_of_its_file_do_not(select):
     listing = ("from pathlib import Path\n\n\ndef test_old():\n    assert list(Path('src').glob('**/*.py'))\n\n\n"
                "def test_json():\n    assert not list(Path('src').glob('**/*.json'))\n")
@@ -173,6 +186,7 @@ def test_a_file_moved_with_edits_runs_them_too(select):
 @pytest.mark.parametrize("text, sites", [
     ("import glob\nglob.glob('*.json')\nglob.glob(p)", [3]), ("import ast\nast.walk(t)\nos.walk(t)", [3]),
     ("import_module('x')\n__import__(n)", [2]), ("from importlib import import_module\nmap(import_module, names)", [2]),
+    ("pkgutil.resolve_name(n)\nos.fwalk(p)\npkgutil.resolve_name('x')", [1, 2]), ("X = {importlib.import_module, 'glob'}", [1]),
     ("import ast\nPath('src').rglob('*.py')\nimportlib.util.find_spec(n)\nast.walk(t)", [2, 3]),
     ("import ast as syntax\nsyntax.walk(t)", []), ("from glob import *\nglob(p)", [2]), ("X = {'glob', 'ls-files'}", []),
     ("from ast import walk as w\nw(t)", []), ("from importlib import import_module as load\nload('x')\nload(n)", [3]),
@@ -181,7 +195,7 @@ def test_a_file_moved_with_edits_runs_them_too(select):
     ("def walk(t):\n    walk(t)\nx = ['ls-files']", [3]), ("Path('a').rglob('*')\nPath('a').glob('*.p*')", [1, 2]),
 ])
 def test_what_loads_or_lists_files_by_a_computed_name(text, sites):
-    assert sorted(ln for ln, _, names in test_impact._load_sites(text) if not names) == sites
+    assert sorted(lines[0] for lines, _, names in test_impact._load_sites(text) if not names) == sites
 
 
 @pytest.mark.parametrize("text, named", [

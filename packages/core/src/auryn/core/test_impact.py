@@ -6202,7 +6202,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         decl_resolved.add(path)
         return leftover
 
-    scanned: set[str] = set()  # the files select_loaders read for what loads by a computed name: once each
+    # what select_loaders read of each file that may load modules by a computed name, looked at once for those
+    load_sites: dict[str, list[tuple[tuple[int, ...], int, list[str]]] | None] = {}
 
     def select_loaders(path: str) -> bool:
         """For a Python file new in the change, the tests that ran unchanged code which may load it (changed
@@ -6222,16 +6223,18 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             config = _CONFIG_FILE.search(f) and not _CI_CONFIG.search(f)
             if f == path or not (config and f not in changed or f.endswith(".py")):  # (a changed one: its own rules)
                 continue
-            text, again = raw_text(f), f in scanned
-            scanned.add(f)
-            if text is not None and not (stem in text and word.search(text)) and (
-                    config or again or not _LISTS_WORD.search(text)):
+            text, again = raw_text(f), f in load_sites
+            if text is not None and not (stem in text and word.search(text)) and not again and (
+                    config or not _LISTS_WORD.search(text)):
                 continue
-            found = None if text is None or config else _load_sites(text, f)
-            unread, sites = found is None, [x for x in found or () if not x[2] or any(map(word.search, x[2]))]
+            if not again:
+                load_sites[f] = None if text is None or config else _load_sites(text, f)
+            found = load_sites[f]
+            unread, sites = found is None, [x for x in found or () if not (x[2] or again) or any(map(word.search, x[2]))]
             named = named or any(runs_site(f, at) for at in {at for _, at, names in sites if any(
                 _names_module(n, path) for n in names)})
-            defs = {at for ln, at, _ in sites if not any(r[0] <= ln <= r[1] for r in changed.get(f, ()) if isinstance(r, tuple))}
+            defs = {at for lines, at, _ in sites if not any(
+                r[0] <= ln <= r[1] for ln in lines for r in changed.get(f, ()) if isinstance(r, tuple))}
             if not (defs or unread) or untested(f):
                 continue
             own = [s for s in spans.get(f, ()) if s.lo in defs]
@@ -8107,9 +8110,9 @@ _LOADED_UNMEASURED = {"conftest.py", "sitecustomize.py", "usercustomize.py", "se
 _BUILD_SCRIPTS = _LOADED_UNMEASURED | {"hatch_build.py", "build.py", "fabfile.py", "tasks.py", "dodo.py", "pavement.py"}
 
 
-_BY_NAME = {"import_module", "__import__", "find_spec", "run_module", "run_path"}
+_BY_NAME = {"import_module", "__import__", "find_spec", "run_module", "run_path", "resolve_name"}
 _LISTS_FILES = _BY_NAME | {"iter_modules", "walk_packages", "spec_from_file_location", "SourceFileLoader", "autodiscover",
-                           "autodiscover_tasks", "glob", "iglob", "rglob", "listdir", "scandir", "iterdir", "walk", "ls-files"}
+                           "autodiscover_tasks", "glob", "iglob", "rglob", "listdir", "scandir", "iterdir", "walk", "fwalk", "ls-files"}
 _LISTS_WORD = re.compile(rf"\b({'|'.join(sorted(_LISTS_FILES))})\b")
 _CONFIG_FILE = re.compile(r"\.(toml|cfg|ini|ya?ml|json|pyx|pxd|pxi)$")
 
@@ -8125,8 +8128,8 @@ def _names_module(text: str, path: str) -> bool:
     return False
 
 
-def _load_sites(text: str, path: str = "") -> list[tuple[int, int, list[str]]] | None:
-    """Where Python code may load a module: (line, the `def` line of the innermost function whose body holds
+def _load_sites(text: str, path: str = "") -> list[tuple[tuple[int, ...], int, list[str]]] | None:
+    """Where Python code may load a module: (its lines, the `def` line of the innermost function whose body holds
     it or 0, its names) for each import and string, and with no name, each use of _LISTS_FILES (not
     `glob("*.json")` or `import_module("other")`). None: it doesn't parse."""
     import ast
@@ -8144,26 +8147,26 @@ def _load_sites(text: str, path: str = "") -> list[tuple[int, int, list[str]]] |
     while stack:
         node, at = stack.pop()
         if isinstance(node, ast.Import):
-            out += [(a.lineno, at, [a.name]) for a in node.names]
+            out += [((node.lineno, a.lineno), at, [a.name]) for a in node.names]
         elif isinstance(node, ast.ImportFrom):  # (a relative one by its path from the repository's root)
             folder = path.split("/")[:-node.level] if node.level else []
             module = "".join(d + "/" for d in folder) + (node.module + "." if node.module else "")
-            out += [(a.lineno, at, [module.rstrip("./"), module + a.name]) for a in node.names]
+            out += [((node.lineno, a.lineno), at, [module.rstrip("./"), module + a.name]) for a in node.names]
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
-            out.append((node.lineno, at, [node.value]))
+            out.append(((node.lineno,), at, [node.value]))
             if id(node) not in skip and re.search(r"\bls-files\b", node.value):
-                out.append((node.lineno, at, []))
+                out.append(((node.lineno,), at, []))
         elif isinstance(node, ast.Call) and node.args and isinstance(node.args[0], ast.Constant):
             name = getattr(node.func, "attr", None) or lists.get(getattr(node.func, "id", ""), "")
             alone = len(node.args) == 1 and not node.keywords  # (its argument written out; `fromlist` names more)
             if name in _BY_NAME and (alone or name != "__import__") or "glob" in name and re.search(r"\.(?!py)\w+$", str(node.args[0].value)):
                 skip.add(id(node.func))
         elif isinstance(node, ast.Set):  # (a set of words is no command)
-            skip.update(map(id, node.elts))
+            skip.update(id(e) for e in node.elts if isinstance(e, ast.Constant))
         elif isinstance(node, ast.Attribute):  # (the `glob` of `glob.glob` is no use; `ast.walk` walks no folder)
             skip.add(id(node) if getattr(node.value, "id", None) in trees else id(node.value))
         if id(node) not in skip and (getattr(node, "attr", None) in _LISTS_FILES or getattr(node, "id", None) in lists):
-            out.append((node.lineno, at, []))
+            out.append(((node.lineno,), at, []))
         body = node.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) else []
         stack += [(c, node.lineno if c in body else at) for c in ast.iter_child_nodes(node)
                   if not (isinstance(c, ast.Expr) and isinstance(c.value, ast.Constant))]
