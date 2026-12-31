@@ -28,6 +28,7 @@ import logging
 import os
 import subprocess
 import threading
+import weakref
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
@@ -174,6 +175,83 @@ def local_repo_root(repo_uri: str) -> Path | None:
     return Path(os.path.realpath(repo.working_tree_dir or repo.git_dir))
 
 
+_HEX_OID_CHARS = frozenset("0123456789abcdefABCDEF")
+
+
+def _close_cat_file_process(proc: subprocess.Popen[bytes]) -> None:
+    for stream in (proc.stdin, proc.stdout):
+        if stream is not None:
+            try:
+                stream.close()
+            except OSError:
+                pass
+    if proc.poll() is None:
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.terminate()
+            try:
+                proc.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait()
+
+
+class _CatFileReader:
+    """Persistent `git cat-file --batch` reader supporting both SHA-1 and SHA-256 object IDs."""
+
+    def __init__(self, repo_path: Path) -> None:
+        self._proc = subprocess.Popen(
+            ["git", "-C", str(repo_path), "cat-file", "--batch"],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            env=clean_git_env(),
+        )
+        self._finalizer = weakref.finalize(self, _close_cat_file_process, self._proc)
+
+    def read(self, sha: str, max_bytes: int | None = None) -> bytes:
+        if not sha or any(ch not in _HEX_OID_CHARS for ch in sha):
+            raise ValueError(f"Invalid git object id: {sha!r}")
+        if self._proc.stdin is None or self._proc.stdout is None:
+            raise RuntimeError("cat-file reader pipes are unavailable")
+        self._proc.stdin.write(f"{sha}\n".encode("ascii"))
+        self._proc.stdin.flush()
+        header = self._proc.stdout.readline()
+        if not header or header.endswith(b" missing\n"):
+            raise KeyError(sha)
+        parts = header.decode("ascii").split(" ", 2)
+        if len(parts) != 3:
+            raise ValueError(f"Failed to parse cat-file header: {header!r}")
+        size = int(parts[2])
+        if max_bytes is not None and size > max_bytes:
+            data = self._read_exact(max_bytes)
+            remaining = size - max_bytes
+            while remaining > 0:
+                chunk = self._proc.stdout.read(min(remaining, 65536))
+                if not chunk:
+                    raise EOFError(f"Unexpected EOF reading git object {sha}")
+                remaining -= len(chunk)
+        else:
+            data = self._read_exact(size)
+        self._read_exact(1)  # trailing LF emitted by cat-file --batch
+        return data
+
+    def _read_exact(self, count: int) -> bytes:
+        assert self._proc.stdout is not None
+        chunks: list[bytes] = []
+        remaining = count
+        while remaining > 0:
+            chunk = self._proc.stdout.read(remaining)
+            if not chunk:
+                raise EOFError("Unexpected EOF from git cat-file --batch")
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        return b"".join(chunks)
+
+    def close(self) -> None:
+        self._finalizer()
+
+
 class GitRepoCache:
     """Reads a repository's commits: a local repository in place, from its own object store (a CI
     checkout, a developer's clone -- no copy to keep in step); anything else through a bare local
@@ -236,14 +314,32 @@ class GitRepoCache:
         ValueError (not GitPython's own BadName) for an unresolvable ref, so
         callers (the CLI, the viewer) don't need to know GitPython's exception
         types to handle "the user typed a ref that doesn't exist" gracefully."""
-        repo = git.Repo(str(self._path))
         # a local repository: what is checked out -- also a detached HEAD (a CI checkout), which has
         # no default branch to name
         target = ref or ("HEAD" if self._local else self.default_ref())
         try:
-            return repo.commit(target).hexsha
-        except git.BadName as e:
+            refuse_option_like(target)
+        except git.GitCommandError as e:
             raise UnknownRefError(f"{target!r} does not match any branch, tag, or commit in this repository") from e
+        run = subprocess.run(
+            ["git", "-C", str(self._path), "rev-parse", "--verify", "--quiet", f"{target}^{{commit}}"],
+            env=clean_git_env(),
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            check=False,
+        )
+        sha = run.stdout.strip()
+        stderr = run.stderr.strip()
+        if (run.returncode == 0 and not sha) or (
+            run.returncode == 1 and (not stderr or "expected commit type" in stderr)
+        ):
+            raise UnknownRefError(f"{target!r} does not match any branch, tag, or commit in this repository")
+        if run.returncode != 0:
+            detail = stderr or f"exit status {run.returncode}"
+            raise RuntimeError(f"git rev-parse failed for {target!r}: {detail}")
+        return sha
 
     def list_refs(self) -> dict:
         """Every branch and tag currently on the remote, plus which branch is the
@@ -251,16 +347,65 @@ class GitRepoCache:
         actually on the remote right now (e.g. a branch pushed five minutes ago),
         not just whatever this cache last had. Each list is newest-commit-first."""
         self.fetch()
-        repo = git.Repo(str(self._path))
 
-        def by_recency(names: list[str]) -> list[str]:
-            return sorted(names, key=lambda name: repo.commit(name).committed_date, reverse=True)
+        def by_recency(ref_prefix: str) -> list[str]:
+            cmd = [
+                "git", "-C", str(self._path), "for-each-ref",
+                "--format=%(refname)\t%(*committerdate:unix)\t%(committerdate:unix)",
+                ref_prefix,
+            ]
+            run = subprocess.run(cmd, env=clean_git_env(), capture_output=True, check=False)
+            if run.returncode != 0:
+                raise git.GitCommandError(cmd, run.returncode, run.stderr.decode("utf-8", "replace"), "")
+            strip = f"{ref_prefix}/"
+            rows: list[tuple[str, str]] = []
+            for line in run.stdout.split(b"\n"):  # (only LF: a name may hold U+2028, never LF or TAB)
+                if not line:
+                    continue
+                # a name that isn't UTF-8 kept as its bytes (surrogateescape), so resolve_ref finds it
+                refname, peeled, direct = line.decode("utf-8", "surrogateescape").split("\t", 2)
+                # An annotated tag has no committer date of its own: its commit's (`*`, one level
+                # peeled). A tag of a tag peels further only in `git log` (older git stops `*` at one level).
+                rows.append((refname, peeled or direct))
+            late = self._commit_times([r for r, stamp in rows if not stamp])
+            items = [(int(stamp or late.get(r) or "0"), r.removeprefix(strip)) for r, stamp in rows]
+            items.sort(key=lambda item: item[0], reverse=True)
+            return [name for _stamp, name in items]
 
         return {
-            "branches": by_recency([h.name for h in repo.heads]),
-            "tags": by_recency([t.name for t in repo.tags]),
+            "branches": by_recency("refs/heads"),
+            "tags": by_recency("refs/tags"),
             "default_branch": self.default_ref(),
         }
+
+    def _commit_times(self, refnames: list[str]) -> dict[str, str]:
+        """{refname: committer time} of the commit each full `refs/...` name leads to, through any
+        number of tags -- one `git cat-file` for them all; a name leading to no commit (a tag of a
+        tree) is left out."""
+        if not refnames:
+            return {}
+        run = subprocess.run(["git", "-C", str(self._path), "cat-file", "--batch"], env=clean_git_env(),
+                             input=b"".join(f"{r}^{{commit}}\n".encode("utf-8", "surrogateescape") for r in refnames),
+                             capture_output=True, check=False)
+        out, data, at = {}, run.stdout, 0
+        for r in refnames:  # one answer each, in order: "<oid> commit <size>\n<body>\n", or "<name> missing\n"
+            end = data.find(b"\n", at)
+            if end < 0:
+                break
+            header = data[at:end].split(b" ")
+            at = end + 1
+            if len(header) != 3 or not header[2].isdigit():
+                continue
+            body = data[at:at + int(header[2])]
+            at += int(header[2]) + 1
+            for line in body.split(b"\n"):
+                if not line:  # the headers end
+                    break
+                if line.startswith(b"committer "):
+                    parts = line.rsplit(b" ", 2)
+                    if len(parts) == 3 and parts[1].isdigit():
+                        out[r] = parts[1].decode()
+        return out
 
     def _all_files(self, sha: str) -> list[tuple[str, str]]:
         """Every allowed (path, blob_sha) at `sha`, computed by ONE tree traversal and cached.
@@ -279,28 +424,45 @@ class GitRepoCache:
         cached = self._blob_cache.get(sha)
         if cached is not None:
             return cached
-        repo = git.Repo(str(self._path))
-        commit = repo.commit(sha)
+        refuse_option_like(sha)
+        cmd = ["git", "-C", str(self._path), "ls-tree", "-r", "-z", sha]
+        run = subprocess.run(cmd, env=clean_git_env(), capture_output=True, check=False)
+        if run.returncode != 0:
+            raise git.GitCommandError(cmd, run.returncode, run.stderr.decode("utf-8", "replace"), "")
         detect_generated = generated.detection_enabled()
         files: list[tuple[str, str]] = []
         skipped: list[tuple[str, str]] = []
         unstorable: list[str] = []
-        for item in commit.tree.traverse():
-            if item.type != "blob":
+        reader = self._reader() if detect_generated else None
+        for entry in run.stdout.split(b"\0"):
+            if not entry:
                 continue
-            if not self._filter.allows(item.path):  # user include/exclude (dirs + suffixes)
+            meta, sep, raw_path = entry.partition(b"\t")
+            if not sep:
                 continue
-            if not is_storable_path(item.path):  # a non-UTF-8 name (GitPython: surrogateescape)
-                unstorable.append(item.path)
+            parts = meta.decode("ascii").split(" ", 2)
+            if len(parts) != 3 or parts[1] != "blob":
                 continue
-            if detect_generated:
+            obj_sha = parts[2]
+            path = raw_path.decode("utf-8", "surrogateescape")
+            if not self._filter.allows(path):  # user include/exclude (dirs + suffixes)
+                continue
+            if not is_storable_path(path):  # a non-UTF-8 name (surrogateescape)
+                unstorable.append(path)
+                continue
+            if reader is not None:
                 # Read only the head -- a generator banner is at the top -- so this stays cheap.
-                head = item.data_stream.read(generated.HEAD_BYTES)
-                reason = generated.is_generated(item.path, head)
+                try:
+                    head = reader.read(obj_sha, generated.HEAD_BYTES)
+                except KeyError as e:  # a broken object store: an error the CLI reports, not a traceback
+                    raise RuntimeError(f"git object {obj_sha} of {path!r} is missing from {self._path}") from e
+                except EOFError as e:
+                    raise RuntimeError(f"git object {obj_sha} of {path!r} is incomplete in {self._path}") from e
+                reason = generated.is_generated(path, head)
                 if reason:
-                    skipped.append((item.path, reason))
+                    skipped.append((path, reason))
                     continue
-            files.append((item.path, item.hexsha))
+            files.append((path, obj_sha))
         if skipped:
             log_skipped_generated(sorted(skipped))
         log_skipped_unstorable(sorted(unstorable))
@@ -333,20 +495,22 @@ class GitRepoCache:
         ]
 
     def read_blob(self, blob_sha: str) -> bytes:
-        return self._reader().odb.stream(bytes.fromhex(blob_sha)).read()
+        return self._reader().read(blob_sha)
 
     def __getstate__(self) -> dict:  # a worker process gets the paths, not this process's readers
         return {k: v for k, v in self.__dict__.items() if k != "_readers"}
 
-    def _reader(self) -> git.Repo:
-        """This thread's Repo, kept for the object reads. A new Repo per read starts a new
-        `git cat-file` process each time (~16 ms: 19.7 s of a 28 s Prometheus sync); one Repo per
-        thread, because its persistent cat-file process isn't safe to share."""
+    def _reader(self) -> _CatFileReader:
+        """This thread's cat-file reader, kept for object reads. A new subprocess per read adds
+        ~16 ms each (19.7 s of a 28 s Prometheus sync); one reader per thread, because its
+        persistent `git cat-file --batch` pipe isn't safe to share."""
         local = self.__dict__.setdefault("_readers", threading.local())
-        repo = getattr(local, "repo", None)
-        if repo is None:
-            repo = local.repo = git.Repo(str(self._path))
-        return repo
+        reader = getattr(local, "reader", None)
+        if reader is None or reader._proc.poll() is not None:
+            if reader is not None:
+                reader.close()
+            reader = local.reader = _CatFileReader(self._path)
+        return reader
 
     def diff_changed_files(self, old_sha: str, new_sha: str, suffix: str) -> dict:
         """What changed between two commits, restricted to `suffix` files, as
