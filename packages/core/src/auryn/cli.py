@@ -2213,7 +2213,7 @@ def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, 
                                       unmeasured=res.unmeasured, measured=res.measured,
                                       unrecorded=res.unrecorded, skipped_cases=res.skipped_cases,
                                       untested_files=test_collect.untested_everywhere(res) if complete else None,
-                                      ran_files=res.ran_files)
+                                      ran_files=res.ran_files, per_object=res.per_object)
     # every runner's whole list: the test classes the graph knows that none of them lists are never
     # recorded -- `tests-for` selects them on every change, and the recording says so (#1334)
     if unmark:

@@ -81,6 +81,7 @@ from auryn.core.coverage_graph import (  # noqa: F401
     restore_coverage,
     snapshot_coverage,
     failing_ids,
+    process_cached,
     test_seconds,
 )
 from auryn.core.impact import symbols_in_ranges
@@ -923,7 +924,8 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
                     unmeasured: Iterable[str] = (), measured: Iterable[str] = (),
                     unrecorded: Iterable[str] | None = None, skipped_cases: Iterable[str] = (),
                     keep_cases: bool = True, untested_files: Iterable[str] | None = None,
-                    ran_files: Iterable[str] = ()) -> IngestReport:
+                    ran_files: Iterable[str] = (),
+                    per_object: dict[tuple[str, int], set[tuple[str, int]] | None] | None = None) -> IngestReport:
     """Record per-test coverage: {runner_id: {repo-relative path: executed lines}}. Each test node
     gets `is_test` and its runner ids, and its COVERS edges are replaced by what this coverage
     shows -- unless the node also stands for runner ids absent here (an inherited test method
@@ -972,8 +974,19 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
     ran): kept as is.
 
     `ran_files`: files the recording saw a line of run, raw (a child's function header too): taken off
-    the untested ones, as is every file this coverage has a line of."""
+    the untested ones, as is every file this coverage has a line of.
+
+    `per_object` (`object_cache.read`): the functions seen to keep their result on the object they are
+    read from. Those of which no object outlived its test are marked `_per_object`: their coverage is
+    trusted, though they are `memoized` (`process_cached`). None: the recording doesn't tell, and no
+    function keeps the mark. A part of the suite only takes marks away: the tests it left out may
+    share an object."""
     spans = callable_spans(graph, project)
+    # taken off before the coverage changes, put back after: a recording cut short leaves none wrongly
+    trusted = {i for (i,) in graph.ro_query("MATCH (n:Entity) WHERE n._per_object = true RETURN n.id").result_set
+               if in_project(i, project)}
+    for chunk in _chunks(sorted(trusted)):
+        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) REMOVE n._per_object", {"ids": chunk})
     modules = module_nodes(graph, project)
     # code run at import (pytest collects every test module first): which test depends on it
     # coverage can't tell. A function there runs every test when it changes; so does a file's own
@@ -1254,6 +1267,7 @@ def ingest_coverage(graph, coverage: dict[str, dict[str, Iterable[int]]],
         flush("cases", _ADD_CASE_COVERS, True)
         for chunk in _chunks(marks):  # last: a recording cut short leaves edges without it, never with it wrongly
             writer.put(SET_INNER, {"pairs": chunk})
+    _mark_per_object(graph, spans, per_object, None if complete else trusted, covered)
     cleared = [n for n, rids in ran_only.items() if n in was_skipped and not still_skipped(n, rids)]
     for chunk in _chunks(cleared):
         _write(graph, "UNWIND $ids AS id MATCH (t:Entity {id: id}) SET t.last_skipped = false", {"ids": chunk})
@@ -1401,6 +1415,35 @@ def mark_tests(graph, runner_ids: Iterable[str], source_root: str | None = None,
 
 
 # -- surviving a resync ------------------------------------------------------------------------
+def _mark_per_object(graph, spans: dict[str, list[Span]], seen: dict[tuple[str, int], set[tuple[str, int]] | None] | None,
+                     had: set[str] | None, covered: set[str]) -> None:
+    """Mark `_per_object` (see `ingest_coverage`): the memoized functions `seen` on no shared object.
+    `had`: those marked before a run of part of the suite (None: a whole run); each stays unless
+    this run covered it and saw otherwise."""
+    if seen is None:
+        return
+    owners = _Owners(spans)
+    under: dict[str, set[str]] = defaultdict(set)
+    shared: set[str] = set()  # or read by a test the coverage doesn't name
+    for (path, line), places in seen.items():
+        for f in owners.ids(path, [line]) if line else {s.id for s in spans.get(path, ())}:  # (0: the whole file)
+            if places is None:
+                shared.add(f)
+            else:
+                under[f] |= {c for p, ln in places for c in owners.ids(p, [ln])}
+    own = set(under) - shared
+    if had is not None:
+        own = (own & had) | (had - covered - shared)
+    cached = {i for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n.memoized = true RETURN n.id",
+                                  sorted(own.union(*under.values())))}
+    own &= cached
+    # read under a function whose own result is kept for the process: what that made of it is too
+    while kept := {f for f in own if (under[f] - {f}) & (cached - own)}:
+        own -= kept
+    for chunk in _chunks(sorted(own)):
+        _write(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) SET n._per_object = true", {"ids": chunk})
+
+
 def mark_order_dependent(graph, first: dict[str, dict[str, Iterable[int]]],
                          second: dict[str, dict[str, Iterable[int]]], project: str | None = None) -> dict[str, list[str]]:
     """Flag the functions whose coverage depends on the order the tests ran in, from two runs of the
@@ -1655,7 +1698,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
                      listed: Iterable[str] | None = None,
                      promoted: dict[str, set[int]] | None = None,
                      compiled: dict[str, dict[str, set[int]]] | None = None,
-                     untested: set[str] | None = None, ran: set[str] | None = None) -> dict[str, dict[str, set[int]]]:
+                     untested: set[str] | None = None, ran: set[str] | None = None,
+                     in_children: dict[str, set[int]] | None = None) -> dict[str, dict[str, set[int]]]:
     """`coverage json --show-contexts` from a `pytest --cov --cov-context=test` run, or the same
     read by Auryn's reader (`coverage_reader`: contexts grouped by the lines they ran, in a file).
     Context `path::name|phase` -> runner id `path::name` (setup and teardown count as the test's own
@@ -1698,7 +1742,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     none a test compiled from source. Only from Auryn's reader reading every context: `coverage json`,
     or a `[report] contexts` setting, may leave out a context that ran the file. `ran`, when given,
     gets the repository files with a line run in the report, before any is left out as a function's
-    header: what takes a file off the untested ones (`ingest_coverage`'s `ran_files`)."""
+    header: what takes a file off the untested ones (`ingest_coverage`'s `ran_files`). `in_children`, when
+    given, gets the lines any child process ran, by file."""
     root = os.path.realpath(repo_root) + os.sep
 
     def files(report, seen: set[str] | None = None, hit: set[str] | None = None):
@@ -1739,6 +1784,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
     for rel, groups in itertools.chain(files(path, untested, ran), compiled_groups()):
         for lines, ctxs in groups:
             for ctx in ctxs:
+                if in_children is not None and ctx.endswith((_CHILD_IMPORT, _CHILD_RUN)):
+                    in_children.setdefault(rel, set()).update(lines)
                 if ctx.endswith(_CHILD_IMPORT):
                     child_imports[ctx[:-len(_CHILD_IMPORT)]][rel].update(lines)
                     continue
@@ -1764,6 +1811,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
             headers[key] = (_python_header_lines(_read(repo_root, rel), keep_lambdas)
                             if rel.endswith(".py") else set())
         return headers[key]
+    for rel in in_children or ():
+        in_children[rel] -= header_lines(rel, keep_lambdas=True)
     owners: dict[tuple[str, int], set[str] | None] = {}  # None: every test's
     if imports:
         first_imports = first_imports or {}
@@ -7273,7 +7322,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 for tids, _kept, _only in covering:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function")
                 # what a function of it caches may be read by tests its coverage doesn't name
-                for (fid,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n.memoized = true "
+                for (fid,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
+                                           f"WHERE {process_cached('n')} "
                                            "RETURN n.id", [x.id for x in file_spans or ()]):
                     select_memo(fid, f"{path}:{outside[0][0]} outside any function, beside {span_of()[fid].name}, "
                                      "which caches its result")
@@ -7754,15 +7804,15 @@ _MEMO_DEPTH = 4  # CALLS hops searched up from a changed function for the memoiz
 
 def _memo_anchors(graph, ids: list[str]) -> dict[str, set[str]]:
     """The memoized functions (a node marked `memoized`, see the Python ingestor's
-    `file_parser._mark_memoized`) each of `ids` may compute for: itself when memoized, and every one
-    calling it within _MEMO_DEPTH calls, on any path -- another caller, a test's included, doesn't
+    `file_parser._mark_memoized`, and not `_per_object`: process_cached) each of `ids` may compute
+    for: itself when memoized, and every one calling it within _MEMO_DEPTH calls, on any path -- another caller, a test's included, doesn't
     stop a cache from keeping what it computed. A cache keeps that for the rest of the process, so
     its coverage, and that of what runs under it, names only the first test to run it. Walked down
     from the memoized functions (few) rather than up from `ids` (a diff's, maybe thousands); below
     another memoized function, that one stands for them (its callers: _memo_reach)."""
     if not ids:
         return {}
-    memo = [i for (i,) in graph.ro_query("MATCH (n:Entity) WHERE n.memoized = true RETURN n.id").result_set]
+    memo = [i for (i,) in graph.ro_query(f"MATCH (n:Entity) WHERE {process_cached('n')} RETURN n.id").result_set]
     if not memo:
         return {}
     under: dict[str, set[str]] = defaultdict(set)  # function -> the memoized functions above it
@@ -7770,7 +7820,7 @@ def _memo_anchors(graph, ids: list[str]) -> dict[str, set[str]]:
     for _ in range(_MEMO_DEPTH):
         nxt: dict[str, set[str]] = defaultdict(set)
         for f, c, cached in _rows(graph, "UNWIND $ids AS id MATCH (f:Entity {id: id})-[:CALLS]->(c:Entity) "
-                                         "RETURN f.id, c.id, c.memoized = true", sorted(frontier)):
+                                         f"RETURN f.id, c.id, {process_cached('c')}", sorted(frontier)):
             if cached:
                 continue
             new = frontier[f] - under[c]
@@ -7804,7 +7854,7 @@ def _memo_reach(graph, anchors: list[str]) -> dict[str, tuple[list, list[str]]]:
                 break
             callers: dict[str, list] = defaultdict(list)
             for f, c, memo, test, tids in _rows(graph, "UNWIND $ids AS id MATCH (c:Entity)-[:CALLS]->(f:Entity {id: id}) "
-                                                       "RETURN f.id, c.id, c.memoized = true, c.is_test = true, c.test_ids",
+                                                       f"RETURN f.id, c.id, {process_cached('c')}, c.is_test = true, c.test_ids",
                                                 level):
                 callers[f].append((c, bool(memo), bool(test), tids))
             up = []
