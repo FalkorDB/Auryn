@@ -1,0 +1,247 @@
+"""Which functions keep their result on the object they are read from, and whether each such object was
+only ever one test's. A pytest plugin (`-p auryn_objects`, a copy of this file: standard library only,
+beside pytest itself), and the reader of what it writes.
+
+A cache makes a function run once: its coverage names the first test to call it, not the later ones that
+read the kept value, so test impact selects every test that may reach it. A cache on the *object*
+(`functools.cached_property`, and other libraries' like it) is different when each test makes its own
+object: every test that reads the value also computes it, and the coverage names them all. When the
+object outlives the test (at module level, in a wider fixture, held by another cache) the coverage is
+as incomplete as any cache's. The source can't tell which it is, so the recording watches.
+
+Watched: the `__get__`, written in Python, of a descriptor that wraps one function and returns what the
+instance then holds under that function's name. A descriptor that is a property (it takes writes too) is
+asked on every read: a value read again in a later test than its first makes the function *shared*.
+Another one is asked once (functools': the instance's own attribute answers from then on), so an instance
+still alive as the next test starts makes it shared: no one can see who reads it. So does whatever can't be told: an instance without weak references, a value kept
+elsewhere, one read while a module was being imported, a garbage collection there is no time for. The
+functions a value was read under are reported too: one that is itself cached for the process may keep what
+it made of the value, after the object is gone. A function not seen this way is not reported.
+
+Not seen: a copy of the object (`copy.copy`) carrying the kept value along to later tests, where the
+descriptor isn't asked again (functools').
+
+Each process appends to $AURYN_OBJECTS_OUT.<pid>, one JSON object per line: {"start": whether it can watch
+(sys.monitoring, Python 3.12)}; {"at": [file, line], "shared", "under": [[file, line], ...]}; {"end": true}.
+One that started and never ended (a crash) told only part: the recording then tells nothing."""
+from __future__ import annotations
+
+import contextlib
+import gc
+import json
+import os
+import sys
+import time
+import types
+import weakref
+
+try:
+    from pytest import hookimpl
+except ImportError:  # read by Auryn, where pytest needn't be installed
+    def hookimpl(**_):
+        return lambda f: f
+
+OUT = "AURYN_OBJECTS_OUT"
+_TOOL_IDS = (4, 3)  # sys.monitoring's ids no kind of tool is assigned (debuggers, coverage, profilers have theirs)
+_GC_FREE_S, _GC_SHARE = 5.0, 0.05  # full collections may take this long, and this share of the run
+_PYTEST = (os.sep + "_pytest" + os.sep, os.sep + "pluggy" + os.sep)
+
+
+class _Watch:
+    def __init__(self, config) -> None:
+        self.config, self.pid, self.tool = config, os.getpid(), None
+        self.held: dict = {}  # (id of the object, function) -> a weak reference to it, since the test began
+        self.first: dict = {}  # the same, asked on every read -> the reference, and the test that read it first
+        self.test = 0
+        self.under: dict[tuple, set] = {}  # function -> the code its value was read under
+        self.shared: set = set()
+        self.started, self.gc_s = time.monotonic(), 0.0
+
+    def begin(self) -> bool:
+        mon = getattr(sys, "monitoring", None)
+        self.tool = next((t for t in _TOOL_IDS if mon.get_tool(t) is None), None) if mon else None
+        if self.tool is None:
+            return False
+        mon.use_tool_id(self.tool, "auryn")
+        mon.register_callback(self.tool, mon.events.PY_START, self._start)
+        mon.register_callback(self.tool, mon.events.PY_RETURN, self._returned)
+        mon.set_events(self.tool, mon.events.PY_START)
+        return True
+
+    def end(self) -> bool:
+        """Stop. False if something took the tool away meanwhile: what ran since went unseen."""
+        mon = sys.monitoring
+        if mon.get_tool(self.tool) != "auryn" or not mon.get_events(self.tool):
+            return False
+        mon.set_events(self.tool, 0)
+        mon.free_tool_id(self.tool)
+        return True
+
+    def _start(self, code, _offset):
+        # once per code object: all but such a `__get__` are then left alone
+        if code.co_name == "__get__" and code.co_argcount >= 2:
+            with contextlib.suppress(Exception):
+                if _function(sys._getframe(1).f_locals[code.co_varnames[0]]) is not None:
+                    sys.monitoring.set_local_events(self.tool, code, sys.monitoring.events.PY_RETURN)
+        return sys.monitoring.DISABLE
+
+    def _returned(self, code, _offset, value):
+        key = None
+        try:
+            frame = sys._getframe(1)
+            me, obj = (frame.f_locals.get(n) for n in code.co_varnames[:2])
+            fn = _function(me)
+            if fn is None or value is me:  # (read from the class: the descriptor itself)
+                return
+            key = _place(fn)
+            under = self.under.setdefault(key, set())
+            if key in self.shared:
+                return
+            frame = frame.f_back
+            while frame is not None and not any(p in frame.f_code.co_filename for p in _PYTEST):
+                if frame.f_code.co_name == "<module>":  # an import, once per process: it may keep the value
+                    self.shared.add(key)
+                under.add(frame.f_code)
+                frame = frame.f_back
+            if not _kept_on(obj, value, me, fn.co_name):
+                self.shared.add(key)
+            elif not hasattr(type(me), "__set__"):
+                self.held[(id(obj), key)] = weakref.ref(obj)
+            else:
+                ref, test = self.first.get((id(obj), key), (None, None))
+                if ref is None or ref() is not obj:  # (or another object's, gone, that had this id)
+                    self.first[(id(obj), key)] = weakref.ref(obj), self.test
+                elif test != self.test:
+                    self.shared.add(key)
+        except Exception:  # no weak references to it, an object that answers nothing: can't tell
+            if key is not None:
+                self.shared.add(key)
+
+    def settle(self) -> None:
+        """The last test is over, torn down: the objects it read a kept value from are gone, or shared."""
+        self.test += 1
+        held, self.held = self.held, {}
+        left = list(held.items())
+        if left := self._alive(left):
+            gc.collect(1)  # the test's own reference cycles are young
+            left = self._alive(left)
+        if left and self.gc_s < _GC_FREE_S + _GC_SHARE * (time.monotonic() - self.started):
+            t = time.monotonic()
+            gc.collect()
+            self.gc_s += time.monotonic() - t
+            left = self._alive(left)
+        self.shared.update(key for (_, key), _ in left)
+
+    def _alive(self, held: list) -> list:
+        return [(k, ref) for k, ref in held if k[1] not in self.shared and ref() is not None]
+
+
+def _function(descriptor):
+    """The code of the one function a descriptor wraps; None when it wraps none, or several."""
+    values = [getattr(descriptor, "fget", None), *getattr(descriptor, "__dict__", {}).values()]
+    found = {v.__code__ for v in values if isinstance(v, types.FunctionType)}
+    return found.pop() if len(found) == 1 else None
+
+
+def _place(code) -> tuple[str, int]:
+    """Its file and a line of its own body (its first line is a decorator's)."""
+    return code.co_filename, max((ln for _, _, ln in code.co_lines() if ln), default=code.co_firstlineno)
+
+
+def _kept_on(obj, value, descriptor, function: str) -> bool:
+    """Whether the object holds the value, in an attribute named after the function or as the descriptor
+    says (`level`, `_level`, `_cache_level`)."""
+    names = {function} | {v for v in getattr(descriptor, "__dict__", {}).values() if isinstance(v, str) and v.isidentifier()}
+
+    def named(attribute) -> bool:
+        return isinstance(attribute, str) and any(n in attribute for n in names)
+    if any(v is value and named(k) for k, v in list(getattr(obj, "__dict__", {}).items())):
+        return True
+    return any(isinstance(slot, types.MemberDescriptorType) and named(k) and getattr(obj, k, None) is value
+               for cls in type(obj).__mro__ for k, slot in list(vars(cls).items()))
+
+
+# -- the plugin ------------------------------------------------------------------------------------
+_watch: _Watch | None = None
+
+
+def _write(*records) -> None:
+    with open(f"{os.environ[OUT]}.{os.getpid()}", "a", encoding="utf-8") as fh:
+        fh.writelines(json.dumps(r) + "\n" for r in records)
+
+
+def pytest_configure(config):
+    global _watch
+    if os.environ.get(OUT) and _watch is None:  # (once: a test may run pytest inside this process)
+        _watch = _Watch(config)
+        ok = _watch.begin()
+        _write({"start": ok})
+
+
+def _mine(config) -> bool:
+    return _watch is not None and _watch.tool is not None and _watch.config is config and _watch.pid == os.getpid()
+
+
+@hookimpl(tryfirst=True)
+def pytest_runtest_setup(item):
+    if _mine(item.config):
+        _watch.settle()
+
+
+@hookimpl(trylast=True)
+def pytest_unconfigure(config):
+    if not _mine(config):
+        return
+    _watch.settle()
+    if _watch.end():
+        _write(*({"at": at, "shared": at in _watch.shared, "under": sorted({_place(c) for c in codes})}
+                 for at, codes in sorted(_watch.under.items())), {"end": True})
+    _watch.tool = None
+
+
+# -- read back -------------------------------------------------------------------------------------
+Place = tuple[str, int]
+
+
+def combine(a: dict[Place, set[Place] | None] | None,
+            b: dict[Place, set[Place] | None] | None) -> dict[Place, set[Place] | None] | None:
+    """Two processes' findings, runs' or shards': shared in one is shared, and one that can't tell
+    leaves nothing told."""
+    if a is None or b is None:
+        return None
+    out = dict(a)
+    for at, under in b.items():
+        had = out.get(at, set())
+        out[at] = None if had is None or under is None else had | under
+    return out
+
+
+def read(prefix: str, root: str) -> dict[Place, set[Place] | None] | None:
+    """The plugin's files -> {(path under `root`, line) of a function seen to keep its result on the
+    object: the same of the code it was read under; None if on a shared object}. None: can't tell."""
+    folder, base = os.path.split(prefix)
+    root = os.path.realpath(root)
+    paths: dict[str, str | None] = {}
+
+    def place(at) -> Place | None:
+        if at[0] not in paths:
+            full = os.path.realpath(at[0])
+            paths[at[0]] = os.path.relpath(full, root).replace(os.sep, "/") if full.startswith(root + os.sep) else None
+        return (paths[at[0]], at[1]) if paths[at[0]] else None
+    out: dict[Place, set[Place] | None] | None = None
+    for name in sorted(os.listdir(folder)):
+        if not name.startswith(base + "."):
+            continue
+        found: dict[Place, set[Place] | None] = {}
+        with open(os.path.join(folder, name), encoding="utf-8") as fh:
+            try:
+                records = [json.loads(line) for line in fh]
+            except ValueError:  # cut short
+                return None
+        if not records or records[0] != {"start": True} or records[-1] != {"end": True}:
+            return None
+        for rec in records[1:-1]:
+            if at := place(rec["at"]):
+                found[at] = None if rec["shared"] else {p for u in rec["under"] if (p := place(u))}
+        out = combine({} if out is None else out, found)
+    return out
