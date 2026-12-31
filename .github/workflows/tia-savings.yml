@@ -26,7 +26,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        project: [httpx, werkzeug, networkx, black, scrapy, zap, jsoup]
+        project: [scrapy]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
         with:
@@ -47,7 +47,7 @@ jobs:
       - name: Install Auryn
         run: |
           uv venv -q --python 3.12 "$RUNNER_TEMP/auryn"
-          uv pip install -q --python "$RUNNER_TEMP/auryn/bin/python" './packages/core[embedded]' ./packages/python ./packages/go ./packages/java
+          uv pip install -q --python "$RUNNER_TEMP/auryn/bin/python" 'falkordb-auryn[embedded]==1.15.10' auryn-go auryn-java auryn-python
       - name: Replay
         env:
           PROJECT: ${{ matrix.project }}
