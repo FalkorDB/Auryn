@@ -4036,17 +4036,25 @@ _SAFE_BUILTINS = {"len", "str", "int", "float", "bool", "bytes", "list", "dict",
 _SAFE_DOTTED = {"os.environ.get", "os.getenv", "os.fspath", "os.getcwd", "shutil.which", "sys.intern",
                 "re.compile", "re.match", "re.search", "re.fullmatch", "re.escape", "re.sub", "re.split",
                 "re.findall", "re.finditer"}
-_SAFE_DOTTED_PREFIXES = ("os.path.", "posixpath.", "ntpath.", "platform.")
+# (a function of the module itself, one name past the prefix: `os.path.isfile`, not `os.path.os.remove`)
+_SAFE_DOTTED_PREFIXES = ("os.path.", "posixpath.", "ntpath.")
 # Read-only probes (#1414's kind): what a `skipif` condition asks of the machine.
-_SAFE_DOTTED |= {"os.access", "importlib.util.find_spec", "sys.getfilesystemencoding"}
+_SAFE_DOTTED |= {"os.access", "sys.getfilesystemencoding"} | {
+    "platform." + f for f in ("system", "machine", "release", "version", "platform", "python_version",
+                              "python_implementation", "mac_ver", "node", "processor", "architecture", "uname")}
 # The standard modules those names are called through: trusted only when the module imports them under
 # their own name and binds that name nowhere else (`subprocess = fake` is not the library).
 _STD_ROOTS = {"os", "shutil", "sys", "re", "posixpath", "ntpath", "platform", "importlib", "subprocess"}
 # A program run as a probe: its output captured, no shell, and either a fixed read-only command or any
 # program asked only for its version.
-_PROBE_COMMANDS = {("rustup", "which"), ("go", "env"), ("go", "version"), ("git", "--version"), ("uname",),
-                   ("which",), ("xcrun", "--find"), ("xcode-select", "-p")}
-_VERSION_FLAGS = {"--version", "-version", "version", "-V", "--help", "-h"}
+# command -> what may follow it: names (no leading `-`) and these flags (`go env -w` writes: not a probe)
+_PROBE_COMMANDS = {("rustup", "which"): (True, set()), ("go", "env"): (True, {"-json"}), ("go", "version"): (False, set()),
+                   ("git", "--version"): (False, set()), ("uname",): (False, {"-s", "-m", "-r", "-a", "-p", "-n"}),
+                   ("which",): (True, set()), ("xcrun", "--find"): (True, set()), ("xcode-select", "-p"): (False, set())}
+_VERSION_FLAGS = {"--version", "-version", "-V", "--help", "-h"}
+# what a probe's subprocess call may pass: no `executable`, `preexec_fn`, `shell`, `input`, ...
+_PROBE_KEYWORDS = {"capture_output", "text", "universal_newlines", "encoding", "errors", "timeout", "check", "cwd",
+                   "env", "stdout", "stderr", "stdin", "shell"}
 _READ_METHODS = {"strip", "lstrip", "rstrip", "split", "rsplit", "join", "startswith", "endswith", "lower",
                  "upper", "format", "partition", "rpartition", "splitlines", "keys", "values",
                  "items", "copy", "count", "index", "find", "rfind", "casefold", "removeprefix", "removesuffix",
@@ -4069,7 +4077,21 @@ def _std_roots(tree) -> set[str]:
                 else:
                     other.add(a.asname or top)
         elif isinstance(n, ast.ImportFrom):
+            if any(a.name == "*" for a in n.names):
+                return set()  # (what a star import binds isn't known)
             other |= {a.asname or a.name for a in n.names}
+        elif isinstance(n, (ast.Attribute, ast.Subscript)) and isinstance(n.ctx, (ast.Store, ast.Del)):
+            x = n
+            while isinstance(x, (ast.Attribute, ast.Subscript)):
+                x = x.value
+            if isinstance(x, ast.Name):
+                other.add(x.id)  # (`os.access = os.rename`: patched, no longer the library)
+        elif isinstance(n, (ast.MatchAs, ast.MatchStar)) and n.name:
+            other.add(n.name)
+        elif isinstance(n, ast.MatchMapping) and n.rest:
+            other.add(n.rest)
+        elif isinstance(n, ast.ExceptHandler) and n.name:
+            other.add(n.name)
         elif isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
             other.add(n.name)
         elif isinstance(n, ast.Name) and not isinstance(n.ctx, ast.Load):
@@ -4089,8 +4111,8 @@ def _probe_run(call, trusted: set[str]) -> bool:
     import ast
 
     kw = {k.arg: k.value for k in call.keywords if k.arg}
-    if any(k.arg is None for k in call.keywords) or "input" in kw or "stdin" in kw and not (
-            isinstance(kw["stdin"], ast.Attribute) and kw["stdin"].attr == "DEVNULL"):
+    if any(k.arg is None or k.arg not in _PROBE_KEYWORDS for k in call.keywords) or "stdin" in kw and not (
+            isinstance(kw["stdin"], ast.Attribute) and kw["stdin"].attr == "DEVNULL") or len(call.args) > 1:
         return False
     if "shell" in kw and not (isinstance(kw["shell"], ast.Constant) and kw["shell"].value is False):
         return False
@@ -4109,11 +4131,16 @@ def _probe_run(call, trusted: set[str]) -> bool:
         return False
     words = [e.value if isinstance(e, ast.Constant) and isinstance(e.value, str) else None for e in argv.elts]
     if all(w is not None for w in words):
-        return any(tuple(words[:len(c)]) == c for c in _PROBE_COMMANDS) or (
-            len(words) == 2 and words[1] in _VERSION_FLAGS)
-    # a program not written here (`[*cmd, "--version"]`, `[tool, "-V"]`): only its version asked
-    return len(words) >= 2 and words[-1] in _VERSION_FLAGS and all(w is None for w in words[:-1]) and all(
-        isinstance(e, (ast.Starred, ast.Name, ast.Subscript)) for e in argv.elts[:-1])
+        for c, (names, flags) in _PROBE_COMMANDS.items():
+            if tuple(words[:len(c)]) == c and all(
+                    w in flags or (names and not w.startswith("-")) for w in words[len(c):]):
+                return True
+        return len(words) == 2 and words[1] in _VERSION_FLAGS
+    # a program not written here (`[*cmd, "--version"]`, `[tool, "-V"]`): one element, asked only its version
+    # (more, or a list spread into it, could hold a script and its arguments)
+    return len(argv.elts) == 2 and words[1] in _VERSION_FLAGS and (
+        isinstance(argv.elts[0], (ast.Name, ast.Subscript)) or (
+            isinstance(argv.elts[0], ast.Starred) and isinstance(argv.elts[0].value, ast.Name)))
 
 
 def _changes_nothing(fn, project_calls: set[str], trusted: set[str] | None = None) -> bool:
@@ -4191,7 +4218,13 @@ def _changes_nothing(fn, project_calls: set[str], trusted: set[str] | None = Non
                 if _probe_run(n, trusted or set()):
                     continue
                 return False
-            if (std and (name in _SAFE_DOTTED or name.startswith(_SAFE_DOTTED_PREFIXES)) or f.attr in _READ_METHODS
+            if std and name == "importlib.util.find_spec":  # (a top-level name: a dotted one imports its parent)
+                if n.args and isinstance(n.args[0], ast.Constant) and isinstance(n.args[0].value, str) \
+                        and "." not in n.args[0].value and len(n.args) == 1 and not n.keywords:
+                    continue
+                return False
+            prefixed = any(name.startswith(p) and "." not in name[len(p):] for p in _SAFE_DOTTED_PREFIXES)
+            if (std and (name in _SAFE_DOTTED or prefixed) or f.attr in _READ_METHODS
                     or f.attr in project_calls or owned(f.value)
                     or (f.attr == "get" and n.args and isinstance(n.args[0], ast.Constant)  # a mapping's key
                         and isinstance(n.args[0].value, str))
@@ -7120,11 +7153,26 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             elif isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and all(
                     isinstance(t, ast.Name) for t in (st.targets if isinstance(st, ast.Assign) else [st.target])):
                 names |= {t.id for t in (st.targets if isinstance(st, ast.Assign) else [st.target])}
-            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 headers.add((st.name, st.lineno))
                 names.add(st.name)  # (what calls it, or reads it, sees the new header)
-            else:
+            else:  # (a class body -- its methods read what it binds through `self` --, a call run at load)
                 return list(file_spans)
+        # what else may pass those names on: module-level code reading them (`ALIAS = HINT`, a default),
+        # or the namespace reached as a whole (`globals()["HINT"]`)
+        in_body = {id(x) for n in ast.walk(lay.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+                   for b in n.body for x in ast.walk(b)}
+        for x in ast.walk(lay.tree):
+            if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Load) and id(x) not in in_body and (
+                    x.id in names or x.id in _DYNAMIC_NAMESPACE):
+                return list(file_spans)
+            if id(x) not in in_body and isinstance(x, ast.Attribute) and x.attr in names:
+                return list(file_spans)
+            if isinstance(x, ast.Name) and x.id in _DYNAMIC_NAMESPACE or isinstance(x, ast.Attribute) and (
+                    x.attr == "__dict__" or x.attr == "modules" and isinstance(x.value, ast.Name) and x.value.id == "sys"):
+                return list(file_spans)
+            if isinstance(x, ast.Constant) and isinstance(x.value, str) and x.value in names:
+                return list(file_spans)  # (`getattr(module, "HINT")`, `__all__`)
         readers = []
         nodes = [n for n in ast.walk(lay.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
         for sp in file_spans:

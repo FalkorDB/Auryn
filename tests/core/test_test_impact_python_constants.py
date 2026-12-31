@@ -643,9 +643,31 @@ def test_what_a_probe_may_run():
                 "subprocess.run(argv, capture_output=True)",                            # an argv not written here
                 "subprocess.run([*cmd, 'build', '--version'], capture_output=True)",    # more than its version
                 "subprocess.run([*cmd, '--version'], capture_output=True, input=b'x')",
-                "subprocess.run([*cmd, '--version'], capture_output=True, **kw)"):
+                "subprocess.run([*cmd, '--version'], capture_output=True, **kw)",
+                "subprocess.run(['touch', 'version'], capture_output=True)",            # a file name, not a flag
+                "subprocess.run(['go', 'env', '-w', 'GOPATH=/x'], capture_output=True)",  # writes go's settings
+                "subprocess.run(['go', 'env', 'GOPATH'], executable='/usr/bin/touch', capture_output=True)",
+                "subprocess.run([*cmd, '--version'], capture_output=True, preexec_fn=writer)",
+                "subprocess.run([*cmd, extra, '--version'], capture_output=True)",     # more than one program word
+                "subprocess.run([*a.b, '--version'], capture_output=True)"):
         assert not test_impact._probe_run(call(src), {"subprocess"}), src
     assert test_impact._std_roots(ast.parse("import os\nimport shutil\nshutil = 1\nimport sys as s\n")) == {"os"}
+    for text in ("import os\nfrom compat import *\n", "import os\nos.access = os.rename\n",
+                 "import os\ntry:\n    pass\nexcept Exception as os:\n    pass\n",
+                 "import os\nmatch 1:\n    case os:\n        pass\n"):
+        assert test_impact._std_roots(ast.parse(text)) == set(), text
+
+    def fn(body, head="import os\nimport platform\nimport importlib.util\n"):
+        tree = ast.parse(head + "def f(p):\n" + textwrap.indent(body, "    "))
+        return tree.body[-1], test_impact._std_roots(tree)
+
+    for body, ok in (("return platform.system()\n", True), ("return platform.os.chdir('..')\n", False),
+                     ("return os.path.isfile(p)\n", True), ("return os.path.os.remove(p)\n", False),
+                     ("return importlib.util.find_spec('numpy')\n", True),
+                     ("return importlib.util.find_spec('pkg.child')\n", False),
+                     ("return importlib.util.find_spec(p)\n", False)):
+        node, trusted = fn(body)
+        assert test_impact._changes_nothing(node, set(), trusted) is ok, body
 
 
 def test_a_load_time_change_selects_the_tests_that_ran_its_readers_at_import(selection_for):
@@ -656,4 +678,14 @@ def test_a_load_time_change_selects_the_tests_that_ran_its_readers_at_import(sel
     sel = selection_for({"pkg/tool.py": ('HINT = "install it"', 'HINT = "install it ".strip()')})
     wanted = {"tests/test_tool.py::test_tool", "tests/test_tool.py::test_also_here", "tests/test_uses.py::test_uses",
               "tests/test_run.py::test_run"}
+    assert sel["run_all"] or wanted <= set(sel["tests"]), sel
+
+
+@pytest.mark.parametrize("change", [
+    ('HINT = "install it"', 'HINT = "install it ".strip()\nALIAS = HINT'),        # passed on under another name
+    ('HINT = "install it"', 'HINT = "install it ".strip()\nX = globals()["HINT"]'),  # read through the namespace
+])
+def test_a_load_time_change_passed_on_reaches_every_function_that_may_read_it(selection_for, change):
+    sel = selection_for({"pkg/tool.py": change})
+    wanted = {"tests/test_tool.py::test_tool", "tests/test_tool.py::test_also_here", "tests/test_uses.py::test_uses"}
     assert sel["run_all"] or wanted <= set(sel["tests"]), sel
