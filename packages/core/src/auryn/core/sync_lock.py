@@ -7,7 +7,7 @@ sends all but ONE waiter home: a sync that starts after the one in progress read
 tree as it is then, so a single queued sync already covers every trigger that arrived in the
 meantime.
 
-`auryn ingest dir` and the MCP `index_repository` tool write the same subgraph, so they take
+`auryn ingest dir` and the MCP index tools (of a local repo) write the same subgraph, so they take
 their turn under this lock too (`queue_one=False`), and keep it until a background deep pass
 they started is done. `auryn ingest repo` (a ref, read through the clone cache) does not.
 """
