@@ -80,6 +80,14 @@ def test_nor_does_one_not_committed_yet(project, staged):
     assert select(None, *(["--staged"] if staged else [])) == set()
 
 
+@pytest.mark.parametrize("commit_known", [None, "0" * 40])
+def test_nor_does_one_with_the_coverages_commit_not_found(project, graph, commit_known):
+    base, commit, select = project
+    commit("README.md")
+    test_impact.set_coverage_commit(graph, commit_known)
+    assert select(base, "--own-changes") == set()
+
+
 def test_what_the_project_says_always_runs_does(project):
     _, commit, select = project
     (select.root / ".auryn").mkdir()

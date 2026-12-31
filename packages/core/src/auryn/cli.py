@@ -2429,6 +2429,12 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                            f"(fetch it to select tests)")
                 missing_entry = f"(coverage commit {covered_at[:12]} not in this clone)"
         diff = impact_mod.git_diff(str(root), base, head, staged=staged)
+        # documentation alone: no test, whatever the coverage is of
+        touched = impact_mod.git_changed_paths(str(root), base, head, staged=staged)
+        docs_only = test_impact.only_docs(touched)
+        if docs_only:
+            click.echo("# only documentation changed: no test needed but those the project names", err=True)
+            missing = missing_entry = lag_from = None
     except subprocess.CalledProcessError as e:
         reason = ((e.stderr or "").strip().splitlines() or [str(e)])[0]
         raise click.ClickException(f"couldn't compute git diff: {reason}") from e
@@ -2578,16 +2584,15 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     for p in sorted(ci_paths):
         if test_impact.is_ci_workflow(p) and p not in gitlinks and p not in sel.run_all:
             sel.run_all.append(p)
-    # documentation alone: no test (those a runner's `always` or `tests` patterns name join below)
-    touched = [] if missing else impact_mod.git_changed_paths(str(root), base, head, staged=staged)
-    docs_only = test_impact.only_docs(touched)
-    if docs_only:
+    at_new = read(new_rev)
+    selected = [t for t in sel.tests if (f := t.split("::", 1)[0]) not in touched or at_new(f) is not None]
+    if docs_only:  # (those a runner's `always` or `tests` patterns name join below)
         named = test_impact.declared_test_files(touched, test_files)[0]
         sel = test_impact.Selection(tests={t: why for t, why in sel.tests.items() if t.split("::", 1)[0] in named},
                                     removed_tests=sel.removed_tests)
     lag_kept = None
     lag_unsafe = lag_entry = None  # --own-changes: why the lag needs every test, and its run_all entry
-    if lag_from and not missing and not sel.run_all and not docs_only:  # (no code of the change for the lag's to meet)
+    if lag_from and not missing and not sel.run_all:
         # Every test the changes between the coverage's commit and the base select runs: from the
         # first function it enters that they changed, its run may reach this change by any route (a
         # dispatch table, a getattr) that no CALLS edge and no name shows (test_impact_lag). Only
@@ -2654,8 +2659,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         raise click.ClickException(why) from config_error
     if full_run and not run_all_code:
         sel.run_all = []
-    test_impact.add_always(graph, sel, always, listed, project,
-                               gone=set(touched) - set(impact_mod.git_new_paths(str(root), base, head, staged=staged)))
+    test_impact.add_always(graph, sel, always, listed, project, also=selected)
     if test_files:
         test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)
     if doc_files:
