@@ -212,6 +212,28 @@ def test_code_like_document_uses_the_token_budget():
     assert doc.startswith("f\nd\n")
 
 
+def test_whitespace_gap_does_not_exhaust_trim_probes_in_either_loop():
+    """#882 review: a long run of spaces adds no tokens, so proportional shrinking makes almost no
+    progress and can exhaust the probe bound across both trim loops (the head-only path and the
+    head + body path). Later probes halve the prefix, retaining a substantial measured prefix."""
+    from auryn.core.embeddings.documents import MAX_TOKENS, _MAX_TRIM_ATTEMPTS
+
+    gap_text = "d " * 2_200 + " " * 1_000 + "z"
+    for field in ("doc", "source"):
+        calls = 0
+
+        def counter(text: str) -> int:
+            nonlocal calls
+            calls += 1
+            return len(text.split())
+
+        doc = build_document("Function", {"name": "f", field: gap_text}, count_tokens=counter)
+        assert doc is not None                                   # `doc` path used to return None
+        assert doc.startswith("f\n")
+        assert counter(doc) == MAX_TOKENS                        # substantial prefix, not just "f"
+        assert calls <= 2 + _MAX_TRIM_ATTEMPTS                   # probe bound preserved
+
+
 def test_stripped_candidates_are_measured_in_both_trim_paths():
     """#882 review: stripping a prefix after measuring can break a merged token and push the result
     over budget ("h\nab " is 3 tokens, stripped "h\nab" is 4). Both the body loop and
