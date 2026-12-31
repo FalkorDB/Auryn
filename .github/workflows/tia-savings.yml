@@ -60,4 +60,6 @@ jobs:
         with:
           if-no-files-found: ignore
           name: tia-${{ matrix.project }}-${{ matrix.auryn }}
-          path: result.json
+          path: |
+            result.json
+            failing.json

@@ -1,21 +1,22 @@
 #!/usr/bin/env python3
 """How many tests Auryn's test-impact analysis saves on a real project, and whether it is safe there.
 
-    replay.py PROJECT --auryn AURYN --out OUT.json [--changes 12] [--faults 5]
+    replay.py PROJECT --auryn AURYN --out OUT.json [--changes 20] [--faults 8]
 
 PROJECT is one of projects.json: an open source repository pinned at a commit.
 
-Savings: coverage is recorded at the commit before the oldest change replayed; then each change is taken in
-order as the GitHub Action takes a pull request (copy main's graph, bring it to the change, `tests-for`), and
-main moves on as a push moves it (the tests the change selected are recorded again, or all of them). What
-counts is the share of the tests selected. How long they take is the project's, not Auryn's.
+Savings: coverage is recorded once, at the commit before the oldest change. Each change is then applied to that
+commit on its own, as a pull request, and `tests-for` says which tests it needs. What counts is the share of the
+tests selected; none of them is run. A change that doesn't apply there (it builds on a later one) is left out.
 
 A change is one commit of the default branch that touches code and no build, dependency or CI file: such a
 file runs every test on purpose. Changes to documentation alone are left out as well: they would save
 everything and flatter the number.
 
-Safety: functions of the files those changes touched are then made to fail, one at a time (faults.py). The
-whole suite runs, and every test that fails must have been selected. Selecting nothing would save the most.
+Safety: functions of the files those changes touch are made to fail, one at a time (faults.py), and every test that
+then fails must have been selected. Which tests fail is the project's, not Auryn's: it is found once, by running the
+whole suite with each fault, and kept in failing/PROJECT.json. Without that file, or with another starting commit,
+it is found again and written to --failing-out.
 """
 from __future__ import annotations
 
@@ -61,8 +62,9 @@ def main() -> int:
     ap.add_argument("--auryn", required=True)
     ap.add_argument("--out", type=Path, required=True)
     ap.add_argument("--work", type=Path, default=Path("tia-work"))
-    ap.add_argument("--changes", type=int, default=12)
-    ap.add_argument("--faults", type=int, default=5)
+    ap.add_argument("--changes", type=int, default=20)
+    ap.add_argument("--faults", type=int, default=8)
+    ap.add_argument("--failing-out", type=Path, default=Path("failing.json"))
     a = ap.parse_args()
     spec = json.loads((HERE / "projects.json").read_text())[a.project]
     work = a.work.resolve()
@@ -118,74 +120,88 @@ def main() -> int:
     log(f"{a.project} at {base[:10]}, {len(picked)} changes")
     ingest("main")
     collect()
-    changes = []
-    for sha in picked:
-        parent = git("rev-parse", f"{sha}^1")
-        if git("rev-parse", "HEAD") != parent:  # commits left out in between: main moves over them
-            at = git("rev-parse", "HEAD")
-            git("checkout", "-q", parent)
-            ingest("main")
-            advance(collect, select("main", at), work)
-        git("checkout", "-q", sha)
+
+    def ask():
+        """What a pull request at the checked-out commit runs, by a copy of main's graph brought to it."""
         sh(a.auryn, "graph", "copy", "main", "pr", "--replace")
         ingest("pr")
-        sel = select("pr", parent)
+        return select("pr", base)
+
+    def commit(message):
+        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", message, "--no-verify")
+
+    changes, left_out = [], []
+    for sha in picked:
+        subject = git("log", "-1", "--format=%s", sha)[:80]
+        patch = work / "change.patch"
+        sh("git", "diff", "--binary", f"--output={patch}", f"{sha}^1", sha, "--", ".", ":(exclude)*.md", ":(exclude)*.rst")
+        if subprocess.run(["git", "apply", "--3way", "--index", str(patch)], cwd=root, capture_output=True).returncode:
+            left_out.append(sha[:10])
+            git("reset", "-q", "--hard", base)
+            continue
+        commit("change")
+        sel = ask()
         every = bool(sel["run_all"])
         known = sel.get("known_tests") or 1
         n = known if every else sel.get("selected_tests", len(sel["tests"]))
-        changes.append({
-            "sha": sha[:10], "subject": git("log", "-1", "--format=%s")[:80], "selected": n, "known": known,
-            "test_share": min(1.0, n / known),
-            "run_all": str(sel["run_all"][0])[:120] if every else None,
-            "why": why(sel)})
-        c = changes[-1]
-        log(f"{c['sha']} {c['selected']}/{c['known']} tests"
-            f"{' EVERY TEST: ' + c['run_all'] if every else ''} | {c['subject']}")
-        ingest("main")
-        advance(collect, sel, work)
+        changes.append(c := {"sha": sha[:10], "subject": subject, "selected": n, "known": known,
+                             "test_share": min(1.0, n / known),
+                             "run_all": str(sel["run_all"][0])[:120] if every else None, "why": why(sel)})
+        log(f"{c['sha']} {n}/{known} tests{' EVERY TEST: ' + c['run_all'] if every else ''} | {subject}")
+        git("reset", "-q", "--hard", base)
+    log(f"{len(left_out)} changes don't apply on their own: {' '.join(left_out)}")
 
     def save(broken):
-        got = {"project": a.project, "repo": spec["repo"], "head": spec["head"], **summarize(changes, broken),
-               "seconds": round(time.time() - t0), "detail": changes, "fault_detail": broken}
+        got = {"project": a.project, "repo": spec["repo"], "base": base, **summarize(changes, broken),
+               "seconds": round(time.time() - t0), "left_out": left_out, "detail": changes, "fault_detail": broken}
         a.out.write_text(json.dumps(got, indent=1) + "\n")
         return got
 
     save([])   # the savings, whatever happens to a suite with a fault in it
-    result = save(safety(a, spec, root, work, picked, git, sh, ingest, select, log, env))
+    kept = HERE / "failing" / f"{a.project}.json"
+    known_faults = json.loads(kept.read_text()) if kept.exists() else {}
+    if known_faults.get("base") != base:
+        os.environ.clear()
+        os.environ.update(env)   # tia's suite runs take `python`, `go`, `mvn` from PATH: the project's
+        known_faults = {"base": base, "faults": find_failing(a, root, picked, git, log)}
+        a.failing_out.write_text(json.dumps(known_faults, indent=1) + "\n")
+    broken = []
+    for f in known_faults["faults"]:
+        path = root / f["path"]
+        path.write_text(faults.insert(path.read_text(), f["line"], f["statement"]))
+        commit("fault")
+        sel = ask()
+        every = bool(sel["run_all"])
+        missed = [] if every else [t for t in f["failing"] if not tia._keeps(set(sel["tests"]), set(), t)]
+        broken.append({**f, "run_all": every, "selected": len(sel["tests"]), "missed": missed})
+        log(f"fault at {f['path']}:{f['line']}: {len(f['failing'])} tests fail, {len(missed)} MISSED, "
+            f"{'every test' if every else len(sel['tests'])} selected {missed[:3] or ''}")
+        git("reset", "-q", "--hard", base)
+    result = save(broken)
     print(json.dumps({k: v for k, v in result.items() if not k.endswith("detail")}))
     sh(a.auryn, "stop", ok=(0, 1, 2))
     return 0
 
 
-def safety(a, spec, root, work, picked, git, sh, ingest, select, log, env) -> list[dict]:
-    """Each fault: the tests that fail because of it, and those of them the selection left out."""
-    os.environ.clear()
-    os.environ.update(env)   # tia's suite runs take `python`, `go`, `mvn` from PATH: the project's
+def find_failing(a, root, picked, git, log) -> list[dict]:
+    """The faults of a project and the tests each makes fail, by running its whole suite with each. A fault no
+    test notices, or that lets nothing run at all (a module that no longer loads), says nothing and is left out."""
     touched = {f for sha in picked for f in git("diff", "--name-only", f"{sha}^1", sha).split("\n") if CODE.search(f)}
     files = {f: (root / f).read_text() for f in touched if (root / f).is_file()}
-    main, before = git("rev-parse", "HEAD"), set(tia._failing(root))
-    log(f"safety: {len(before)} tests fail with no fault")
+    before = set(tia._failing(root))
+    log(f"finding faults: {len(before)} tests fail with none")
     out = []
     for path, line, statement in faults.pick(files, a.faults, a.project):
-        name = files[path].split("\n")[max(0, line - 2)].strip()[:80]
         (root / path).write_text(faults.insert(files[path], line, statement))
-        git("-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qam", "fault", "--no-verify")
-        got = {"at": f"{path}:{line}", "code": name}
         try:
             failing = sorted(set(tia._failing(root)) - before)
-        except RuntimeError as e:   # nothing runs at all (the module no longer loads): no test to name
-            got["not_scored"] = str(e)[:200]
-        else:
-            sh(a.auryn, "graph", "copy", "main", "pr", "--replace")
-            ingest("pr")
-            sel = select("pr", main)
-            got.update(failing=failing, run_all=bool(sel["run_all"]), selected=len(sel["tests"]),
-                       missed=[] if sel["run_all"] else [t for t in failing if not tia._keeps(set(sel["tests"]), set(), t)])
-        out.append(got)
-        log(f"fault at {got['at']}: " + (f"{len(got['failing'])} tests fail, {len(got['missed'])} MISSED, "
-            f"{'every test' if got['run_all'] else got['selected']} selected {got['missed'][:3] or ''}"
-            if "failing" in got else "not scored: " + got["not_scored"][:80]))
-        git("reset", "-q", "--hard", main)
+        except RuntimeError as e:
+            failing = []
+            log(f"{path}:{line}: {str(e)[:120]}")
+        (root / path).write_text(files[path])
+        log(f"{path}:{line}: {len(failing)} tests fail")
+        if failing:
+            out.append({"path": path, "line": line, "statement": statement, "failing": failing})
     return out
 
 
@@ -198,16 +214,6 @@ def why(sel: dict) -> dict[str, int]:
         k = kinds.pop() if len(kinds) == 1 else "several"
         out[k] = out.get(k, 0) + 1
     return dict(sorted(out.items(), key=lambda kv: -kv[1])[:5])
-
-
-def advance(collect, sel, work):
-    """main after the change landed: its coverage as the Action's push run leaves it."""
-    if sel["run_all"]:
-        collect()
-        return
-    tests = work / "tests.txt"
-    tests.write_text("".join(f"{t}\n" for t in sel["tests"]))
-    collect("--tests", str(tests), *(["--since", sel["diffed_from"]] if sel.get("diffed_from") else []))
 
 
 if __name__ == "__main__":
