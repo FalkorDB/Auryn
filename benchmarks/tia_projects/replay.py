@@ -135,12 +135,16 @@ def main() -> int:
             ids = set(tia._pytest_ids(root))
         except RuntimeError:   # a change that doesn't load on its own
             ids = listed
-        if sel["run_all"]:
-            return len(ids), len(ids)
+        return len(runs(sel, ids)), len(ids)
+
+    def runs(sel, ids):
+        """Those of the pytest cases `ids` the selection runs, by the plugin's rules (auryn_select.py)."""
+        files = {t.split("::")[0] for t in sel["tests"]}
+        if sel["run_all"] or any(not (root / f).exists() for f in files):   # (a selected file that isn't there: every test)
+            return ids
         kept = set(tia._kept(set(sel["tests"]), sel["measured"], ids))
-        # a selected file none of whose tests the selection names (stale ids) runs whole (auryn_select.py)
-        whole = {t.split("::")[0] for t in sel["tests"]} - {t.split("::")[0] for t in kept}
-        return len(kept | {t for t in ids if t.split("::")[0] in whole}), len(ids)
+        whole = files - {t.split("::")[0] for t in kept}   # none of its tests are named (stale ids): the whole file
+        return kept | {t for t in ids if t.split("::")[0] in whole}
 
     log(f"{a.project} at {base[:10]}, {len(picked)} changes")
     os.environ.clear()
@@ -201,7 +205,8 @@ def main() -> int:
         commit("fault")
         sel = ask()
         every = bool(sel["run_all"])
-        missed = [] if every else [t for t in f["failing"] if not tia._keeps(set(sel["tests"]), sel["measured"], t)]
+        kept = runs(sel, listed)
+        missed = [] if every else [t for t in f["failing"] if t not in kept and not tia._keeps(set(sel["tests"]), sel["measured"], t)]
         broken.append({**f, "run_all": every, "selected": len(sel["tests"]), "missed": missed})
         log(f"fault at {f['path']}:{f['line']}: {len(f['failing'])} tests fail, {len(missed)} MISSED, "
             f"{'every test' if every else len(sel['tests'])} selected {missed[:3] or ''}")
