@@ -245,6 +245,60 @@ def test_what_counts_as_a_change_to_a_header_evaluated_at_import(tmp_path, old, 
     assert test_impact._definition_change("m.py", ranges, str(tmp_path / "new"), str(tmp_path / "old")) == changed
 
 
+HINTS = """import ast
+from typing import Callable, Optional
+from other import WriteBack
+
+
+class Line:
+    pass
+
+
+def used(node: ast.AST, back=WriteBack.NO, after: Callable[[int], str] = None) -> "Line | None":
+    return node
+
+
+def joined(line: Line | None):
+    return line
+
+
+"""
+
+
+@pytest.mark.parametrize("header, counts", [
+    ("line: Line", False),                                    # names bound above
+    ("x: dict[str, tuple[Line, int]], y: list = ()", False),  # built-in generics of those
+    ("x: Line | None, y: int | str", False),
+    ("n: ast.AST, w=WriteBack.NO, c: Callable[[int], str] = None", False),  # what the file's headers evaluated
+    ("x: Lien", True),                                        # nothing binds it: the import fails
+    ("x: Later", True),                                       # bound below
+    ("n: ast.ATS", True),                                     # never evaluated here
+    ("x: Optional[int, str]", True),
+    ("x: WriteBack | None", True),                            # `|` may be refused
+    ('x: "Line" | None', True),
+    ("x=print()", True),
+    ("x: list[make()]", True),
+])
+def test_a_new_functions_hints_count_unless_they_can_do_nothing(tmp_path, header, counts):
+    after = "class Later:\n    pass\n"
+    text = f"{HINTS}def new({header}):\n    return 1\n\n\n{after}"
+    for side, content in (("without", HINTS + after), ("with", text)):
+        (tmp_path / side).mkdir()
+        (tmp_path / side / "m.py").write_text(content)
+    at = HINTS.count("\n") + 1
+    got = test_impact._definition_change("m.py", [(at, at + 3)], str(tmp_path / "with"), str(tmp_path / "without"))
+    assert got == (at if counts else None)
+
+
+@pytest.mark.parametrize("header, counts", [("line: Line, n: ast.AST", False), ("x=print()", True)])
+def test_so_do_a_deleted_functions(tmp_path, header, counts):
+    for side, content in (("old", f"{HINTS}def gone({header}):\n    return 1\n"), ("new", HINTS)):
+        (tmp_path / side).mkdir()
+        (tmp_path / side / "m.py").write_text(content)
+    got = test_impact._definition_change("m.py", [(18, 18)], str(tmp_path / "new"), str(tmp_path / "old"))
+    assert got == (18 if counts else None)
+
+
 def test_a_header_edit_selects_the_same_once_the_graph_is_resynced(monkeypatch, graph, project):
     """The pull-request job ingests the change into the graph before asking (incremental): the same
     tests as from the base commit's graph."""

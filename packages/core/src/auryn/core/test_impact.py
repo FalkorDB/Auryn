@@ -4369,21 +4369,73 @@ def _python_definitions(text: str | None) -> dict[str, list[tuple[tuple, list[in
     return out
 
 
+def _evaluates_harmlessly(what: tuple, line: int, text: str, old: dict) -> bool:
+    """Whether the defaults and annotations (`what`, of _python_definitions) of an undecorated function, new
+    or deleted, at `line` of `text` can neither fail nor reach other code: names bound above it, and of the rest (an attribute, a
+    generic of a class, a `|`) only what headers of the file evaluated before the change (`old`)."""
+    import ast
+    import builtins
+
+    if any(role not in ("default", "annotation", "returns") for role, _ in what):
+        return False
+    bound, classes = set(), set()
+    for n in ast.parse(text).body:
+        if isinstance(n, (ast.Import, ast.ImportFrom)) and n.lineno < line:
+            bound |= {(a.asname or a.name).split(".")[0] for a in n.names}
+        elif isinstance(n, ast.ClassDef) and n.end_lineno < line:
+            bound.add(n.name)
+            if not n.keywords and not n.decorator_list:
+                classes.add(n.name)
+        elif isinstance(n, (ast.Assign, ast.AnnAssign)) and n.value is not None and n.end_lineno < line:
+            bound |= {t.id for t in (n.targets if isinstance(n, ast.Assign) else [n.target]) if isinstance(t, ast.Name)}
+    deleted = {n.id for n in ast.walk(ast.parse(text)) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Del)}
+    types = {n for n, v in vars(builtins).items() if isinstance(v, type)} - bound
+    known, joined = set(), set()  # expressions evaluated before, and those a `|` joined
+    for defs in old.values():
+        for roles, _ in defs:
+            for n in (n for role, e in roles if role in ("default", "annotation", "returns") for n in ast.walk(ast.parse(e, mode="eval"))):
+                if isinstance(n, ast.expr):
+                    known.add(ast.unparse(n))
+                if isinstance(n, ast.BinOp) and isinstance(n.op, ast.BitOr):
+                    joined |= {ast.unparse(n.left), ast.unparse(n.right)}
+
+    def joins(e) -> bool:  # an operand no `|` refuses, whatever the other
+        return (isinstance(e, ast.Name) and e.id in types | classes or ast.unparse(e) in joined | {"None"}
+                or isinstance(e, ast.BinOp) or isinstance(e, ast.Subscript) and getattr(e.value, "id", None) in types)
+
+    def harmless(e) -> bool:
+        if isinstance(e, ast.Constant):
+            return True
+        if isinstance(e, ast.Name):
+            return e.id in types | bound
+        if isinstance(e, (ast.Tuple, ast.List)):
+            return all(map(harmless, e.elts))
+        if isinstance(e, ast.Subscript) and getattr(e.value, "id", None) in {"dict", "frozenset", "list", "set", "tuple", "type"} & types:
+            return harmless(e.slice)
+        if isinstance(e, ast.BinOp) and isinstance(e.op, ast.BitOr):
+            return all(harmless(x) and joins(x) for x in (e.left, e.right)) and ast.unparse(e) != "None | None"
+        return isinstance(e, (ast.Attribute, ast.Subscript)) and ast.unparse(e) in known
+    trees = [ast.parse(e, mode="eval").body for _, e in what]
+    named = {n.id for t in trees for n in ast.walk(t) if isinstance(n, ast.Name)}
+    return named <= (types | bound) - deleted and not any(isinstance(n, ast.Call) for t in trees for n in ast.walk(t)) \
+        and all(map(harmless, trees))
+
+
 def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, old_root,
                        skip: set[int] = frozenset()) -> int | None:
     """The first changed line (new side) of a Python function header whose code evaluated at import
     (_python_definitions) differs from before: a decorator, a default value or an annotation edited,
-    added or removed, or a new function's. A header the ranges touch whose evaluated code is the
+    added or removed, or a new function's (unless it can do nothing: _evaluates_harmlessly). A header the ranges touch whose evaluated code is the
     same (a renamed parameter, a literal default, a comment, the line before a deletion) is the
     function's own change. Without the old side, any touched header that evaluates code counts.
     `skip`: lines of new definitions that are their own (`_new_test_definitions`). None if there is
     no such change, or no text to tell."""
     if not path.endswith(".py") or source_root is None:
         return None
-    new = _python_definitions(_read(source_root, path))
+    new = _python_definitions(new_text := _read(source_root, path))
     if new is None:
         return None
-    old = _python_definitions(_read(old_root, path)) if old_root is not None else None
+    old = _python_definitions(old_text := _read(old_root, path)) if old_root is not None else None
     found: list[int] = []
     for qualname, defs in new.items():
         before = (old or {}).get(qualname)
@@ -4391,8 +4443,8 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
             touched = [ln for ln in lines if any(lo <= ln <= hi for lo, hi in ranges) and ln not in skip]
             if not touched:
                 continue
-            if before is None:
-                changed = bool(what)  # nothing to compare with: all it evaluates is new
+            if before is None:  # nothing to compare with: all it evaluates is new
+                changed = bool(what) and not (old is not None and _evaluates_harmlessly(what, lines[0], new_text, old))
             elif len(before) != len(defs):  # no sure match: what it evaluates now, or did before
                 changed = bool(what) or any(w for w, _ in before)
             else:
@@ -4401,7 +4453,8 @@ def _definition_change(path: str, ranges: list[tuple[int, int]], source_root, ol
                 found.append(touched[0])
     # a function gone (deleted or renamed) whose header evaluated code: a registration it made at
     # import is gone too. Its range is where it was (code_changes: the line before a deletion).
-    if ranges and old and any(any(w for w, _ in defs) for qn, defs in old.items() if qn not in new):
+    if ranges and old and any(w and not _evaluates_harmlessly(w, lines[0], old_text, old)
+                              for qn, defs in old.items() if qn not in new for w, lines in defs):
         found.append(min(lo for lo, _ in ranges))
     return min(found) if found else None
 
