@@ -787,6 +787,9 @@ PLACE = place()
     ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: \"list\"):\n    return 1\n\n\nNEW = 1\n", ["new"]),
     # a method's body, changed too, is that method's own change
     ("        return value\n", "        return [value]\n\n\ndef new():\n    return 1\n", ["new"]),
+    # an annotation of an annotation; one whose name is gone fails
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool):\n    return 1\n\n\ndef next(t: new):\n    return 1\n\n\ndef last():\n    return str(next)\n",
+     ["new", "next", "last"]),
     ("size = 1", "size = make()", None),
     ("class Box:", "@register\nclass Box:", None),
 ])
@@ -810,6 +813,11 @@ def test_the_readers_of_a_load_time_change_are_those_of_what_it_changes(old, new
     (KEPT + "\n\ndef visit(box, kind):\n    return getattr(box, 'visit_' + kind)()\n", "def get(self):", "def get(self, by=None):"),
     # an import further down: what runs between two of a name reads the first
     (KEPT.replace("class Box:", "X = 1\nimport posixpath as os\nY = 2\nclass Box:"), "X = 1\nimport posixpath as os\nY = 2\n", "import posixpath as os\nX = 1\nY = 2\n"),
+    (KEPT + "\n\ndef visit(box, kind):\n    return builtins.getattr(box, 'visit_' + kind)()\n", "def get(self):", "def get(self, by=None):"),
+    (KEPT + "\n\nREG = register(Box)\n", "def get(self):", "def get(self, by=None):"),
+    (KEPT.replace("import HINT", "import HINT, Tool").replace("value)", "value: Tool)"), "import HINT, Tool", "import HINT"),
+    # a decorator may read a method's body
+    (KEPT.replace("    def get(", "    @register\n    def get("), "return self.size\n", "return self.size + 1\n"),
     # the class's decorator may read the annotation
     (KEPT.replace("class Box:", "@register\nclass Box:").replace("value)", "value: HINT)"), "import HINT", "import HINT_2 as HINT"),
     ("from pkg.tool import dataclass\n" + KEPT.replace("class Box:", "@dataclass\nclass Box:"), "def get(self):", "def get(self, by=None):"),

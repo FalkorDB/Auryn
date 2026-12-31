@@ -4150,11 +4150,14 @@ def _runs_code(e) -> bool:
 
 def _load_time_dump(st) -> str:
     """A statement as it runs when its file loads: without the bodies of its functions and of its class's
-    methods (a changed one is a changed function)."""
+    methods (a changed one is a changed function), unless a decorator of the project's may read them. (A base
+    may, too: not seen, or every class with one would change with each of its methods.)"""
     import ast
     import copy
 
     def bare(n):
+        if any(ast.unparse(d) not in ("staticmethod", "classmethod", "property", "dataclass") for d in getattr(n, "decorator_list", ())):
+            return n
         n = copy.copy(n)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)):
             n.body = []
@@ -4205,14 +4208,15 @@ def _methods_changed(new, old, tree) -> set[str] | None:
         for m in c.body:
             if isinstance(m, (ast.FunctionDef, ast.AsyncFunctionDef)):
                 parts = [m.args, *([m.returns] if m.returns else []), *getattr(m, "type_params", ())]
-                out[m.name].append(([ast.dump(e) for e in parts], [ast.unparse(d) for d in m.decorator_list], any(map(_runs_code, parts))))
+                # (`_load_time_dump`: with its body, when a decorator of the project's may read it)
+                out[m.name].append(([_load_time_dump(m), *(ast.dump(e) for e in parts)], [ast.unparse(d) for d in m.decorator_list], any(map(_runs_code, parts))))
         return out
     if old is None or not _plain_class(new, tree) or old.bases or old.keywords or rest(new) != rest(old):
         return None
     binds = _binds(tree)
     if "*" in binds or any(
             isinstance(n, ast.Name) and n.id in ("dir", "vars", "getmembers") or isinstance(n, ast.Attribute) and n.attr == "getmembers"
-            or isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id in ("getattr", "hasattr")
+            or isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", "")) in ("getattr", "hasattr")
             and not (len(n.args) > 1 and isinstance(n.args[1], ast.Constant)) for n in ast.walk(tree)):
         return None
     a, b = headers(new), headers(old)
@@ -4267,7 +4271,7 @@ def _readers_of_change(tree, old_text: str | None, lines: set[int], file_spans) 
             headers.add((st.name, st.lineno))
             names.add(st.name)  # (what calls it, or reads it, sees the new header)
         elif isinstance(st, ast.ClassDef) and (methods := _methods_changed(st, was.get(st.name), tree)) is not None:
-            names |= methods
+            names |= methods | {st.name}  # (what is given the class may read them)
             read_methods.add(st.name)
             headers |= {(m.name, m.lineno) for m in st.body if getattr(m, "name", None) in methods}
         else:  # (a class body -- its methods read what it binds through `self` --, a call run at load)
@@ -4295,19 +4299,24 @@ def _readers_of_change(tree, old_text: str | None, lines: set[int], file_spans) 
     # or the namespace reached as a whole (`globals()["HINT"]`)
     in_body = {id(x) for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
                for b in n.body for x in ast.walk(b)}
-    passed: set[str] = set()
-    # (an annotation passes a name on to its function only, unless it calls something, or a decorator or
-    # what makes the class may read it)
-    held = {id(m) for c in ast.walk(tree) if isinstance(c, ast.ClassDef) and not _plain_class(c, tree) for m in c.body}
+    # (an annotation passes a name on to its function only -- and to the class holding it --, unless it calls
+    # something, names what is gone (it fails), or a decorator or what makes the class may read it)
+    gone = {n for n in names if n not in _binds(tree)}
+    held = {id(m): c for c in ast.walk(tree) if isinstance(c, ast.ClassDef) for m in c.body}
+    notes: list[tuple[set[str], set[str]]] = []  # (what an annotation names, what it passes that on to)
     for n in ast.walk(tree):
-        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not n.decorator_list and id(n) not in held:
+        if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and not n.decorator_list and (
+                id(n) not in held or _plain_class(held[id(n)], tree)):
             for e in (n.returns, *(a.annotation for a in ast.walk(n.args) if isinstance(a, ast.arg))):
-                if e is not None and not _runs_code(e):
+                if e is None or _runs_code(e):
+                    continue
+                read = {w for x in ast.walk(e) for w in ([x.id] if isinstance(x, ast.Name) else [x.attr] if isinstance(x, ast.Attribute)
+                        else re.findall(r"\w+", x.value) if isinstance(x, ast.Constant) and isinstance(x.value, str) else [])}
+                if not read & gone:
                     in_body |= {id(x) for x in ast.walk(e)}
-                    if any(isinstance(x, ast.Name) and x.id in names or isinstance(x, ast.Constant) and isinstance(x.value, str)
-                           and names & set(re.findall(r"\w+", x.value)) for x in ast.walk(e)):
-                        passed.add(n.name)
-    names |= passed
+                    notes.append((read, {n.name} | ({held[id(n)].name} if id(n) in held else set())))
+    while more := {w for read, to in notes if read & names for w in to} - names:
+        names |= more
     for x in ast.walk(tree):
         if isinstance(x, ast.Name) and isinstance(x.ctx, ast.Load) and id(x) not in in_body and (
                 x.id in names or x.id in _DYNAMIC_NAMESPACE):
