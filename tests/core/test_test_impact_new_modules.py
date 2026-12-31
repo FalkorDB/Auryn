@@ -183,15 +183,16 @@ def test_without_the_old_side_the_folder_fallback_stays(graph, tmp_path):
     assert sel.run_all
 
 
-def test_a_test_naming_the_new_module_in_a_string_adds_its_own_tests(graph, tmp_path):
+def test_a_test_naming_the_new_module_in_a_string_adds_its_own_tests(graph, tmp_path, monkeypatch):
     """`monkeypatch.setattr("pkg.helpers.celery.f", ...)` in a test loads it for that test alone."""
     stitch = "from pkg.helpers import celery\n\n\ndef stitch():\n    return celery.f(1)\n"
     patching = ("def test_other(monkeypatch):\n    monkeypatch.setattr('pkg.helpers.celery.f', len)\n"
                 "    from pkg.other import other\n    assert other() == 7\n")
+    monkeypatch.setitem(BASE, "tests/test_other.py", patching)  # (unchanged: only the new rule can pick it)
     sel = _select(graph, tmp_path, {"pkg/helpers/celery.py": NEW_MODULE},
-                  {"pkg/stitch.py": stitch, "tests/test_other.py": patching})
+                  {"pkg/stitch.py": stitch})
     assert sel.run_all == []
-    assert "tests/test_other.py::test_other" in sel.tests
+    assert any(w.startswith("may load new") for w in sel.tests["tests/test_other.py::test_other"])
 
 
 def test_a_new_plugin_discovered_by_pkgutil_selects_the_tests_running_its_folder(graph, tmp_path):
@@ -291,36 +292,70 @@ def test_a_c_quoted_empty_init_is_a_change_too():
     assert test_impact.code_changes(added, lambda p: None, lambda p: "") == {path: [(1, 1)]}
 
 
-def test_a_test_discovering_the_folder_adds_its_own_tests(graph, tmp_path):
+def test_a_test_discovering_the_folder_adds_its_own_tests(graph, tmp_path, monkeypatch):
     """A test iterating `pkg.helpers.__path__` imports a new module there, though nothing names it."""
     stitch = "from pkg.helpers import celery\n\n\ndef stitch():\n    return celery.f(1)\n"
     finder = ("import importlib\nimport pkgutil\n\nimport pkg.helpers\n\n\ndef test_other():\n"
               "    for m in pkgutil.iter_modules(pkg.helpers.__path__):\n"
               "        importlib.import_module('pkg.helpers.' + m.name)\n"
               "    from pkg.other import other\n    assert other() == 7\n")
+    monkeypatch.setitem(BASE, "tests/test_other.py", finder)  # (unchanged: only the new rule can pick it)
     sel = _select(graph, tmp_path, {"pkg/helpers/celery.py": NEW_MODULE},
-                  {"pkg/stitch.py": stitch, "tests/test_other.py": finder})
+                  {"pkg/stitch.py": stitch})
     assert sel.run_all == []
-    assert "tests/test_other.py::test_other" in sel.tests
+    assert any(w.startswith("may load new") for w in sel.tests["tests/test_other.py::test_other"])
 
 
-def test_a_dotted_name_qualified_further_up_still_names_it(graph, tmp_path):
+def test_a_dotted_name_qualified_further_up_still_names_it(graph, tmp_path, monkeypatch):
     stitch = "from pkg.helpers import celery\n\n\ndef stitch():\n    return celery.f(1)\n"
     patching = ("def test_other(monkeypatch):\n    monkeypatch.setattr('pkg.helpers.celery.f', len)\n"
                 "    from pkg.other import other\n    assert other() == 7\n")
+    monkeypatch.setitem(BASE, "tests/test_other.py", patching.replace("'pkg.helpers", "'top.pkg.helpers"))  # (unchanged: only the new rule can pick it)
     sel = _select(graph, tmp_path, {"pkg/helpers/celery.py": NEW_MODULE},
-                  {"pkg/stitch.py": stitch, "tests/test_other.py": patching.replace("'pkg.helpers", "'top.pkg.helpers")})
-    assert "tests/test_other.py::test_other" in sel.tests
+                  {"pkg/stitch.py": stitch})
+    assert any(w.startswith("may load new") for w in sel.tests["tests/test_other.py::test_other"])
 
 
-def test_a_test_discovering_the_folder_through_an_alias_adds_its_own_tests(graph, tmp_path):
+def test_a_test_discovering_the_folder_through_an_alias_adds_its_own_tests(graph, tmp_path, monkeypatch):
     """`from pkg import helpers as h`, then `h.__path__` and `h.__name__`: still the folder's loader."""
     stitch = "from pkg.helpers import celery\n\n\ndef stitch():\n    return celery.f(1)\n"
     finder = ("import importlib\nimport pkgutil\n\nfrom pkg import helpers as h\n\n\ndef test_other():\n"
               "    for m in pkgutil.iter_modules(h.__path__):\n"
               "        importlib.import_module(f'{h.__name__}.{m.name}')\n"
               "    from pkg.other import other\n    assert other() == 7\n")
+    monkeypatch.setitem(BASE, "tests/test_other.py", finder)  # (unchanged: only the new rule can pick it)
     sel = _select(graph, tmp_path, {"pkg/helpers/celery.py": NEW_MODULE},
-                  {"pkg/stitch.py": stitch, "tests/test_other.py": finder})
+                  {"pkg/stitch.py": stitch})
     assert sel.run_all == []
-    assert "tests/test_other.py::test_other" in sel.tests
+    assert any(w.startswith("may load new") for w in sel.tests["tests/test_other.py::test_other"])
+
+
+def test_a_loader_going_down_from_a_package_further_up_adds_its_tests(graph, tmp_path, monkeypatch):
+    """`walk_packages(helpers.__path__)` imports every module below `pkg/helpers/`, its subpackages' too."""
+    stitch = "from pkg.helpers.inner import celery\n\n\ndef stitch():\n    return celery.f(1)\n"
+    walker = ("import importlib\nimport pkgutil\n\nfrom pkg import helpers\n\n\ndef test_other():\n"
+              "    for m in pkgutil.walk_packages(helpers.__path__, 'pkg.helpers' + '.'):\n"
+              "        importlib.import_module(m.name)\n"
+              "    from pkg.other import other\n    assert other() == 7\n")
+    monkeypatch.setitem(BASE, "tests/test_other.py", walker)
+    monkeypatch.setitem(BASE, "pkg/helpers/inner/__init__.py", "")
+    sel = _select(graph, tmp_path, {"pkg/helpers/inner/celery.py": NEW_MODULE}, {"pkg/stitch.py": stitch})
+    assert sel.run_all == []
+    assert any(w.startswith("may load new") for w in sel.tests["tests/test_other.py::test_other"])
+
+
+def test_import_effects_review_round_three():
+    e = test_impact._import_effects
+    assert e("import gettext\nD = gettext.textdomain('x')\n") == "global"  # (a standard-library call not known to only compute)
+    assert e("import threading\nL = threading.Lock()\n") == "global"
+    assert e("import os\nP = os.path.join('a', 'b')\nE = os.environ.get('X')\n") == "none"
+    assert e("import atexit\n\n\n@atexit.register\ndef bye():\n    pass\n") == "global"
+    # a name of its own bound twice: not that function's body
+    assert e("from pkg.plugins import register\n\n\ndef dec(name):\n    return name\n\n\ndec = register\n\n\n"
+             "@dec('feature')\ndef f(x):\n    return x\n") == "calls"
+    assert e("from pkg import handler\nX = list(map(handler, [1]))\n") == "calls"  # (a project callback)
+    assert e("class T:\n    @staticmethod\n    def reg():\n        return 1\n\n\nX = T.reg()\n") == "calls"
+    # building one runs its constructors, not `__call__`; a callee's `self` is another object
+    assert e("import os\n\n\nclass C:\n    def __call__(self):\n        os.environ['X'] = '1'\n\n\nV = C()\n") == "calls"
+    assert e("import sys\n\n\ndef configure(self):\n    self.dont_write_bytecode = True\n    return 1\n\n\n"
+             "class C:\n    def __init__(self):\n        self.value = configure(sys)\n\n\nV = C()\n") == "global"
