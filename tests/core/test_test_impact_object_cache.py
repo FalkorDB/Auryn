@@ -5,6 +5,7 @@ the recording can't tell, every test that may read it runs, as for any cache. Re
 
 from __future__ import annotations
 
+import gc
 import json
 import os
 import sys
@@ -363,6 +364,20 @@ def test_one_a_child_process_ran_is_not_trusted(graph, repo):
     assert _own(graph) == set(FRESH) - {"one"}
 
 
+def test_one_a_plugin_may_have_filled_before_the_watch_is_not_trusted(graph, repo):
+    """A plugin the project's own `-p` loads first: its object already holds the value the test reads."""
+    root, r, _ = repo
+    head = _commit(r, root, {
+        "primed.py": "from functools import cached_property\n\n\nclass Early:\n    @cached_property\n    def early(self):\n"
+                     "        return len('early')\n\n\nEARLY = Early()\nEARLY.early\n",
+        "pyproject.toml": "[tool.pytest.ini_options]\naddopts = '-p primed'\n",
+        "tests/test_primed.py": "from primed import EARLY, Early\n\n\ndef test_kept():\n    assert EARLY.early == 5\n\n\n"
+                                "def test_fresh():\n    assert Early().early == 5\n"}, "plugin")
+    ingest.ingest_repository(GraphWriter(graph), str(root), ref=head, project_name="repo", deep="off", embed="off")
+    _collect(root)
+    assert _own(graph) == set(FRESH)
+
+
 def test_the_mark_goes_when_the_cache_becomes_another(graph, repo):
     root, r, _ = repo
     _collect(root)
@@ -543,3 +558,27 @@ def test_a_process_has_told_all_by_the_end_of_its_session(watch, tmp_path, monke
     object_cache.pytest_sessionfinish(types.SimpleNamespace(config=w.config))
     w.tool = 4  # (freed: the fixture looks it up)
     assert list(object_cache.read(str(tmp_path / "objects"), str(tmp_path)).values()) == [set()]
+
+
+def test_an_object_that_may_come_back_as_it_is_collected_is_shared(watch):
+    w, lib = watch
+    kept = []
+
+    class Back(lib["Cyclic"]):
+        def __del__(self):
+            kept.append(self)
+    w.settle("t.py::test")
+    assert Back().five == 5
+    w.settle()
+    gc.collect()
+    assert kept and list(_seen(w).values()) == [True]
+
+
+@pytest.mark.parametrize("folder", ["pluggy", "_pytest"])
+def test_a_checkout_named_as_the_runner_hides_no_caller(watch, folder):
+    w, lib = watch
+    code = compile("def outer(fresh):\n    return fresh.one\n", f"/x/{folder}/lib.py", "exec")
+    exec(code, lib)
+    w.settle("t.py::test")
+    assert lib["outer"](lib["Fresh"]()) == 1
+    assert "outer" in {c.co_name for codes in w.under.values() for c in codes}

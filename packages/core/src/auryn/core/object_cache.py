@@ -24,7 +24,8 @@ object alive as one is forked is shared, and so is a function one ran. A functio
 reported, and nothing is inferred for it.
 
 Not seen: a copy of the object (`copy.copy`) carrying the kept value along to later tests, where the
-descriptor isn't asked again (functools').
+descriptor isn't asked again (functools'); one that another object's `__del__` brings back as both are
+collected.
 
 Each process appends to $AURYN_OBJECTS_OUT.<pid>, one JSON object per line: {"start": whether it can watch
 (sys.monitoring, Python 3.12)}; {"at": [file, line], "shared", "lines": its body's,
@@ -42,20 +43,26 @@ import types
 import weakref
 
 try:
+    import _pytest
+    import pluggy
     from pytest import hookimpl
+    _RUNNER = tuple(os.path.dirname(m.__file__) + os.sep for m in (_pytest, pluggy))  # where a test's callers end
 except ImportError:  # read by Auryn, where pytest needn't be installed
+    _RUNNER = ()
+
     def hookimpl(**_):
         return lambda f: f
 
 OUT = "AURYN_OBJECTS_OUT"
 _TOOL_IDS = (4, 3)  # sys.monitoring's ids no kind of tool is assigned (debuggers, coverage, profilers have theirs)
 _GC_FREE_S, _GC_SHARE = 5.0, 0.05  # full collections may take this long, and this share of the run
-_PYTEST = (os.sep + "_pytest" + os.sep, os.sep + "pluggy" + os.sep)
 
 
 class _Watch:
-    def __init__(self, config) -> None:
+    def __init__(self, config=None) -> None:
         self.config, self.pid, self.tool = config, os.getpid(), None
+        # the files loaded already: an object of theirs may hold a value no one saw it get
+        self.before = {getattr(m, "__file__", None) for m in list(sys.modules.values())}
         self.held: dict = {}  # (id of the object, function) -> a weak reference to it, since the test began
         self.first: dict = {}  # the same, asked on every read -> the reference, and the test that read it first
         self.test, self.name = 0, None  # the test running: a number, its node id
@@ -110,13 +117,15 @@ class _Watch:
             key = _place(fn)
             under = self.under.setdefault(key, set())
             self.lines[key] = _lines(fn)
-            if self.name is None:  # before the first test: whoever keeps it, no test's coverage says
+            # read before the first test, or maybe before it was watched: no test's coverage says who keeps it.
+            # And one with a `__del__` may come back to life, unseen, as it is collected
+            if self.name is None or fn.co_filename in self.before or hasattr(type(obj), "__del__"):
                 self.shared.add(key)
             if key in self.shared:
                 return
             self.tests.setdefault(key, set()).add(self.name)
             frame = frame.f_back
-            while frame is not None and not any(p in frame.f_code.co_filename for p in _PYTEST):
+            while frame is not None and not frame.f_code.co_filename.startswith(_RUNNER or "\0"):
                 if frame.f_code.co_name == "<module>":  # an import, once per process: it may keep the value
                     self.shared.add(key)
                 under.add(frame.f_code)
@@ -188,6 +197,9 @@ def _kept_on(obj, value, descriptor, function: str) -> bool:
 
 # -- the plugin ------------------------------------------------------------------------------------
 _watch: _Watch | None = None
+if __name__ == "auryn_objects" and os.environ.get(OUT):  # as pytest loads it (`-p`), before conftest.py
+    _watch = _Watch()
+    _started = _watch.begin()
 
 
 def _write(*records) -> None:
@@ -196,11 +208,9 @@ def _write(*records) -> None:
 
 
 def pytest_configure(config):
-    global _watch
-    if os.environ.get(OUT) and _watch is None:  # (once: a test may run pytest inside this process)
-        _watch = _Watch(config)
-        ok = _watch.begin()
-        _write({"start": ok})
+    if _watch is not None and _watch.config is None:  # (once: a test may run pytest inside this process)
+        _watch.config = config
+        _write({"start": _started})
 
 
 def _mine(config) -> bool:
