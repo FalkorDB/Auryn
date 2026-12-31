@@ -233,6 +233,15 @@ def git_new_paths(repo_dir: str, base: str | None = None, head: str | None = Non
     return [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
 
 
+def git_changed_paths(repo_dir: str, base: str | None = None, head: str | None = None, *,
+                      staged: bool = False) -> list[str]:
+    """Every path the change touches, as `git_diff` takes the range, on either side: deleted files and
+    both names of a renamed one too. Paths from the top of the repository."""
+    out = subprocess.run(["git", "-C", repo_dir, "diff", "--name-only", "--no-renames", "-z",
+                          *_diff_revs(base, head, staged)], capture_output=True, check=True).stdout
+    return [p for p in out.decode("utf-8", "surrogateescape").split("\0") if p]
+
+
 # ── symbol mapping ─────────────────────────────────────────────────────────────────────
 class _Project:
     """A project of the graph: its id, its name, and the parts of the folder it was indexed from

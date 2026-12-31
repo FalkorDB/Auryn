@@ -183,6 +183,7 @@ class CoverageSnapshot:
     # memoized function -> the tests calling it or running a caller of it: its coverage names only the
     # first test to run it (test_impact._memo_reach). Empty: no caller of it is known.
     memo_readers: dict[str, set[str]] = field(default_factory=dict)
+    per_object: dict[str, list[str]] = field(default_factory=dict)  # see process_cached -> its decorators
     lost: dict[str, list[str]] = field(default_factory=dict)  # function id -> removed tests that ran it
     gone_ran: dict[str, list[str]] = field(default_factory=dict)  # test node id -> its `_gone_ran`
     hashes: dict[str, int] = field(default_factory=dict)  # node id -> _body_hash
@@ -197,6 +198,13 @@ class CoverageSnapshot:
     inner: dict[tuple[str, str], list[str]] = field(default_factory=dict)  # edge -> its `_inner` (test_impact._holders)
 
 
+def process_cached(node: str) -> str:
+    """Cypher: `node` is a memoized function (the Python ingestor's `memoized`) whose coverage names only
+    the first test to run it -- not one whose results the recording saw kept on objects that each were
+    one test's (`_per_object`, object_cache): every test that read one computed it, and is named."""
+    return f"({node}.memoized = true AND {node}._per_object IS NULL)"
+
+
 _MEMO_DEPTH = 4  # (as test_impact's) CALLS hops followed up through memoized callers
 
 
@@ -204,15 +212,15 @@ def _memo_readers(graph, ids: list[str]) -> dict[str, set[str]]:
     """Of `ids`, the memoized functions (the Python ingestor's `memoized`) -> the tests calling one,
     or running a function that calls it -- through memoized callers too, whose coverage names only
     their own first test (none: no caller known)."""
-    memo = [i for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) WHERE n.memoized = true "
-                                       "RETURN n.id", ids)] if ids else []
+    memo = [i for (i,) in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) "
+                                       f"WHERE {process_cached('n')} RETURN n.id", ids)] if ids else []
     out: dict[str, set[str]] = {m: set() for m in memo}
     for m in memo:
         level, seen = [m], {m}
         for _ in range(_MEMO_DEPTH):
             callers, up = [], []
             for c, cached, test in _rows(graph, "UNWIND $ids AS id MATCH (c:Entity)-[:CALLS]->(f:Entity {id: id}) "
-                                                "RETURN c.id, c.memoized = true, c.is_test = true", level):
+                                                f"RETURN c.id, {process_cached('c')}, c.is_test = true", level):
                 if test:
                     out[m].add(c)
                 elif c not in seen:
@@ -282,6 +290,8 @@ def snapshot_coverage(graph, paths: set[str] | None = None) -> CoverageSnapshot:
         snap.import_time = {i for i, _, imported in flagged if imported}
         snap.order_scope = dict(graph.ro_query(
             "MATCH (n:Entity) WHERE n._order_scope IS NOT NULL RETURN n.id, n._order_scope").result_set)
+        snap.per_object = dict(graph.ro_query(
+            "MATCH (n:Entity) WHERE n._per_object = true RETURN n.id, n.decorators").result_set)
         snap.memo_readers = _memo_readers(graph, snap.scope_funcs if paths is not None else list(snap.where))
         snap.lost = {i: list(v or []) for i, v in graph.ro_query(
             "MATCH (n:Entity) WHERE n._lost_tests IS NOT NULL RETURN n.id, n._lost_tests").result_set}
@@ -305,7 +315,7 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     if not snap.tests and not snap.lost and not snap.order_dependent and not snap.order_scope:
         return
     ids = sorted(set(snap.tests) | {f for _, f in snap.edges} | snap.order_dependent | set(snap.order_scope)
-                 | set(snap.lost) | set(snap.memo_readers))
+                 | set(snap.lost) | set(snap.memo_readers) | set(snap.per_object))
     alive = set()
     for chunk in _chunks(ids, 2000):
         alive |= {r[0] for r in graph.ro_query("UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id",
@@ -386,6 +396,10 @@ def restore_coverage(graph, snap: CoverageSnapshot) -> None:
     for chunk in _chunks([{"id": remap.get(n, n), "files": fs} for n, fs in snap.order_scope.items()]):
         _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) WHERE n._order_scope IS NULL "
                       "SET n._order_scope = r.files, n.is_test = coalesce(n.is_test, false)", {"rows": chunk})
+    # (under other decorators it may be another cache: `cached_property` to `lru_cache`)
+    for chunk in _chunks([{"id": remap.get(n, n), "ds": ds} for n, ds in sorted(snap.per_object.items())]):
+        _write(graph, "UNWIND $rows AS r MATCH (n:Entity {id: r.id}) "
+                      "SET n._per_object = CASE WHEN n.decorators = r.ds THEN true ELSE null END", {"rows": chunk})
     removed = {t for t in snap.tests if t not in alive and t not in remap}
     _keep_gone_ran(graph, snap, alive, remap, removed, set(lost))
     lost: dict[str, set[str]] = defaultdict(set)

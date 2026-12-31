@@ -197,6 +197,75 @@ MARKED = mark.mark() and mark.note() and mark.alias() and mark.store() and mark.
 def test_mark():
     assert MARKED
 """
+# a probe a `skipif` condition runs as its test module loads: where a tool is, and the tool asked its version
+PROBE = """\
+import shutil
+import sys
+
+HINT = "python3"
+
+
+def _which(name):
+    return shutil.which(name)
+
+
+def tool():
+    path = _which(HINT) or sys.executable
+    return [path]
+"""
+TESTS_PROBE = """\
+import subprocess
+
+import pytest
+
+from pkg import probe
+
+
+def _available():
+    cmd = probe.tool()
+    try:
+        return subprocess.run([*cmd, "--version"], capture_output=True, check=False).returncode == 0
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not _available(), reason="no tool")
+def test_probe():
+    assert True
+
+
+def test_probe_other():
+    assert True
+"""
+# what a test module computes as it loads, from values passed on at load time
+ALIAS = """\
+HINT = "a"
+ALIAS = HINT
+HINTS = ["a"]
+
+
+def find():
+    return ALIAS
+
+
+def first():
+    return HINTS[0]
+"""
+TESTS_ALIAS = """\
+from pkg import alias
+
+VALUE = alias.find() + alias.first()
+
+
+def test_alias():
+    assert VALUE
+"""
+TESTS_ALIAS_RUN = """\
+def test_alias_run():
+    from pkg import alias
+
+    assert alias.find() and alias.first()
+"""
 TESTS_REGISTRY = """\
 from pkg import registry
 
@@ -270,7 +339,9 @@ def _project(tmp_path):
                       "tests/test_lib.py": TESTS_LIB, "tests/test_tool.py": TESTS_TOOL, "tests/test_run.py": TESTS_RUN, "tests/test_uses.py": TESTS_USES,
                       "tests/test_hidden.py": TESTS_HIDDEN, "tests/test_hidden_direct.py": TESTS_HIDDEN_DIRECT,
                       "pkg/registry.py": REGISTRY, "pkg/mark.py": MARK, "tests/test_mark.py": TESTS_MARK,
-                      "tests/test_registry.py": TESTS_REGISTRY}.items():
+                      "tests/test_registry.py": TESTS_REGISTRY, "pkg/probe.py": PROBE,
+                      "tests/test_probe.py": TESTS_PROBE, "pkg/alias.py": ALIAS, "tests/test_alias.py": TESTS_ALIAS,
+                      "tests/test_alias_run.py": TESTS_ALIAS_RUN}.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(textwrap.dedent(text))
     repo = git.Repo.init(str(root), initial_branch="main")
@@ -563,3 +634,107 @@ def test_what_changes_nothing_outside_a_function():
                  "p.x = 1\n", "global G\nG = 1\n", "os.chdir('..')\n", "unknown()\n",
                  "open(p, 'w').close()\n", "open(p, mode=m)\n"):
         assert not test_impact._changes_nothing(fn(body), {"helper"}), body
+
+
+def test_a_read_only_probe_run_at_import_selects_the_tests_that_ran_it(selection_for):
+    """`shutil.which`, and the program it finds asked `--version` with its output captured: a probe that
+    changes nothing outside itself -- the tests of the module whose `skipif` ran it, not every test."""
+    sel = selection_for({"pkg/probe.py": ("    return [path]", "    return [path, ]")})
+    assert not sel["run_all"], sel["run_all"]
+    assert set(sel["tests"]) == {"tests/test_probe.py::test_probe", "tests/test_probe.py::test_probe_other"}, sel
+
+
+@pytest.mark.parametrize("change", [
+    ("import shutil\n", "import shutil\nimport types\n\nshutil = types.SimpleNamespace(which=print)\n"),  # shadowed
+    ("    return shutil.which(name)", "    import subprocess\n    subprocess.run(['touch', 'x'], capture_output=True)\n"
+                                   "    return shutil.which(name)"),                                       # writes a file
+    ("    return shutil.which(name)", "    _setup()\n    return shutil.which(name)\n\n\ndef _setup():\n"
+                                   "    import os\n    os.environ['TOOL'] = '1'"),                      # env, in a helper
+    ("    return shutil.which(name)", "    return shutil.which(name, path=open('p', 'w').name)"),       # opens to write
+], ids=["shadowed", "subprocess-writes", "env-in-a-helper", "open-to-write"])
+def test_a_probe_that_may_change_something_still_runs_every_test(selection_for, change):
+    assert selection_for({"pkg/probe.py": change})["run_all"]
+
+
+def test_what_a_probe_may_run():
+    import ast
+
+    def call(src):
+        return ast.parse(src).body[0].value
+
+    for src in ("subprocess.run([*cmd, '--version'], capture_output=True, check=False)",
+                "subprocess.run(['rustup', 'which', 'rust-analyzer'], capture_output=True, text=True, cwd=root)",
+                "subprocess.check_output(['go', 'env', 'GOPATH'], text=True)",
+                "subprocess.run([tool, '-V'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)"):
+        assert test_impact._probe_run(call(src), {"subprocess"}), src
+    for src in ("subprocess.run(['touch', 'x'], capture_output=True)",                 # not a probe
+                "subprocess.run([*cmd, '--version'])",                                  # output not captured
+                "subprocess.run('git --version', shell=True, capture_output=True)",     # a shell
+                "subprocess.run(argv, capture_output=True)",                            # an argv not written here
+                "subprocess.run([*cmd, 'build', '--version'], capture_output=True)",    # more than its version
+                "subprocess.run([*cmd, '--version'], capture_output=True, input=b'x')",
+                "subprocess.run([*cmd, '--version'], capture_output=True, **kw)",
+                "subprocess.run(['touch', 'version'], capture_output=True)",            # a file name, not a flag
+                "subprocess.run(['go', 'env', '-w', 'GOPATH=/x'], capture_output=True)",  # writes go's settings
+                "subprocess.run(['go', 'env', 'GOPATH'], executable='/usr/bin/touch', capture_output=True)",
+                "subprocess.run([*cmd, '--version'], capture_output=True, preexec_fn=writer)",
+                "subprocess.run([*cmd, extra, '--version'], capture_output=True)",     # more than one program word
+                "subprocess.run([*a.b, '--version'], capture_output=True)",
+                "subprocess.run(['bash', '-h'], capture_output=True)"):                  # an option to bash, not help
+        assert not test_impact._probe_run(call(src), {"subprocess"}), src
+    assert test_impact._std_roots(ast.parse("import os\nimport shutil\nshutil = 1\nimport sys as s\n")) == {"os"}
+    for text in ("import os\nfrom compat import *\n", "import os\nos.access = os.rename\n",
+                 "import os\ntry:\n    pass\nexcept Exception as os:\n    pass\n",
+                 "import os\nmatch 1:\n    case os:\n        pass\n"):
+        assert test_impact._std_roots(ast.parse(text)) == set(), text
+    assert test_impact._std_roots(ast.parse("import subprocess\nrunner = subprocess\nrunner.run = print\n")) == set()
+    for text in ("import os\nfrom os import path\npath.exists = print\n",
+                 "import os\nimport os.path as p\np.exists = print\n",
+                 "import os\nfrom os import path as q\nrunner = q\n",
+                 "import os\ndef f():\n    from os import path\n    path.isfile = print\n"):
+        assert test_impact._std_roots(ast.parse(text)) == set(), text
+    assert test_impact._std_roots(ast.parse("import os\nfrom os import path\npath.exists('x')\n")) == {"os"}
+    for text in ("import os\nfrom unittest import mock\nmock.patch('os.access', os.rename).start()\n",
+                 "import os\nfrom unittest.mock import patch\npatch('os.path.exists', print).start()\n",
+                 "import os\ndef test(monkeypatch):\n    monkeypatch.setattr('os.access', print)\n",
+                 "import os\nfrom unittest import mock\nmock.patch.object(os.path, 'isfile', print).start()\n",
+                 "import os\ndef test(monkeypatch):\n    monkeypatch.setattr(os.path, 'isfile', print)\n"):
+        assert test_impact._std_roots(ast.parse(text)) == set(), text
+
+    def fn(body, head="import os\nimport platform\nimport importlib.util\n"):
+        tree = ast.parse(head + "def f(p):\n" + textwrap.indent(body, "    "))
+        return tree.body[-1], test_impact._std_roots(tree)
+
+    for body, ok in (("return platform.system()\n", True), ("return platform.os.chdir('..')\n", False),
+                     ("return os.path.isfile(p)\n", True), ("return os.path.os.remove(p)\n", False),
+                     ("return importlib.util.find_spec('numpy')\n", True),
+                     ("return importlib.util.find_spec('pkg.child')\n", False),
+                     ("return importlib.util.find_spec(p)\n", False)):
+        node, trusted = fn(body)
+        assert test_impact._changes_nothing(node, set(), trusted) is ok, body
+    node, trusted = fn("return os.path.join(p, 'x')\n", head="import os\nos.path.join = print\n")
+    assert not test_impact._changes_nothing(node, set(), trusted)  # (patched: not str.join's read)
+
+
+def test_a_load_time_change_selects_the_tests_that_ran_its_readers_at_import(selection_for):
+    """A change outside any function that isn't plain data (`.strip()` runs code) falls back to the
+    tests covering the file's functions: `find()` reads it, and test_tool.py ran `find()` as it loaded,
+    a run no coverage holds -- its tests, and those of test_uses.py which imports what it computed, are
+    selected too (on main only test_run.py's were)."""
+    sel = selection_for({"pkg/tool.py": ('HINT = "install it"', 'HINT = "install it ".strip()')})
+    wanted = {"tests/test_tool.py::test_tool", "tests/test_tool.py::test_also_here", "tests/test_uses.py::test_uses",
+              "tests/test_run.py::test_run"}
+    assert sel["run_all"] or wanted <= set(sel["tests"]), sel
+
+
+@pytest.mark.parametrize("change", [
+    ('HINT = "a"\n', 'HINT = "a ".strip()\n'),                    # passed on at load: `ALIAS = HINT`, which find() reads
+    ('HINTS = ["a"]\n', 'HINTS = ["a"]\nUNUSED = HINTS.append("b")\n'),  # a call at load changing what first() reads
+    ('HINTS = ["a"]\n', 'HINTS = ["a"]\nMORE = HINTS\nMORE += ["b"]\n'),  # changed through another name
+    ('ALIAS = HINT\n', 'ALIAS_TEXT = HINT\n'),                  # renamed: find() still reads the old name
+], ids=["passed-on", "changed-by-a-call", "changed-through-an-alias", "renamed"])
+def test_a_load_time_change_passed_on_reaches_every_function_that_may_read_it(selection_for, change):
+    """test_alias.py computed VALUE from find() and first() as it loaded (no coverage holds that run):
+    a change neither function names, but that reaches what they read, selects it too."""
+    sel = selection_for({"pkg/alias.py": change})
+    assert sel["run_all"] or "tests/test_alias.py::test_alias" in sel["tests"], sel
