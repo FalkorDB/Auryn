@@ -539,3 +539,108 @@ def test_a_change_to_a_function_a_child_only_imports_selects_no_test(monkeypatch
         sel = _tests_for(monkeypatch, graph, root, base, head)
         assert set(sel["tests"]) == want and not sel["run_all"], (old, sel)
         repo.git.reset("--hard", base)
+
+
+PATCHED_LIB = """\
+def in_dash_e():
+    return 1
+
+
+def in_shell():
+    return 2
+
+
+def in_plain_child():
+    return 3
+
+
+def in_fixture():
+    return 4
+
+
+def plain():
+    return 5
+
+
+def at_the_end():
+    return 6
+"""
+
+PATCHED_TESTS = """\
+import subprocess
+import sys
+
+import pytest
+
+from pkg import lib
+
+
+def _run(function, *flags, shell=False):
+    code = f"from pkg import lib; lib.{function}()"
+    cmd = [sys.executable, *flags, "-c", code]
+    subprocess.run(subprocess.list2cmdline(cmd) if shell else cmd, shell=shell, check=True)
+
+
+def test_dash_e():  # -E: no $PYTHONPATH, so only coverage.py's own .pth measures the child
+    _run("in_dash_e", "-E")
+
+
+def test_shell():  # the shell's child: no one counts it
+    _run("in_shell", "-E", shell=True)
+
+
+def test_plain_child():
+    _run("in_plain_child")
+
+
+@pytest.fixture(scope="session")
+def ran():
+    _run("in_fixture", "-E")
+
+
+def test_fixture_1(ran):
+    pass
+
+
+def test_fixture_2(ran):
+    pass
+
+
+def test_plain():
+    assert lib.plain() == 5
+"""
+
+
+PATCHED_CONFTEST = """\
+import subprocess
+import sys
+
+
+def pytest_sessionfinish():  # no test is running
+    subprocess.run([sys.executable, "-E", "-c", "from pkg import lib; lib.at_the_end()"], check=True)
+"""
+
+
+def test_a_child_only_coverages_own_patch_measures_is_its_tests(tmp_path):
+    coverage = pytest.importorskip("coverage")
+    pytest.importorskip("pytest_cov")
+    if coverage.version_info < (7, 10, 3):
+        pytest.skip("coverage.py hands child processes its settings (COVERAGE_PROCESS_CONFIG) since 7.10.3")
+    for rel, text in {"pytest.ini": "[pytest]\n", ".coveragerc": "[run]\npatch = subprocess\n", "pkg/__init__.py": "",
+                      "pkg/lib.py": PATCHED_LIB, "tests/__init__.py": "", "tests/test_children.py": PATCHED_TESTS,
+                      "conftest.py": PATCHED_CONFTEST}.items():
+        (tmp_path / rel).parent.mkdir(parents=True, exist_ok=True)
+        (tmp_path / rel).write_text(text)
+    out = _run(tmp_path)
+    ran = {t: _lib(out, t) for t in ("test_dash_e", "test_shell", "test_plain_child", "test_fixture_1", "test_fixture_2",
+                                     "test_plain")}
+    assert {t: ls & {2, 6, 10, 14, 18} for t, ls in ran.items()} == {
+        "test_dash_e": {2}, "test_shell": {6}, "test_plain_child": {10}, "test_fixture_1": {14}, "test_fixture_2": {14},
+        "test_plain": {18}}
+    assert not any(22 in _lib(out, t) for t in ran)  # the session's own child is no test's
+    assert 22 in out.everywhere.get("pkg/lib.py", set())
+    # no function's body counts as run outside the tests: a change there would run every one
+    assert not out.everywhere.get("pkg/lib.py", set()) & {2, 6, 10, 14, 18}
+    # what couldn't say it saved its coverage still runs on every change (test_plain, the last one to run:
+    # the session's child counts as started by it)
+    assert sorted(out.unrecorded) == [T + "test_dash_e", T + "test_fixture_1", T + "test_fixture_2", T + "test_plain"]
