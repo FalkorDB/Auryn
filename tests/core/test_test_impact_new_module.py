@@ -18,7 +18,7 @@ from auryn.core import ingest, new_module, test_collect, test_impact
 from auryn.core.graph_client import GraphWriter
 
 A = '''\
-from ns.core import b
+from ns.kit import b
 
 
 def run():
@@ -30,17 +30,17 @@ def other():
 '''
 FILES = {
     "pyproject.toml": '[project]\nname = "proj"\nversion = "0"\n\n[tool.pytest.ini_options]\npythonpath = ["src"]\n',
-    "src/ns/core/__init__.py": "",
-    "src/ns/core/a.py": A,
-    "src/ns/core/b.py": "def value():\n    return 1\n",
-    "src/ns/core/c.py": "try:\n    from ns.core import speed\nexcept ImportError:\n    speed = None\n\n\n"
+    "src/ns/kit/__init__.py": "",
+    "src/ns/kit/a.py": A,
+    "src/ns/kit/b.py": "def value():\n    return 1\n",
+    "src/ns/kit/c.py": "try:\n    from ns.kit import speed\nexcept ImportError:\n    speed = None\n\n\n"
                         "def fast():\n    return speed is None\n",
-    "src/ns/core/d.py": "def alone():\n    return 4\n",
-    "src/ns/top.py": "from ns.core import a\n\n\ndef top():\n    return a.other()\n",
-    "tests/test_a.py": "from ns.core import a\n\n\ndef test_run():\n    assert a.run() == 2\n\n\ndef test_other():\n    assert a.other() == 5\n",
+    "src/ns/kit/d.py": "def alone():\n    return 4\n",
+    "src/ns/top.py": "from ns.kit import a\n\n\ndef top():\n    return a.other()\n",
+    "tests/test_a.py": "from ns.kit import a\n\n\ndef test_run():\n    assert a.run() == 2\n\n\ndef test_other():\n    assert a.other() == 5\n",
     "tests/test_top.py": "from ns import top\n\n\ndef test_top():\n    assert top.top() == 5\n",
-    "tests/test_c.py": "from ns.core import c\n\n\ndef test_fast():\n    assert c.fast() in (True, False)\n",
-    "tests/test_d.py": "from ns.core import d\n\n\ndef test_alone():\n    assert d.alone() == 4\n",
+    "tests/test_c.py": "from ns.kit import c\n\n\ndef test_fast():\n    assert c.fast() in (True, False)\n",
+    "tests/test_d.py": "from ns.kit import d\n\n\ndef test_alone():\n    assert d.alone() == 4\n",
     "tests/test_tree.py": "from pathlib import Path\n\n\ndef test_every_file_ends_with_a_newline():\n"
                           "    for f in (Path(__file__).parents[1] / 'src').rglob('*.py'):\n"
                           "        assert f.read_text()[-1:] in ('', '\\n')\n",
@@ -94,50 +94,50 @@ def select(graph, tmp_path, monkeypatch):
 
 
 def _uses(statement, call="extra.more()"):
-    return A.replace("from ns.core import b\n", f"from ns.core import b\n{statement}\n").replace("b.value() + 1", f"b.value() + {call}")
+    return A.replace("from ns.kit import b\n", f"from ns.kit import b\n{statement}\n").replace("b.value() + 1", f"b.value() + {call}")
 
 
 @pytest.mark.parametrize("a", [
-    _uses("from ns.core import extra"),
+    _uses("from ns.kit import extra"),
     _uses("from . import extra"),
-    _uses("from ns.core import (\n    b as _b,  # (kept)\n    extra,\n)"),
-    _uses("from ns.core.extra import more", "more()"),
-    _uses("import importlib", 'importlib.import_module("ns.core.extra").more()'),
+    _uses("from ns.kit import (\n    b as _b,  # (kept)\n    extra,\n)"),
+    _uses("from ns.kit.extra import more", "more()"),
+    _uses("import importlib", 'importlib.import_module("ns.kit.extra").more()'),
 ], ids=["from-package", "relative", "parenthesized", "from-module", "by-string"])
 def test_a_new_module_runs_the_tests_that_can_load_it(select, a):
-    sel = select({"src/ns/core/extra.py": EXTRA, "src/ns/core/a.py": a})
+    sel = select({"src/ns/kit/extra.py": EXTRA, "src/ns/kit/a.py": a})
     assert not sel["run_all"], sel["run_all"]
     assert {"tests/test_a.py::test_run"} <= set(sel["tests"]) <= LOADING | {TREE}
 
 
 def test_through_the_modules_loading_it_and_the_tests_reading_the_tree(select):
-    sel = select({"src/ns/core/extra.py": EXTRA, "src/ns/core/a.py": _uses("from ns.core import extra")})
+    sel = select({"src/ns/kit/extra.py": EXTRA, "src/ns/kit/a.py": _uses("from ns.kit import extra")})
     assert set(sel["tests"]) == LOADING | {TREE}  # test_top loads it through ns.top and a
 
 
 def test_a_module_an_unchanged_file_was_ready_to_import(select):
-    """`try: from ns.core import speed`: the new file changes what that import does."""
-    sel = select({"src/ns/core/speed.py": "FAST = 1\n"})
+    """`try: from ns.kit import speed`: the new file changes what that import does."""
+    sel = select({"src/ns/kit/speed.py": "FAST = 1\n"})
     assert not sel["run_all"] and set(sel["tests"]) == {"tests/test_c.py::test_fast", TREE}
 
 
 def test_one_nothing_loads_runs_only_the_tests_reading_the_tree(select):
-    sel = select({"src/ns/core/extra.py": EXTRA})
+    sel = select({"src/ns/kit/extra.py": EXTRA})
     assert not sel["run_all"] and set(sel["tests"]) == {TREE}
     assert any("extra" in f for f in sel["uncovered"])  # (still flagged: no test runs it)
 
 
 EVERY = LOADING | {"tests/test_c.py::test_fast", "tests/test_d.py::test_alone", TREE}
-DISCOVERS = ("import importlib\nimport pkgutil\n\nimport ns.core\n\n\ndef load():\n"
-             "    return [importlib.import_module(f'ns.core.{m.name}') for m in pkgutil.iter_modules(ns.core.__path__)]\n")
+DISCOVERS = ("import importlib\nimport pkgutil\n\nimport ns.kit\n\n\ndef load():\n"
+             "    return [importlib.import_module(f'ns.kit.{m.name}') for m in pkgutil.iter_modules(ns.kit.__path__)]\n")
 
 
 @pytest.mark.parametrize("change, more", [
-    ({"src/ns/core/extra.py": EXTRA}, {"src/ns/found.py": DISCOVERS}),
-    ({"src/ns/core/extra.py": EXTRA}, {"pyproject.toml": FILES["pyproject.toml"].replace(
-        "\n[tool", '\n[project.entry-points."ns.plugins"]\nx = "ns.core.extra:more"\n\n[tool')}),
-    ({"src/ns/core/extra.py": EXTRA, "src/ns/core/d.py": "from ns.core import extra\n\n\ndef alone():\n    return 3 + extra.more()\n"},
-     {"tests/conftest.py": "from ns.core import d  # noqa: F401\n"}),
+    ({"src/ns/kit/extra.py": EXTRA}, {"src/ns/found.py": DISCOVERS}),
+    ({"src/ns/kit/extra.py": EXTRA}, {"pyproject.toml": FILES["pyproject.toml"].replace(
+        "\n[tool", '\n[project.entry-points."ns.plugins"]\nx = "ns.kit.extra:more"\n\n[tool')}),
+    ({"src/ns/kit/extra.py": EXTRA, "src/ns/kit/d.py": "from ns.kit import extra\n\n\ndef alone():\n    return 3 + extra.more()\n"},
+     {"tests/conftest.py": "from ns.kit import d  # noqa: F401\n"}),
     ({"src/ns/__init__.py": "X = 1\n"}, {}),
     ({"conftest.py": "X = 1\n"}, {}),
 ], ids=["listed-by-pkgutil", "entry-point", "loaded-by-conftest", "package-init", "conftest"])
@@ -155,7 +155,7 @@ def _loaders(path, files, configs=None):
 @pytest.mark.parametrize("text, loads", [
     ("import pkg.mod", True), ("import os, pkg.mod as m", True), ("import os, \\\n    pkg.mod", True),
     ("from pkg import other, \\\n    mod", True), ("if x:\n    from pkg.mod import f", True), ("try: import pkg.mod\nexcept E: pass", True),
-    ("from pkg import *", False), ("from pkg import model", False), ("import mod", False), ("x = 'mode'", False),
+    ("from pkg import (\n    other,  # (kept)\n    mod,\n)", True), ("from pkg import *", False), ("from pkg import model", False), ("import mod", False), ("x = 'mode'", False),
     ("try:\n    from pkg import mod; import os\nexcept E: pass", True), ("import os; import pkg.mod", True),
     ("patch('pkg.mod.f')", True), ('run([f"{here}/mod.py"])', True), ('NAMES = ["mod"]', True),
 ])
@@ -180,8 +180,11 @@ def test_a_command_is_no_plugin_but_an_entry_point_and_a_pytest_plugin_are():
     assert _loaders("pkg/mod.py", files, {"tox.ini": "[pytest]\naddopts = -p plugin\n"}) is None
 
 
+LISTS = "iter_" + "modules"  # (in two: this file is one of a repository whose own changes are selected so)
+
+
 @pytest.mark.parametrize("files", [
-    {"src/found.py": "from pkgutil import iter_modules as discover\nimport pkg\nLIST = discover(pkg.__path__)"},
+    {"src/found.py": f"from pkgutil import {LISTS} as discover\nimport pkg\nLIST = discover(pkg.__path__)"},
     {"src/sitecustomize.py": "from pkg import mod"},
     {"setup.py": "from pkg import mod"},
     {"src/plugs/__init__.py": "", "src/plugs/one.py": "from pkg import mod",
@@ -194,6 +197,12 @@ def test_what_any_process_may_load_is_not_told(files):
 def test_another_folders_build_script_is_only_one_more_file():
     files = {"src/pkg/__init__.py": "", "demo/setup.py": "from pkg import mod"}
     assert _loaders("src/pkg/mod.py", files) == {"demo/setup.py"}
+
+
+def test_a_name_computed_from_the_projects_data():
+    files = {"src/pkg/mod.py": "", "src/pkg/__init__.py": "", "src/load.py": "import_module(f'pkg.{name}')"}
+    assert new_module.Loaders(files, {}, lambda: ['{"on": ["mod"]}']).of("src/pkg/mod.py") == {"src/load.py"}
+    assert new_module.Loaders(files, {}, lambda: ['{"on": ["model"]}']).of("src/pkg/mod.py") == set()
 
 
 def test_a_scripts_own_main_check_names_no_module():

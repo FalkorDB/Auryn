@@ -16,14 +16,14 @@ from __future__ import annotations
 import posixpath
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 
 # loaded by their place or name, by the interpreter, a runner or a build
 _BY_PLACE = {"__init__.py", "__main__.py", "conftest.py", "sitecustomize.py", "usercustomize.py", "setup.py",
              "noxfile.py", "hatch_build.py", "build.py", "fabfile.py", "tasks.py", "dodo.py", "pavement.py", "manage.py"}
 _IMPORT = re.compile(
     r"(?:^|[:;])[ \t]*(?:"  # (`try: import x`, `import a; import b`)
-    r"from[ \t]+(?P<where>\.*[ \t]*[\w.]*)[ \t]+import[ \t]*(?P<what>\([^)]*\)|(?:[^\n\\;]|\\\r?\n)*)"
+    r"from[ \t]+(?P<where>\.*[ \t]*[\w.]*)[ \t]+import[ \t]*(?P<what>\((?:#[^\n]*|[^)#])*\)|(?:[^\n\\;]|\\\r?\n)*)"
     r"|import[ \t]+(?P<mods>(?:[^\n\\;]|\\\r?\n)*))", re.M)
 _COMMENT = re.compile(r"#[^\n]*")
 _NAME = re.compile(r"[^\W\d][\w]*(?:\s*\.\s*[^\W\d][\w]*)*")
@@ -40,6 +40,8 @@ _OWN_PLACE = re.compile(r"__file__|\bcwd\s*\(|\bgetcwd\b|__path__|importlib[. ]+
 _CLIMBS = re.compile(r"\bparents\s*\[|\.parent\s*\.\s*parent|dirname\(\s*(?:os\.path\.)?dirname|\.\.[/\"']|\bpardir\b"
                      r"|show-toplevel|\bcwd\s*\(|\bgetcwd\b")
 CONFIGS = re.compile(r"(^|/)(pyproject\.toml|setup\.cfg|setup\.py|tox\.ini|\.?pytest\.(?:ini|toml)|entry_points\.txt)$")
+DATA = re.compile(r"\.(?:json|toml|ya?ml|ini|cfg|txt|csv)$")
+_WORD = re.compile(r"[^\W\d]\w*")
 # a command's entry point loads its module in a process of its own, which a test starting it is credited with
 _COMMANDS = re.compile(r"^[ \t]*\[(?:project\.(?:gui-)?scripts|tool\.poetry\.scripts|console_scripts|gui_scripts)\][^\n]*\n"
                        r"(?:(?![ \t]*\[)[^\n]*(?:\n|\Z))*", re.M)
@@ -110,15 +112,20 @@ def _lists_its_package(text: str, path: str) -> bool:
 
 
 class Loaders:
-    """`texts`: every Python file of the repository, with the change; `configs`: its CONFIGS files."""
+    """`texts`: every Python file of the repository, with the change; `configs`: its CONFIGS files; `data`:
+    its other files a program may read names from (DATA), asked for when one imports a name it computes."""
 
-    def __init__(self, texts: Mapping[str, str], configs: Mapping[str, str]) -> None:
+    def __init__(self, texts: Mapping[str, str], configs: Mapping[str, str],
+                 data: Callable[[], Iterable[str]] = tuple) -> None:
         self.texts = texts
         self.configs = "\n".join(_COMMANDS.sub("", re.sub(r"^[ \t]*[#;][^\n]*", "", t, flags=re.M)) for t in configs.values())
         self.by_name: dict[str, set[str]] = defaultdict(set)
         for f, t in texts.items():
             for name in _imported(f, t):
                 self.by_name[name].add(f)
+        # what imports a name it computes may read it from the project's data (a list of plugins in a JSON file)
+        self.computed = {f for f, t in texts.items() if _BY_COMPUTED.search(t)}
+        self.words = set().union(*(_WORD.findall(t) for t in data())) if self.computed else set()
         # (kept apart once: a change may add thousands of files)
         self.listers = {f: t for f, t in texts.items() if _LISTS_MODULES.search(t)}
         self.placed = {f: (_CLIMBS.search(t) is not None, LISTS_FILES.search(t) is not None)
@@ -132,10 +139,9 @@ class Loaders:
         for f, t in texts.items():
             for name in _BY_STRING.findall(t):
                 self.alone[name].add(f)
-            computed = _BY_COMPUTED.search(t) is not None
             for string in set(_NAME_STRING.findall(t)):
                 parts = [x for x in re.split(r"[./:{}]+", string) if x]
-                if len(parts) == 1 and computed:
+                if len(parts) == 1 and f in self.computed:
                     self.alone[parts[0]].add(f)
                 for k, x in enumerate(parts):
                     self.named[(x,)].add(f)
@@ -152,8 +158,9 @@ class Loaders:
 
     def direct(self, path: str) -> set[str]:
         """The files loading the new file `path` themselves (a string may give its name alone: a list
-        of modules to import)."""
-        return (self._loading(path) | self.named.get((_dotted(path).split(".")[-1],), set())) - {path}
+        of modules to import, in a file of data too)."""
+        name = _dotted(path).split(".")[-1]
+        return (self._loading(path) | self.named.get((name,), set()) | (self.computed if name in self.words else set())) - {path}
 
     def _loaded_by_place(self, f: str, new: str) -> bool:
         """Whether something no import shows may load `f`, for any test: the interpreter, or the build of
@@ -187,8 +194,8 @@ class Loaders:
         return seen - {path}
 
     def scanning(self, path: str, is_test) -> set[str]:
-        """The files that may read `path` as a file of the tree (where they say LISTS_FILES): those listing files of a folder it is in,
-        found from their own place or the repository's top. A test file (`is_test`) reaching out of its
+        """The files that may read `path` as a file of the tree (where they say LISTS_FILES): those listing
+        files of a folder it is in, found from their own place or the repository's top. A test file (`is_test`) reaching out of its
         folder counts though it lists none: it may hand the folder to the code it tests."""
         top = {path.split("/")[0], ".", "*", "**"}
         out = {f for f, first in self.from_here.items() if first & top}

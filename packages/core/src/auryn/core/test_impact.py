@@ -6210,7 +6210,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             texts = {f: raw_text(f) for f in files if f.endswith(".py")}
             configs = {f: raw_text(f) for f in files if new_module.CONFIGS.search(f)}
             unread = not files or None in texts.values() or None in configs.values()
-            loaders.append(None if unread else new_module.Loaders(texts, configs))  # type: ignore[arg-type]
+            loaders.append(None if unread else new_module.Loaders(  # type: ignore[arg-type]
+                texts, configs, lambda: (raw_text(f) or "" for f in files if new_module.DATA.search(f))))
         found = loaders[0].of(path) if loaders[0] is not None else None
         if loaders[0] is None or found is None or path in moved_in:
             return None
