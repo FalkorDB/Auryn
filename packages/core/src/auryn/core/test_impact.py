@@ -6476,15 +6476,33 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         return f in importers_of(path) or names_module(f, stem)
 
     def reflects(f: str, path: str) -> bool:
-        """Whether file `f` looks names of module `path` up by a name it computes: `getattr(mod, ...)`,
-        `vars(mod)`, `mod.__dict__`, `setattr(mod, ...)`, `inspect.getmembers(mod)` -- on the module
-        under its own name, in a file that imports it or names it."""
+        """Whether file `f` looks names of module `path` up by a name it computes -- `getattr(mod, key)`,
+        `vars(mod)`, `mod.__dict__`, `inspect.getmembers(mod)` -- on the module under its own name.
+        (`monkeypatch.setattr(mod, "NAME", ...)` spells the name: may_name sees it.)"""
+        import ast
+
         stem = posixpath.basename(posixpath.dirname(path) if path.endswith("/__init__.py") else path[:-3])
-        text = text_of(f)
-        if not re.search(rf"\b{re.escape(stem)}\b", text):
+        if not re.search(rf"\b{re.escape(stem)}\b", text_of(f)):
             return False
-        return re.search(rf"\b(?:getattr|setattr|hasattr|vars|getmembers)\s*\(\s*{re.escape(stem)}\b"
-                         rf"|\b{re.escape(stem)}\s*\.\s*__dict__\b", text) is not None
+        lay = layout(f)
+        if lay is None:
+            return True
+
+        def is_mod(n) -> bool:
+            return (isinstance(n, ast.Name) and n.id == stem) or (isinstance(n, ast.Attribute) and n.attr == stem)
+
+        for n in ast.walk(lay.tree):
+            if isinstance(n, ast.Attribute) and n.attr == "__dict__" and is_mod(n.value):
+                return True
+            if not isinstance(n, ast.Call) or not n.args or not is_mod(n.args[0]):
+                continue
+            fn = n.func.id if isinstance(n.func, ast.Name) else n.func.attr if isinstance(n.func, ast.Attribute) else ""
+            if fn in ("vars", "getmembers", "dir"):
+                return True
+            if fn in ("getattr", "setattr", "hasattr", "delattr") and not (
+                    len(n.args) > 1 and isinstance(n.args[1], ast.Constant) and isinstance(n.args[1].value, str)):
+                return True
+        return False
 
     importers_cache: dict[str, set[str]] = {}
 
