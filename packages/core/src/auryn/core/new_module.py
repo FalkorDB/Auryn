@@ -108,6 +108,10 @@ class Loaders:
         for f, t in texts.items():
             for name in _imported(f, t):
                 self.by_name[name].add(f)
+        # (kept apart once: a change may add thousands of files)
+        self.listers = {f: t for f, t in texts.items() if _LISTS_MODULES.search(t)}
+        self.placed = {f: (_CLIMBS.search(t) is not None, LISTS_FILES.search(t) is not None)
+                       for f, t in texts.items() if _OWN_PLACE.search(t)}
         # the files with a string that is a dotted name or a path (`"pkg.mod"`, `f"{pkg}.mod"`,
         # `"pkg/mod.py"`, `"mod"`), by each of its parts, and each two in a row
         self.named: dict[tuple[str, ...], set[str]] = defaultdict(set)
@@ -122,7 +126,7 @@ class Loaders:
         """The files loading `path`, directly or through others; None when that can't be told."""
         if not path.endswith(".py") or posixpath.basename(path) in _BY_PLACE or path not in self.texts:
             return None
-        if any(f != path and _lists_its_package(t, path) for f, t in self.texts.items()):
+        if any(f != path and _lists_its_package(t, path) for f, t in self.listers.items()):
             return None
         seen, todo = {path}, [path]
         while todo:
@@ -143,11 +147,11 @@ class Loaders:
         found from their own place or the repository's top. A test file (`is_test`) reaching out of its
         folder counts though it lists none: it may hand the folder to the code it tests."""
         out = set()
-        for f, t in self.texts.items():
-            if f == path or not _OWN_PLACE.search(t):
+        for f, (climbs, lists) in self.placed.items():
+            folder = posixpath.dirname(f)
+            if f == path:
                 continue
-            climbs, folder = _CLIMBS.search(t) is not None, posixpath.dirname(f)
-            if LISTS_FILES.search(t):
+            if lists:
                 if climbs or not folder or path.startswith(folder + "/"):
                     out.add(f)
             elif climbs and is_test(f):

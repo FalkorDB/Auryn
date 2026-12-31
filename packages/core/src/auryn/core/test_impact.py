@@ -6192,6 +6192,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         return leftover
 
     loaders: list[new_module.Loaders | None] = []
+    moved_in: set[str] = set()  # the files the diff renames or copies
+    loading_tests: dict[tuple[frozenset[str], frozenset[str]], list[str] | None] = {}  # once per answer, as folder_tests
 
     def tests_loading_new(path: str) -> list[str] | None:
         """The tests a Python file new in the change can reach (new_module.Loaders): those of the files
@@ -6200,20 +6202,27 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         from auryn.core import impact
 
         if (not path.endswith(".py") or old_root is None or not (repo and sides) or _read(old_root, path) is not None
-                or raw_text(path) is None or _TEST_FILE.search(path) or path in impact._old_paths(sides.diff)
-                or path in _moved_away(sides.diff)[1]):
+                or raw_text(path) is None or _TEST_FILE.search(path)):
             return None
         if not loaders:
+            moved_in.update(impact._old_paths(sides.diff), _moved_away(sides.diff)[1])
             files = _file_inventory(source_root, repo, sides)
             texts = {f: raw_text(f) for f in files if f.endswith(".py")}
             configs = {f: raw_text(f) for f in files if new_module.CONFIGS.search(f)}
             unread = not files or None in texts.values() or None in configs.values()
             loaders.append(None if unread else new_module.Loaders(texts, configs))  # type: ignore[arg-type]
         found = loaders[0].of(path) if loaders[0] is not None else None
-        if loaders[0] is None or found is None:
+        if loaders[0] is None or found is None or path in moved_in:
             return None
         reading = loaders[0].scanning(path, lambda f: test_module(f) or looks_like_test_file(f)
                                       or _TEST_FILE.search(f) is not None) - found
+        key = frozenset(found), frozenset(reading)
+        if key not in loading_tests:
+            loading_tests[key] = tests_of_loading(found, reading)
+        return loading_tests[key]
+
+    def tests_of_loading(found: set[str], reading: set[str]) -> list[str] | None:
+        """The tests of `tests_loading_new`: `found` load the new file, `reading` may read it from the tree."""
         listing: list[str] = []  # what lists the files: those functions of a file, when that's all that does
         for f in sorted(reading):
             lines = text_of(f).split("\n")
