@@ -1416,7 +1416,7 @@ def _mark_per_object(graph, spans: dict[str, list[Span]], seen: dict[tuple[str, 
     under: dict[str, set[str]] = defaultdict(set)
     shared: set[str] = set()  # or read by a test the coverage doesn't name
     for (path, line), places in seen.items():
-        for f in owners.ids(path, [line]):
+        for f in owners.ids(path, [line]) if line else {s.id for s in spans.get(path, ())}:  # (0: the whole file)
             if places is None:
                 shared.add(f)
             else:

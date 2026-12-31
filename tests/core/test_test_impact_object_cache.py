@@ -415,6 +415,25 @@ def test_one_a_plugin_may_have_filled_before_the_watch_is_not_trusted(graph, rep
     assert _own(graph) == set(FRESH)
 
 
+def test_one_filled_before_the_watch_in_another_shard_is_not_trusted(graph, repo, monkeypatch, tmp_path):
+    """That shard's tests read the kept value unseen: it has no read of its own to report."""
+    root, r, _ = repo
+    head = _commit(r, root, {
+        "early.py": "from functools import cached_property\n\n\nclass Early:\n    @cached_property\n    def early(self):\n"
+                     "        return len('early')\n\n\nEARLY = Early()\n",
+        "primed.py": "from early import EARLY\n\nEARLY.early\n",
+        "tests/test_kept.py": "from early import EARLY\n\n\ndef test_kept():\n    assert EARLY.early == 5\n",
+        "tests/test_new.py": "from early import Early\n\n\ndef test_new():\n    assert Early().early == 5\n"}, "plugin")
+    ingest.ingest_repository(GraphWriter(graph), str(root), ref=head, project_name="repo", deep="off", embed="off")
+    for shard, options in (("new", "--ignore=tests/test_kept.py"), ("kept", "-p primed --ignore=tests/test_new.py")):
+        monkeypatch.setenv("PYTEST_ADDOPTS", options)
+        _collect(root, "--save", str(tmp_path / shard))
+    _merge(root, tmp_path / "new")
+    assert "early" in _own(graph)
+    _merge(root, tmp_path / "new", tmp_path / "kept")
+    assert "early" not in _own(graph)
+
+
 def test_the_mark_goes_when_the_cache_becomes_another(graph, repo):
     root, r, _ = repo
     _collect(root)

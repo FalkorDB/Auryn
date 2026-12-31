@@ -233,7 +233,10 @@ def pytest_sessionfinish(session):  # not at unconfigure: once this is over, xdi
     if _watch.end():
         _write(*({"at": at, "shared": at in _watch.shared, "lines": _watch.lines[at],
                   "tests": sorted(_watch.tests.get(at, ())), "under": sorted({_place(c) for c in codes})}
-                 for at, codes in sorted(_watch.under.items())), {"end": True})
+                 for at, codes in sorted(_watch.under.items())),
+               # line 0, the whole file: what was read of it before the watch, no other process can vouch for
+               *({"at": [f, 0], "shared": True, "lines": [], "tests": [], "under": []}
+                 for f in sorted(filter(None, _watch.before))), {"end": True})
     _watch.tool = None
 
 
@@ -256,7 +259,8 @@ def combine(a: dict[Place, set[Place] | None] | None,
 
 def read(prefix: str, root: str, ran=None) -> dict[Place, set[Place] | None] | None:
     """The plugin's files -> {(path under `root`, line) of a function seen to keep its result on the
-    object: the same of the code it was read under; None if on a shared object}. None: can't tell.
+    object: the same of the code it was read under; None if on a shared object}; line 0: any of the file's.
+    None: can't tell.
     `ran(node id, path, lines)`: whether the coverage shows any of these lines run by that test. A
     function it is false for, for one of its readers, counts as shared."""
     folder, base = os.path.split(prefix)
