@@ -6913,7 +6913,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             for node in nodes:  # (every definition of the name on that side: conservative)
                 if not _changes_nothing(node, names, trusted):
                     return False
-        return depth < 3 and all(effect_free(c, seen, depth + 1) for c in project)
+        return depth < 6 and all(effect_free(c, seen, depth + 1) for c in project)  # (a chain of helpers: to a depth)
 
     by_id_cache: dict[str, Span] = {}
 
@@ -7095,6 +7095,48 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     class_only: set[str] = set()
     called_out: set[str] = set()
     class_why: set[str] = set()  # the reasons it selects them by: they show no other function runs
+
+    def outside_readers(path: str, outside: list[tuple[int, int]], file_spans) -> list[Span]:
+        """The functions of a Python file that may read what changed outside them: those naming what the
+        changed statements bind (an import, an assignment), and those whose header (a decorator, a
+        default) the change touches. Every function when a changed statement binds nothing knowable (a
+        call run at load, a removal) or the file doesn't parse."""
+        import ast
+
+        lay = layout(path) if path.endswith(".py") else None
+        if lay is None or path in removed_outside:
+            return list(file_spans)
+        lines = {ln for lo, hi in outside for ln in range(lo, hi + 1)}
+        names: set[str] = set()
+        headers: set[tuple[str, int]] = set()
+        for st in lay.tree.body:  # (every line of code is some top-level statement's)
+            first = min([st.lineno] + [d.lineno for d in getattr(st, "decorator_list", ())])
+            if not lines & set(range(first, (st.end_lineno or st.lineno) + 1)):
+                continue
+            if isinstance(st, (ast.Import, ast.ImportFrom)):
+                names |= {(a.asname or a.name).split(".")[0] for a in st.names}
+                if any(a.name == "*" for a in st.names):
+                    return list(file_spans)
+            elif isinstance(st, (ast.Assign, ast.AnnAssign, ast.AugAssign)) and all(
+                    isinstance(t, ast.Name) for t in (st.targets if isinstance(st, ast.Assign) else [st.target])):
+                names |= {t.id for t in (st.targets if isinstance(st, ast.Assign) else [st.target])}
+            elif isinstance(st, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                headers.add((st.name, st.lineno))
+                names.add(st.name)  # (what calls it, or reads it, sees the new header)
+            else:
+                return list(file_spans)
+        readers = []
+        nodes = [n for n in ast.walk(lay.tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))]
+        for sp in file_spans:
+            node = next((n for n in nodes if n.name == sp.name.rsplit(".", 1)[-1]
+                         and sp.lo <= n.lineno <= sp.hi), None)
+            if node is None:
+                readers.append(sp)  # (not found: kept)
+            elif (node.name, node.lineno) in headers or any(
+                    (isinstance(x, ast.Name) and x.id in names) or (isinstance(x, ast.Attribute) and x.attr in names)
+                    for x in ast.walk(node)):
+                readers.append(sp)
+        return readers
 
     def once_per_process(group: dict[str, Span]) -> None:
         """Of these functions, those that run once per process (`_order_dependent`): their coverage
@@ -7342,7 +7384,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(f:Entity {{id: id}}) "
                                             "RETURN DISTINCT t.test_ids", [s.id for s in file_spans or ()]):
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function, read by its functions")
-                load_readers.update({s.id: s for s in file_spans or ()})  # (and one run once per process)
+                load_readers.update({s.id: s for s in outside_readers(path, outside, file_spans or ())})
             if outside and at_import and not covering and path not in sel.run_all:
                 # its constants ran at import: the tests running the file's functions read them;
                 # none known, every test module may import them (see ingest_coverage)
@@ -7350,7 +7392,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                      "RETURN DISTINCT t.test_ids", [s.id for s in file_spans or ()])
                 for (tids,) in users:
                     sel.add(tids, f"{path}:{outside[0][0]} outside any function, read by its functions")
-                load_readers.update({s.id: s for s in file_spans or ()})
+                load_readers.update({s.id: s for s in outside_readers(path, outside, file_spans or ())})
                 if not users:
                     # nothing of its own to run (dataclasses, constants): what uses it does -- the
                     # tests importing it, and those running code of the files using it; with no
