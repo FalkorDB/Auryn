@@ -5435,7 +5435,26 @@ def _repo_files(repo: str, rev: str | None) -> list[str]:
     return [f for f in out.decode("utf-8", "surrogateescape").split("\0") if f]
 
 
-@lru_cache(maxsize=2)  # (asked for each file new in a diff)
+@lru_cache(maxsize=2)  # (asked for each file of a diff)
+def _moves(diff: str) -> dict[str, str]:
+    """{new path: old path} of the files a diff renames, edited or not."""
+    from auryn.core.impact import diff_header_path
+
+    def path(raw: str) -> str | None:  # (no a/ b/ prefix here; quoted as a header path is)
+        return diff_header_path('"a/' + raw[1:]) if raw.startswith('"') else raw.rstrip("\r")
+    return {path(new): path(old) for old, new in re.findall(r"^rename from (.+)\nrename to (.+)$", diff, re.M)}
+
+
+def _import_name(path: str) -> tuple[frozenset[str], frozenset[str]]:
+    """The words of the name an import gives a source file, and of its folder's: `kit/first.py`,
+    `kit/first/__init__.py`, `kit/first/index.ts` and `kit/first/any.go` are `first` of `kit`."""
+    folder, base = posixpath.split(path)
+    if base.split(".")[0] in ("__init__", "index", "mod") or base.endswith(".go"):
+        folder, base = posixpath.split(folder)
+    return (frozenset(re.findall(r"\w+", base.split(".")[0])),
+            frozenset(re.findall(r"\w+", posixpath.basename(folder))))
+
+
 def _moved_away(diff: str) -> tuple[list[str], list[str]]:
     """The old paths of the files a diff deletes or renames (`--- a/x` then `+++ /dev/null` or
     another path; `rename from x`, with or without a hunk), and the new paths of those it renames."""
@@ -6217,7 +6236,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         if not inventory or base in _BUILD_SCRIPTS | {"__init__.py"}:
             sel.run_all.append(path)
             return True
-        word = _words([stem])
+        word, came_from = _words([stem]), _moves(sides.diff).get(path)
         for f in inventory:
             config = _CONFIG_FILE.search(f) and not _CI_CONFIG.search(f)
             if f == path or not (config and f not in changed or f.endswith(".py")):  # (a changed one: its own rules)
@@ -6227,8 +6246,12 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             if text is not None and not (stem in text and word.search(text)) and (
                     config or again or not _LISTS_WORD.search(text)):
                 continue
+            # (moved: another file of its name, the one it was or one elsewhere, is no name of it)
+            other = bool(text is not None and came_from) and not names_import(f, path, came_from)
+            if other and config:
+                continue
             found = None if text is None or config else _load_sites(text, f)
-            unread, sites = found is None, [x for x in found or () if not x[2] or any(map(word.search, x[2]))]
+            unread, sites = found is None, [x for x in found or () if not x[2] or not other and any(map(word.search, x[2]))]
             named = named or any(runs_site(f, at) for at in {at for _, at, names in sites if any(
                 _names_module(n, path) for n in names)})
             defs = {at for ln, at, _ in sites if not any(r[0] <= ln <= r[1] for r in changed.get(f, ()) if isinstance(r, tuple))}
@@ -6247,7 +6270,61 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             else:
                 sel.run_all.append(f"{path} ({f} may load it)")
                 return True
-        return named and path not in _moved_away(sides.diff)[1]
+        return named and not came_from
+
+    def select_moved(path: str, old: str) -> None:
+        """For a file the change renames, edited or not, whose code no changed line shows: the tests that ran
+        its code (under its old path, or the new one a resync gave it), those importing it by its new path,
+        and those running unchanged code that still names the old one, which is gone: an import, a string.
+        A conftest or a build script: those of both its folders."""
+        if {posixpath.basename(path), posixpath.basename(old)} & _BUILD_SCRIPTS:
+            for p in (old, path):
+                by_folder(p, _non_code_scope(p))
+        for f in (path, old):
+            loading.update((s.id, s) for s in ran_of(spans.get(f, ())))
+        for (tids,) in _rows(graph, f"UNWIND $ids AS id MATCH (t)-[:{COVERS}]->(:Entity {{id: id}}) RETURN DISTINCT t.test_ids",
+                             [modules[f] for f in (path, old) if f in modules]):
+            sel.add([r for r in tids or () if live(r)], f"ran {path}, moved from {old}")
+        sel.add(live_importers(path), f"imports {path}, moved from {old}")
+        select_naming(old, f"names {old}, moved to {path}", f"run code naming {old}, moved to {path}", any_language=True)
+        if {path, old} & (set(spans) | set(modules)):  # (a source file)
+            if path.endswith(".py") and not test_module(path) and not {posixpath.basename(path)} & (_BUILD_SCRIPTS | {"__init__.py"}):
+                select_loaders(path)
+            users = [f for f in sorted(may_import(old)) if f not in (path, old) and names_import(f, old, path)]
+            select_reading(old, users, f"run code still importing {old}, moved to {path}")
+
+    imported: dict[str, tuple[set[str], list[set[str]]]] = {}
+    files_with: dict[str, set[str]] = {}  # a word -> the files of code with it (a folder, by "its path/": its files)
+
+    def may_import(path: str) -> set[str]:
+        """The files of code with every word of `path`'s name, or beside a Go file: read once for all moves."""
+        if not files_with:
+            for f in set(spans) | set(modules) | set(test_files_of()):
+                for w in {posixpath.dirname(f) + "/", *import_words(f)[0]}:
+                    files_with.setdefault(w, set()).add(f)
+        name = _import_name(path)[0]
+        found = set.intersection(*(files_with.get(w, set()) for w in name)) if name else set()
+        return found | (files_with.get(posixpath.dirname(path) + "/", set()) if path.endswith(".go") else set())
+
+    def import_words(f: str) -> tuple[set[str], list[set[str]]]:
+        """The words of `f`'s imports and strings (Python) or of its code: all, and those of each (or each line)."""
+        if f not in imported:
+            text = text_of(f)
+            sites = _load_sites(text, f) if f.endswith(".py") else None
+            parts = (["\n".join(ns) for _, _, ns in sites] if sites is not None
+                     else _without_comments(text, f).split("\n"))
+            words = [set(re.findall(r"\w+", p)) for p in parts]
+            imported[f] = (set().union(*words), words)
+        return imported[f]
+
+    def names_import(f: str, path: str, other: str) -> bool:
+        """Whether `f` names `path` as an import does, in an import or a string (Python), or in a line of its
+        code. `other`, the path a move gave it or took from it, may have the same name in another folder:
+        then with its folder's name beside it, or from a file of that folder."""
+        (name, folder), (every, words) = _import_name(path), import_words(f)
+        if posixpath.dirname(f) == posixpath.dirname(path) and (path.endswith(".go") or name and name <= every):
+            return True  # (beside it: a Go package's files need no import)
+        return bool(name) and name <= every and (_import_name(other)[0] != name or any(name | folder <= w for w in words))
 
     def runs_site(f: str, at: int) -> bool:
         """Whether tests are known to run file `f`'s function at line `at` (0: what it does as it loads)."""
@@ -7146,6 +7223,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                                                                   _read(source_root, manifest)):
                 del changed[manifest]  # the lockfile says what its new versions moved
 
+    for path, old in _moves(sides.diff).items() if sides is not None else ():
+        select_moved(path, old)
     for path, why in _build_time_changes(changed, source_root, repo, sides).items():
         sel.run_all.append(f"{path} ({why})")
 

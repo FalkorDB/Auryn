@@ -710,6 +710,8 @@ those importing it. Every test runs when such code is outside any function of an
 `conftest.py`, in a configuration file or in a file no coverage measured. A new file no code a test runs
 imports, or names by its module or path, is one a framework may load by its place: its folder's tests
 run, or every test.
+A file renamed or moved, edited or not, selects the tests that ran its code, those importing it, and those
+running code that still names its old path (an import, a string).
 The coverage is that of the build and platform it was recorded on: code only another feature set or
 architecture runs looks untested there, as code they alone run in a measured file looks unrun. Record
 each in a shard of its own and `--merge` them, and only what every shard saw unrun counts; a CI
