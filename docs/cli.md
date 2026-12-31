@@ -703,6 +703,11 @@ which a test was skipped or wrote no report, or one of only part of the suite or
 file untested; a test that failed doesn't stop it, its report counted (it runs on every change, "failed
 last run") (pytest's coverage tells its own: the files of its `source` that no test ran a
 line of); a file no report has at all (not built with coverage) still widens to the folders above it.
+A new Python file also selects the tests that ran unchanged code which may load it: code naming it (an
+import, a string), or loading or listing files by a computed name (`pkgutil.iter_modules`,
+`import_module(name)`, `glob`, `os.listdir`). Every test runs when such code is outside any function of a
+module, in a `conftest.py`, in a configuration file or in a file no coverage measured, and when nothing
+names the new file.
 The coverage is that of the build and platform it was recorded on: code only another feature set or
 architecture runs looks untested there, as code they alone run in a measured file looks unrun. Record
 each in a shard of its own and `--merge` them, and only what every shard saw unrun counts; a CI
