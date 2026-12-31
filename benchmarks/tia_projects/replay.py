@@ -1,0 +1,164 @@
+#!/usr/bin/env python3
+"""The test time Auryn's test-impact analysis saves on a real project, over its own merged changes.
+
+    replay.py PROJECT --auryn AURYN --out OUT.json [--changes 12]
+
+PROJECT is one of projects.json: an open source repository pinned at a commit. Coverage is recorded at the
+commit before the oldest change replayed; then each change is taken in order as the GitHub Action takes a
+pull request (copy main's graph, bring it to the change, `tests-for`), and main moves on as a push moves it
+(the tests the change selected are recorded again, or all of them).
+
+A change is one commit of the default branch that touches code and no build, dependency or CI file: such a
+file runs every test on purpose. Changes to documentation alone are left out as well: they would save
+everything and flatter the number.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import re
+import shutil
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+CODE = re.compile(r"\.(py|go|java)$")
+BUILD = re.compile(r"(^|/)(\.github/|\.circleci/|.*\.lock$|requirements[^/]*(/|$)|pyproject\.toml$|setup\.(py|cfg)$|go\.(mod|sum|work)$"
+                   r"|pom\.xml$|build\.gradle|tox\.ini$|pytest\.ini$|noxfile\.py$|Makefile$|\.pre-commit-config\.yaml$)")
+LOOK_BACK = 60
+
+
+def is_change(files: list[str]) -> bool:
+    return any(CODE.search(f) for f in files) and not any(BUILD.search(f) for f in files)
+
+
+def summarize(changes: list[dict]) -> dict:
+    """The project's numbers: means over the changes, each change counting the same."""
+    ts, ns = [c["time_share"] for c in changes], [c["test_share"] for c in changes]
+    return {"changes": len(changes), "time_saved": round(1 - statistics.mean(ts), 4),
+            "tests_saved": round(1 - statistics.mean(ns), 4), "median_time_saved": round(1 - statistics.median(ts), 4),
+            "run_all": sum(c["run_all"] is not None for c in changes)}
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("project")
+    ap.add_argument("--auryn", required=True)
+    ap.add_argument("--out", type=Path, required=True)
+    ap.add_argument("--work", type=Path, default=Path("tia-work"))
+    ap.add_argument("--changes", type=int, default=12)
+    a = ap.parse_args()
+    spec = json.loads((HERE / "projects.json").read_text())[a.project]
+    work = a.work.resolve()
+    root, py = work / a.project, work / "venv" / "bin" / "python"
+    shutil.rmtree(work, ignore_errors=True)
+    work.mkdir(parents=True)
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("AURYN_", "PYTEST_", "PYTHONPATH", "VIRTUAL_ENV"))}
+    env.update(AURYN_HOME=str(work / "home"), AURYN_AUTO_INSTALL="0", AURYN_EMBED="0",
+               PATH=os.pathsep.join([str(py.parent), env["PATH"]]))
+
+    def sh(*cmd, cwd=root, ok=(0,), graph="main", quiet=True):
+        p = subprocess.run(cmd, cwd=cwd, env={**env, "AURYN_GRAPH": graph}, text=True, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT if not quiet else subprocess.PIPE)
+        if p.returncode not in ok:
+            raise SystemExit(f"{' '.join(map(str, cmd))[:300]} exited {p.returncode}\n{(p.stdout + (p.stderr or ''))[-4000:]}")
+        return p.stdout
+
+    def git(*args):
+        return sh("git", *args).strip()
+
+    def log(msg):
+        print(f"[{time.time() - t0:5.0f} s] {msg}", flush=True)
+
+    t0 = time.time()
+    sh("git", "clone", "-q", f"https://github.com/{spec['repo']}", str(root), cwd=work)
+    git("checkout", "-q", spec["head"])
+    picked = []
+    for sha in git("log", "--first-parent", f"-{LOOK_BACK}", "--format=%H").split():
+        if len(picked) < a.changes and is_change(git("diff", "--name-only", f"{sha}^1", sha).split("\n")):
+            picked.append(sha)
+    picked.reverse()
+    base = git("rev-parse", f"{picked[0]}^1")
+    git("checkout", "-q", base)
+    sh("uv", "venv", "-q", "--python", "3.12", str(work / "venv"))
+    for cmd in spec["setup"]:
+        sh("bash", "-c", cmd.format(py=py))
+    (root / ".git/info/exclude").open("a").write("\n.auryn/\n")
+
+    def ingest(graph):
+        sh(a.auryn, "ingest", "repo", ".", "--ref", git("rev-parse", "HEAD"), "--project-name", a.project,
+           "--trigger", "manual", "--deep", "off", graph=graph)
+
+    def collect(*args):
+        out = sh(a.auryn, "coverage", "collect", "--path", ".", *args, quiet=False)
+        log(out.strip().splitlines()[-1][:400] if out.strip() else "recorded")
+
+    def select(graph, frm):
+        # exit code 3: every test
+        return json.loads(sh(a.auryn, "tests-for", "--base", frm, "--head", git("rev-parse", "HEAD"), "--json",
+                             ok=(0, 3), graph=graph))
+
+    log(f"{a.project} at {base[:10]}, {len(picked)} changes")
+    ingest("main")
+    collect()
+    changes = []
+    for sha in picked:
+        parent = git("rev-parse", f"{sha}^1")
+        if git("rev-parse", "HEAD") != parent:  # commits left out in between: main moves over them
+            at = git("rev-parse", "HEAD")
+            git("checkout", "-q", parent)
+            ingest("main")
+            advance(collect, select("main", at), work)
+        git("checkout", "-q", sha)
+        sh(a.auryn, "graph", "copy", "main", "pr", "--replace")
+        ingest("pr")
+        sel = select("pr", parent)
+        every, tm = bool(sel["run_all"]), sel.get("time") or {}
+        known = sel.get("known_tests") or 1
+        n = known if every else sel.get("selected_tests", len(sel["tests"]))
+        changes.append({
+            "sha": sha[:10], "subject": git("log", "-1", "--format=%s")[:80], "selected": n, "known": known,
+            "test_share": min(1.0, n / known),
+            "time_share": 1.0 if every or not tm.get("all_s") else min(1.0, tm["selected_s"] / tm["all_s"]),
+            "run_all": str(sel["run_all"][0])[:120] if every else None,
+            "why": why(sel)})
+        c = changes[-1]
+        log(f"{c['sha']} {c['selected']}/{c['known']} tests, {c['time_share']:.0%} of the time"
+            f"{' EVERY TEST: ' + c['run_all'] if every else ''} | {c['subject']}")
+        ingest("main")
+        advance(collect, sel, work)
+    result = {"project": a.project, "repo": spec["repo"], "head": spec["head"], **summarize(changes),
+              "seconds": round(time.time() - t0), "detail": changes}
+    a.out.write_text(json.dumps(result, indent=1) + "\n")
+    print(json.dumps({k: v for k, v in result.items() if k != "detail"}))
+    sh(a.auryn, "stop", ok=(0, 1, 2))
+    return 0
+
+
+def why(sel: dict) -> dict[str, int]:
+    """How many selected tests give each reason alone, the largest first: where over-selection comes from."""
+    out: dict[str, int] = {}
+    tests = sel["tests"] if isinstance(sel["tests"], dict) else {}
+    for reasons in tests.values():
+        kinds = {re.sub(r"[`'\"].*|\S*[/.]\S*.*", "...", str(r))[:60] for r in reasons}
+        k = kinds.pop() if len(kinds) == 1 else "several"
+        out[k] = out.get(k, 0) + 1
+    return dict(sorted(out.items(), key=lambda kv: -kv[1])[:5])
+
+
+def advance(collect, sel, work):
+    """main after the change landed: its coverage as the Action's push run leaves it."""
+    if sel["run_all"]:
+        collect()
+        return
+    tests = work / "tests.txt"
+    tests.write_text("".join(f"{t}\n" for t in sel["tests"]))
+    collect("--tests", str(tests), *(["--since", sel["diffed_from"]] if sel.get("diffed_from") else []))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

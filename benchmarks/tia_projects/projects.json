@@ -1,0 +1,16 @@
+{
+  "httpx": {"repo": "encode/httpx", "head": "e347fb5e93b91f7cf63a575f595f33db8d90fe20", "kind": "pytest",
+    "setup": ["uv pip install -q -p {py} -e .[brotli,cli,http2,socks,zstd] chardet pytest cryptography trio trio-typing trustme uvicorn"]},
+  "werkzeug": {"repo": "pallets/werkzeug", "head": "8c997aa1b7b7ebdf837be46896f26e1ac5d57ef9", "kind": "pytest",
+    "setup": ["uv pip install -q -p {py} -e . --group tests"]},
+  "networkx": {"repo": "networkx/networkx", "head": "ff26f6b8ed8ef327652ab195791981514c49adcc", "kind": "pytest",
+    "setup": ["uv pip install -q -p {py} -e .[default] pytest"]},
+  "black": {"repo": "psf/black", "head": "25038c7b9c4febfc3a9236d4b90f083bebcf3cc2", "kind": "pytest",
+    "setup": ["uv pip install -q -p {py} -e .[d] --group tests"]},
+  "scrapy": {"repo": "scrapy/scrapy", "head": "686e4eb6b65b1a3507141a6592f6bdffa7b14576", "kind": "pytest",
+    "setup": ["uv pip install -q -p {py} -e . attrs coverage pexpect pyftpdlib pygments pytest pytest-twisted sybil testfixtures uvloop httpx h2 pydantic"]},
+  "zap": {"repo": "uber-go/zap", "head": "4892335e05f14bce8a98a69a577fcf3844a42623", "kind": "go",
+    "setup": ["go mod download"]},
+  "jsoup": {"repo": "jhy/jsoup", "head": "d90d57521d931db7bf7ee464a4c0a1a9293db088", "kind": "maven",
+    "setup": ["mvn -q -B -DskipTests test-compile"]}
+}

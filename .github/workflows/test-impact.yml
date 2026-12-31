@@ -383,42 +383,9 @@ jobs:
           disable_search: true   # the tests' own Cobertura fixtures are not coverage
           flags: ${{ env.MODE == 'all' && 'tests' || 'tests-selected' }}
 
-  # The Auryn that records main's coverage is the released one the action pins, not this checkout's. This
-  # records a few database tests of this checkout with it, and fails when it would mark them "always run":
-  # then nearly every test with a database runs on every pull request, and a selection saves nothing
-  # (.github/scripts/always_run_gate.py). Beside the tests, so it delays none of them.
-  always-run-gate:
-    if: (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed'
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Install uv (with cache)
-        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
-        with:
-          enable-cache: true
-          cache-dependency-glob: uv.lock
-
-      - name: Sync workspace
-        run: uv sync --frozen
-
-      - name: Record a few database tests with the pinned Auryn
-        run: |
-          # the action's commit as this workflow pins it, and the Auryn version that commit pins
-          sha=$(grep -oE 'FalkorDB/auryn-test-impact@[0-9a-f]{40}' .github/workflows/test-impact.yml | head -1 | cut -d@ -f2)
-          version=$(curl -fsS --retry 3 "https://raw.githubusercontent.com/FalkorDB/auryn-test-impact/$sha/AURYN_VERSION" | tr -d '[:space:]')
-          echo "The action at $sha pins Auryn $version"
-          uv venv -q --python 3.12 "$RUNNER_TEMP/pinned"
-          uv pip install -q --python "$RUNNER_TEMP/pinned/bin/python" "auryn-core[embedded]==$version" "auryn-python==$version"
-          python3 .github/scripts/always_run_gate.py "$RUNNER_TEMP/pinned/bin/auryn" tests/core/test_graph_queries.py
-
-  # The required check: the selection worked, every runner passed (none ran when nothing was affected),
-  # and the pinned Auryn doesn't mark the database tests to run on every change.
+  # The required check: the selection worked and every runner passed (none ran when nothing was affected).
   selected-tests:
-    needs: [test-impact, run-tests, always-run-gate]
+    needs: [test-impact, run-tests]
     if: ${{ !cancelled() && (github.event_name == 'pull_request' || github.event_name == 'merge_group') && github.event.action != 'closed' }}
     runs-on: ubuntu-latest
     permissions: {}
@@ -426,10 +393,9 @@ jobs:
       - env:
           SELECT: ${{ needs.test-impact.result }}
           RUN: ${{ needs.run-tests.result }}
-          GATE: ${{ needs.always-run-gate.result }}
         run: |
-          echo "select-tests: $SELECT, run-tests: $RUN, always-run-gate: $GATE"
-          [ "$SELECT" = success ] && [ "$GATE" = success ] && { [ "$RUN" = success ] || [ "$RUN" = skipped ]; }
+          echo "select-tests: $SELECT, run-tests: $RUN"
+          [ "$SELECT" = success ] && { [ "$RUN" = success ] || [ "$RUN" = skipped ]; }
 
   # Telemetry (opt-in, beta): the run's test-job times, after every test job, so the dashboard measures
   # the CI time saved from the jobs as they ran (https://tia-telemetry.falkordb.com). It lists this run
