@@ -852,10 +852,10 @@ def test_a_test_disabled_outright_is_not_rerun(graph, tmp_path):
     assert test_impact.select_tests(graph, {}).tests == {}
 
 
-def test_a_skipped_mark_goes_only_when_every_id_of_the_test_ran(graph, tmp_path):
+def test_a_skipped_mark_goes_from_each_id_of_the_test_that_ran(graph, tmp_path):
     """One node can stand for several runner ids (a test method inherited by two subclasses). One
-    of them skipped keeps the mark until a run sees each id run: a run of the other one only, or
-    a run seen in the junit report with no coverage context of its own, says nothing of the first."""
+    of them skipped marks every id not seen to run, each until a run sees it run -- in the junit
+    report too, with no coverage context of its own; a run of the other one says nothing of it."""
     root, _ = _repo(tmp_path)
     _ingest(graph, root)
     area = "pkg/tests/test_lib.py::test_area"
@@ -865,11 +865,14 @@ def test_a_skipped_mark_goes_only_when_every_id_of_the_test_ran(graph, tmp_path)
     test_impact.ingest_coverage(graph, {area: {}}, unmeasured=[area])
     assert test_impact.select_tests(graph, {}).tests == {area: ["skipped when recorded"],
                                                          area + "_gpu": ["skipped when recorded"]}
-    # `area` ran again, but not `area_gpu`, whose own run is unknown: the mark stays
+    # `area` ran again, but not `area_gpu`, whose own run is unknown: its mark stays
     graph.query("MATCH (t:Entity) WHERE t.name = 'test_area' SET t.test_ids = [$a, $b]",
                 {"a": area, "b": area + "_gpu"})
     test_impact.ingest_coverage(graph, {area: COVERAGE[area]}, measured=[area])
-    assert area in test_impact.select_tests(graph, {}).tests
+    assert test_impact.select_tests(graph, {}).tests == {area + "_gpu": ["skipped when recorded"]}
+    # skipped again, alone: the one seen to run is not marked with it
+    test_impact.ingest_coverage(graph, {area + "_gpu": {}}, unmeasured=[area + "_gpu"])
+    assert test_impact.select_tests(graph, {}).tests == {area + "_gpu": ["skipped when recorded"]}
     # both seen to run, one with no coverage context of its own: the mark goes
     test_impact.ingest_coverage(graph, {area: COVERAGE[area]}, measured=[area, area + "_gpu"])
     assert test_impact.select_tests(graph, {}).tests == {}
