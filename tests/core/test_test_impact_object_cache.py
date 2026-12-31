@@ -8,6 +8,7 @@ from __future__ import annotations
 import gc
 import json
 import os
+import subprocess
 import sys
 import threading
 import types
@@ -305,7 +306,7 @@ def test_a_recording_that_cannot_tell_keeps_every_possible_reader(graph, repo, m
 
 
 def _merge(root, *dirs):
-    res = CliRunner().invoke(cli.cli, ["coverage", "collect", "--path", str(root), "--merge", *map(str, dirs)])
+    res = CliRunner().invoke(cli.cli, ["coverage", "collect", "--path", str(root), *(x for d in dirs for x in ("--merge", str(d)))])
     assert res.exit_code == 0, (res.output, repr(res.exception))
 
 
@@ -364,6 +365,25 @@ def test_one_a_child_process_ran_is_not_trusted(graph, repo):
     ingest.ingest_repository(GraphWriter(graph), str(root), ref=head, project_name="repo", deep="off", embed="off")
     _collect(root)
     assert _own(graph) == set(FRESH) - {"one"}
+
+
+def test_one_a_child_process_ran_in_another_shard_is_not_trusted(graph, repo, monkeypatch, tmp_path):
+    root, r, _ = repo
+    child = "import subprocess, sys\n\n\ndef test_child():\n    code = 'from pkg.v import Fresh; assert Fresh().one == 1'\n" \
+            "    subprocess.run([sys.executable, '-c', code], check=True)\n"
+    head = _commit(r, root, {"tests/test_child.py": child}, "child")
+    ingest.ingest_repository(GraphWriter(graph), str(root), ref=head, project_name="repo", deep="off", embed="off")
+    for shard in ("v", "child"):  # the child's reads no value in a test's own process: it reports no function
+        monkeypatch.setenv("PYTEST_ADDOPTS", f"--ignore=tests/test_{'child' if shard == 'v' else 'v'}.py")
+        _collect(root, "--save", str(tmp_path / shard))
+    _merge(root, tmp_path / "v", tmp_path / "child")
+    assert _own(graph) == set(FRESH) - {"one"}
+
+
+def test_reading_a_recording_loads_no_pytest():
+    """Auryn's own process pays for its import otherwise: twice the memory of a small collect."""
+    code = "import sys, auryn.core.test_collect; sys.exit('_pytest' in sys.modules)"
+    assert subprocess.run([sys.executable, "-c", code]).returncode == 0
 
 
 def test_one_a_plugin_may_have_filled_before_the_watch_is_not_trusted(graph, repo):
@@ -606,6 +626,19 @@ def test_a_hook_the_project_calls_with_pluggy_hides_no_caller(watch):
         return app.hook.value(obj=fresh)
     w.settle("t.py::test")
     assert outer(lib["Fresh"]()) == 1
+    assert outer.__code__ in {c for codes in w.under.values() for c in codes}
+
+
+def test_pytests_own_helpers_hide_no_caller(watch):
+    w, lib = watch
+
+    def fail(fresh):
+        raise ValueError(fresh.one)
+
+    def outer(fresh):
+        return pytest.raises(ValueError, fail, fresh)
+    w.settle("t.py::test")
+    outer(lib["Fresh"]())
     assert outer.__code__ in {c for codes in w.under.values() for c in codes}
 
 

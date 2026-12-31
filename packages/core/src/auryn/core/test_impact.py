@@ -1801,6 +1801,8 @@ def read_pytest_json(path: str, repo_root: str, imports: str | None = None,
             headers[key] = (_python_header_lines(_read(repo_root, rel), keep_lambdas)
                             if rel.endswith(".py") else set())
         return headers[key]
+    for rel in in_children or ():
+        in_children[rel] -= header_lines(rel, keep_lambdas=True)
     owners: dict[tuple[str, int], set[str] | None] = {}  # None: every test's
     if imports:
         first_imports = first_imports or {}

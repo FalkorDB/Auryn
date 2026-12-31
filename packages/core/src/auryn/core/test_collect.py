@@ -1343,13 +1343,14 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         for p, ls in next(iter(_rebase({"": promoted}, r.root).values())).items():
             out.fixture_everywhere.setdefault(p, set()).update(ls)
 
-        children = next(iter(_rebase({"": children}, r.root).values()))
+        # what a child process ran is shared: unwatched, it may live on and keep what it computed for a later test
+        ran_there = {(p, ln): None for p, ls in next(iter(_rebase({"": children}, r.root).values())).items() for ln in ls}
 
         def ran_lines(test: str, path: str, lines: list[int]) -> bool:
-            # (a child process, unwatched, may live on and keep what it computed for a later test)
-            return children.get(path, set()).isdisjoint(lines) and not cov.get(_prefix(r.root, test), {}).get(path, set()).isdisjoint(lines)
-        out.per_object = object_cache.combine(out.per_object, None if _contexts_filtered(py, cwd, env)
-                                              else object_cache.read(objects_out, repo_root, ran_lines))
+            return not cov.get(_prefix(r.root, test), {}).get(path, set()).isdisjoint(lines)
+        for seen in (ran_there, None if _contexts_filtered(py, cwd, env)
+                     else object_cache.read(objects_out, repo_root, ran_lines)):
+            out.per_object = object_cache.combine(out.per_object, seen)
         lost = _unrecorded_children(_child_records(children_out)[0], saved, users, combined)
         for ctx in _credited_outside(compiled_out, cwd):  # a shared fixture's context is each of its users'
             lost |= {ctx.rsplit("|", 1)[0]} | (users[ctx][1] if ctx in users else set())

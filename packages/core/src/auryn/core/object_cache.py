@@ -43,13 +43,9 @@ import time
 import types
 import weakref
 
-try:
-    import _pytest
+if __name__ == "auryn_objects":
     from pytest import hookimpl
-    _RUNNER = os.path.dirname(_pytest.__file__) + os.sep  # where a test's callers end
-except ImportError:  # read by Auryn, where pytest needn't be installed
-    _RUNNER = "\0"
-
+else:  # read by Auryn: no pytest there, or its import to pay for
     def hookimpl(**_):
         return lambda f: f
 
@@ -73,6 +69,9 @@ class _Watch:
         self.started, self.gc_s = time.monotonic(), 0.0
 
     def begin(self) -> bool:
+        from _pytest.runner import runtestprotocol
+
+        self.runner = runtestprotocol.__code__  # where a test's callers end
         mon = getattr(sys, "monitoring", None)
         if hasattr(os, "register_at_fork"):
             os.register_at_fork(before=self._fork)
@@ -125,7 +124,7 @@ class _Watch:
                 return
             self.tests.setdefault(key, set()).add(self.name)
             frame = frame.f_back
-            while frame is not None and not frame.f_code.co_filename.startswith(_RUNNER):
+            while frame is not None and frame.f_code is not self.runner:
                 if frame.f_code.co_name == "<module>":  # an import, once per process: it may keep the value
                     self.shared.add(key)
                 under.add(frame.f_code)
@@ -257,8 +256,8 @@ def combine(a: dict[Place, set[Place] | None] | None,
 def read(prefix: str, root: str, ran=None) -> dict[Place, set[Place] | None] | None:
     """The plugin's files -> {(path under `root`, line) of a function seen to keep its result on the
     object: the same of the code it was read under; None if on a shared object}. None: can't tell.
-    `ran(node id, path, lines)`: whether the coverage shows any of these lines run by that test, and by no
-    child process. A function it is false for, for one of its readers, counts as shared."""
+    `ran(node id, path, lines)`: whether the coverage shows any of these lines run by that test. A
+    function it is false for, for one of its readers, counts as shared."""
     folder, base = os.path.split(prefix)
     root = os.path.realpath(root)
     paths: dict[str, str | None] = {}
