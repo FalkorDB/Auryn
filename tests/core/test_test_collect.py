@@ -305,6 +305,19 @@ def test_go_the_go_a_test_starts_is_the_one_its_path_names_where_it_runs(monkeyp
     assert test_collect._go_started(str(tmp_path / "tally")) == {"?"}
 
 
+@pytest.mark.skipif(os.name == "nt", reason="the shim is a shell script")
+def test_go_an_empty_path_entry_does_not_send_the_shim_back_to_itself(tmp_path):
+    """The current folder: the shell answers `go`, with no folder."""
+    import subprocess
+
+    _write(tmp_path, {"go": "#!/bin/sh\necho here\n"})
+    (tmp_path / "go").chmod(0o755)
+    env = {"PATH": ":/usr/bin:/bin"}
+    test_collect._go_tool_shim(str(tmp_path / "tally"), str(tmp_path / "shim"), env, str(tmp_path))
+    out = subprocess.run(["sh", "-c", "go build"], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=10)
+    assert out.stdout == "here\n"
+
+
 @pytest.mark.skipif(os.name == "nt", reason="fakes the test binary with a shell script")
 def test_cargo_times_passing_tests_only_and_every_binary_an_id_runs_in(monkeypatch, tmp_path):
     """An `#[ignore]` test exits 0 having run nothing: no time. A test module built into a library

@@ -1631,7 +1631,9 @@ def _go_tool_shim(tally: str, folder: str, env: dict[str, str], cwd: str) -> Non
     with open(path, "w") as f:
         f.write('#!/bin/sh\ncase "$1" in -C|--C) cmd=$3 ;; -C=*|--C=*) cmd=$2 ;; *) cmd=$1 ;; esac\n'
                 f'case "$cmd" in ""|-h|-help|--help|{_GO_HARMLESS}) ;; *) echo "?" >> {shlex.quote(tally)} ;; esac\n'
-                f'exec "$(PATH={shlex.quote(had)}; command -v go)" "$@"\n')
+                f'go=$(PATH={shlex.quote(had)}; command -v go)\n'
+                'case "$go" in */*) ;; *) go=./$go ;; esac\n'  # an empty entry: a bare name, this script's again
+                'exec "$go" "$@"\n')
     os.chmod(path, 0o755)
     env["PATH"] = folder + os.pathsep + had
 
