@@ -336,10 +336,32 @@ def _flatten_type(
 # -- Classification: EXTENDS vs IMPLEMENTS, controller-like, DTO -------------------
 
 
-def _resolve_target(name: str, type_index: dict[str, list[_TypeEntry]], from_namespace: str) -> _TypeEntry | None:
+def _base_entries(raw_type: RawType) -> Iterator[tuple[str, int | None]]:
+    """Extract `(simple_name, generic_arity)` from each base-list reference (falling back to
+    `base_list` with arity None when synthetic RawTypes in unit tests omit `base_refs`)."""
+    if raw_type.base_refs:
+        for ref in raw_type.base_refs:
+            name = _normalize_type(ref).rsplit(".", 1)[-1]
+            if name:
+                yield name, _generic_arity(ref)
+        return
+    for name in raw_type.base_list:
+        yield name, None
+
+
+def _resolve_target(
+    name: str,
+    type_index: dict[str, list[_TypeEntry]],
+    from_namespace: str,
+    arity: int | None = None,
+) -> _TypeEntry | None:
     matches = type_index.get(name)
     if not matches:
         return None
+    if arity is not None:
+        matches = [m for m in matches if len(m.raw_type.type_parameters) == arity]
+        if not matches:
+            return None
     same_namespace = [m for m in matches if m.namespace == from_namespace]
     pool = same_namespace or matches
     # Ambiguous (same simple name declared more than once, e.g. in different
@@ -348,8 +370,12 @@ def _resolve_target(name: str, type_index: dict[str, list[_TypeEntry]], from_nam
     return sorted(pool, key=lambda m: m.type_id)[0]
 
 
-def _classify_base_entry(name: str, type_index: dict[str, list[_TypeEntry]]) -> str:
+def _classify_base_entry(
+    name: str, type_index: dict[str, list[_TypeEntry]], arity: int | None = None
+) -> str:
     matches = type_index.get(name)
+    if matches and arity is not None:
+        matches = [m for m in matches if len(m.raw_type.type_parameters) == arity]
     if matches:
         kinds = {m.kind for m in matches}
         if kinds & {"Class", "Record", "Struct"}:
@@ -367,10 +393,10 @@ def _compute_controller_like(entries: list[_TypeEntry], type_index: dict[str, li
     for entry in entries:
         if entry.kind == "Interface":
             continue
-        for base_name in entry.raw_type.base_list:
-            if _classify_base_entry(base_name, type_index) != "EXTENDS":
+        for base_name, arity in _base_entries(entry.raw_type):
+            if _classify_base_entry(base_name, type_index, arity) != "EXTENDS":
                 continue
-            target = _resolve_target(base_name, type_index, entry.namespace)
+            target = _resolve_target(base_name, type_index, entry.namespace, arity)
             if target is not None:
                 parent_of[entry.type_id] = target.type_id
                 break
@@ -637,9 +663,9 @@ def _emit_extends_implements(
     entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]], final_label_by_type_id: dict[str, str]
 ) -> Iterator[GraphEdge]:
     from_label = final_label_by_type_id[entry.type_id]
-    for base_name in entry.raw_type.base_list:
-        rel_type = "EXTENDS" if entry.kind == "Interface" else _classify_base_entry(base_name, type_index)
-        target = _resolve_target(base_name, type_index, entry.namespace)
+    for base_name, arity in _base_entries(entry.raw_type):
+        rel_type = "EXTENDS" if entry.kind == "Interface" else _classify_base_entry(base_name, type_index, arity)
+        target = _resolve_target(base_name, type_index, entry.namespace, arity)
         if target is None:
             continue  # external/BCL base -- no node of ours to point to
         to_label = final_label_by_type_id[target.type_id]
