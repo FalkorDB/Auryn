@@ -707,29 +707,27 @@ def looks_like_test_file(path: str) -> bool:
     return bool(_JS_TEST_FILE.search(path))
 
 
+# pytest's own fixture decorators, as written (`from pytest import fixture` gives the bare name).
+# Only these: another library's `x.fixture` may be a decorator that leaves a test a test
+_PYTEST_FIXTURES = frozenset({"fixture", "pytest.fixture", "pytest.yield_fixture", "pytest_asyncio.fixture",
+                              "_pytest.fixtures.fixture"})
+
 
 def _pytest_fixture(decorators) -> bool:
     """Whether a Python function's decorators make it a pytest fixture (@pytest.fixture,
     @fixture, @pytest_asyncio.fixture, with or without arguments). pytest never collects a
-    fixture as a test, whatever its name."""
-    for d in decorators or ():
-        head = str(d).split("(", 1)[0].strip().lstrip("@")
-        if head == "fixture" or head.endswith(".fixture"):
-            return True
-    return False
+    fixture as a test, whatever its name (#1444)."""
+    return any(str(d).split("(", 1)[0].strip().lstrip("@").replace(" ", "") in _PYTEST_FIXTURES
+               for d in decorators or ())
 
 
 def _pytest_fixture_ids(graph, spans: Iterable[Span]) -> set[str]:
     """Ids of the Python functions among spans that are pytest fixtures."""
-    ids = [s.id for s in spans if s.path.endswith(".py")]
-    out: set[str] = set()
-    for chunk in _chunks(ids):
-        for nid, decs in graph.ro_query(
-                "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.decorators",
-                {"ids": chunk}).result_set:
-            if _pytest_fixture(decs):
-                out.add(nid)
-    return out
+    ids = list(dict.fromkeys(s.id for s in spans if s.path.endswith(".py")))
+    if not ids:
+        return set()
+    return {nid for nid, decs in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.decorators", ids)
+            if _pytest_fixture(decs)}
 
 
 def looks_like_test(span: Span) -> bool:
@@ -3554,10 +3552,9 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     marked += [r for mid, tids in _rows(graph, "UNWIND $ids AS id MATCH (m:Module) WHERE m.path = id AND m.is_test = true "
                                               "RETURN m.id, m.test_ids", stored)
                if in_project(mid, project) for r in tids or ()] if stored else []
-    guessed = [s for f in files for s in spans.get(f, ()) if looks_like_test(s)]
-    fixtures = _pytest_fixture_ids(graph, guessed)
-    out = marked + [rid for s in guessed if s.id not in fixtures
-                    for rid in _guessed_test_ids(s, spans[s.path])]
+    guessed = [(f, s) for f in files for s in spans.get(f, ()) if looks_like_test(s)]
+    fixtures = _pytest_fixture_ids(graph, (s for _, s in guessed))  # named like a test, never collected as one
+    out = marked + [rid for f, s in guessed if s.id not in fixtures for rid in _guessed_test_ids(s, spans[f])]
     jvm = [s.id for f in files if f.endswith(CLASS_SOURCES) for s in spans.get(f, ())]
     out += [rid for ids in jvm_test_ids(graph, jvm, project).values() for rid in ids] if jvm else []
     jvm_files = [f for f in files if f.endswith(CLASS_SOURCES)]
@@ -5093,7 +5090,10 @@ def _new_test_definitions(path: str, source_root, old_root) -> _NewDefinitions |
             continue
         first = min([fn.lineno] + [d.lineno for d in fn.decorator_list])
         lines = set(range(first, (fn.end_lineno or fn.lineno) + 1))
-        test = bool(_PY_TEST_NAME.match(name))
+        # a pytest fixture named like a test is no test: pytest never collects it (#1444)
+        test = bool(_PY_TEST_NAME.match(name)) and not (
+            _pytest_fixture([ast.unparse(d) for d in fn.decorator_list])
+            or any(dotted(d.func if isinstance(d, ast.Call) else d) in _PYTEST_FIXTURES for d in fn.decorator_list))
         a = fn.args
         header = [*fn.decorator_list, *(e for e in (*a.defaults, *a.kw_defaults) if e is not None)]
         if not lazy:
@@ -8153,6 +8153,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         for r in rids or ():
             lost_by_file[r.split("::", 1)[0]][r] = None
     test_files, gone = set(), set()
+    file_fixtures = _pytest_fixture_ids(graph, [x for path in changed if _TEST_FILE_NAME.search(path)
+                                                for x in spans.get(path, ()) if looks_like_test(x)])
     for path in changed:
         tids = file_tests.get(modules.get(path))
         deleted = source_root is not None and _read(source_root, path) is None
@@ -8177,8 +8179,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             select_direct_tests(listed.by_node[modules[path]], "new test file")
         elif looks_like_test_file(path) and (listed is None or not listed.covers(path)):
             select_direct_tests([path], "new test file")
-        elif not (_TEST_FILE_NAME.search(path) and any(
-                looks_like_test(x) and x.id not in _pytest_fixture_ids(graph, [x]) for x in spans.get(path, ()))):
+        elif not (_TEST_FILE_NAME.search(path) and any(looks_like_test(x) and x.id not in file_fixtures
+                                                       for x in spans.get(path, ()))):
             continue
         # (a test module no coverage run has seen, test_x.py: its tests are selected one by one below)
         test_files.add(path)
@@ -8796,6 +8798,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     # ... and one whose coverage is taken per test, its methods the tests: an edit to its other
     # methods (setup, teardown, helpers) changes the tests of the class and of those extending it
     class_tests = _class_of_tests(graph, [f for f in ids if f not in in_test_class and f not in covered])
+    # a pytest fixture named like a test is never collected as one (#1444)
+    changed_fixtures = _pytest_fixture_ids(graph, [x for x in changed_spans.values() if looks_like_test(x)])
     annotations = dict(_rows(graph, "UNWIND $ids AS id MATCH (m:Entity {id: id}) WHERE m.annotations IS NOT NULL "
                                     "RETURN m.id, m.annotations", [f for f, x in changed_spans.items()
                                                                   if x.path.endswith(CLASS_SOURCES)]))
@@ -8845,7 +8849,7 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
         # (not C#'s: a test is an attributed method, and `TestBase()` a constructor, below)
         if (guess and looks_like_test(s) and not s.path.endswith(_CLASS_LEVEL)
                 and not _nested(s, spans.get(s.path, ()))
-                and not (s.path.endswith(".py") and s.id in _pytest_fixture_ids(graph, [s]))):
+                and fid not in changed_fixtures):
             rids = _guessed_test_ids(s, spans.get(s.path, ()))
             if rids:
                 select_direct_tests(rids, "new test")
