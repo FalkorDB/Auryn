@@ -1,0 +1,68 @@
+{
+  "httpx": {
+    "repo": "encode/httpx",
+    "head": "e347fb5e93b91f7cf63a575f595f33db8d90fe20",
+    "note": "no pytest-xdist: its tests share a server on a fixed port, so parallel workers hang",
+    "kind": "pytest",
+    "setup": [
+      "uv pip install -q -p {py} -e .[brotli,cli,http2,socks,zstd] chardet pytest cryptography trio trio-typing trustme uvicorn",
+      "uv pip install -q -p {py} pytest-cov"
+    ]
+  },
+  "werkzeug": {
+    "repo": "pallets/werkzeug",
+    "head": "8c997aa1b7b7ebdf837be46896f26e1ac5d57ef9",
+    "kind": "pytest",
+    "setup": [
+      "uv pip install -q -p {py} -e . --group tests",
+      "uv pip install -q -p {py} pytest-cov pytest-xdist"
+    ]
+  },
+  "networkx": {
+    "repo": "networkx/networkx",
+    "head": "ff26f6b8ed8ef327652ab195791981514c49adcc",
+    "kind": "pytest",
+    "setup": [
+      "uv pip install -q -p {py} -e .[default] pytest",
+      "uv pip install -q -p {py} pytest-cov pytest-xdist"
+    ]
+  },
+  "black": {
+    "under_floor": "most of its tests format whole files, so they run the code most changes touch",
+    "repo": "psf/black",
+    "head": "25038c7b9c4febfc3a9236d4b90f083bebcf3cc2",
+    "kind": "pytest",
+    "setup": [
+      "uv pip install -q -p {py} -e .[d] --group tests",
+      "uv pip install -q -p {py} pytest-cov pytest-xdist"
+    ]
+  },
+  "scrapy": {
+    "under_floor": "files whose code runs once per process select every test; tests starting processes always run",
+    "repo": "scrapy/scrapy",
+    "head": "686e4eb6b65b1a3507141a6592f6bdffa7b14576",
+    "kind": "pytest",
+    "setup": [
+      "uv pip install -q -p {py} -e . attrs 'coverage>=7.10.6' 'pexpect>=4.8.0' psutil 'pyftpdlib>=2.0.1' pygments 'pytest>=8.4.1' 'pytest-cov>=7.0.0' pytest-rerunfailures pytest-timeout pytest-xdist 'sybil>=1.3.0' 'pytest-twisted>=1.14.3' testfixtures Pillow keyring 'Twisted[http2]' 'python-socks[asyncio]' siosocks aioboto3 aiobotocore boto3 bpython colorlog google-cloud-storage 'httpx2[http2,socks]' ipython ptpython robotexclusionrulesparser uvloop"
+    ]
+  },
+  "zap": {
+    "repo": "uber-go/zap",
+    "head": "4892335e05f14bce8a98a69a577fcf3844a42623",
+    "kind": "go",
+    "setup": [
+      "go mod download"
+    ],
+    "runners": [
+      "go"
+    ]
+  },
+  "jsoup": {
+    "repo": "jhy/jsoup",
+    "head": "d90d57521d931db7bf7ee464a4c0a1a9293db088",
+    "kind": "maven",
+    "setup": [
+      "mvn -q -B -DskipTests test-compile"
+    ]
+  }
+}

@@ -76,6 +76,11 @@ def _allow_private() -> bool:
 _NOT_A_REMOTE = "not a git remote: only https:// and ssh:// remotes are allowed"
 
 
+def is_remote(uri: str) -> bool:
+    """Whether git reads `uri` as another place's address (allowed here or not) rather than a local path."""
+    return bool(_SCHEME.match(uri) or _TRANSPORT.match(uri) or (_SCP.match(uri) and not _DRIVE.match(uri)))
+
+
 def _split(uri: object) -> tuple[str, str, int] | str:
     """(scheme, host, port) of an allowed remote, or why it isn't one."""
     if not isinstance(uri, str) or not uri or uri != uri.strip() or uri.startswith("-"):

@@ -12,7 +12,8 @@ detected from build files:
   * go -- every `go.mod` (a module): each package's test binary is built once with coverage, then
     each test runs alone (`-test.run '^Name$'`), in parallel. A process the test starts from its own
     test binary (a TestMain that runs main()) writes its coverage to $GOCOVERDIR as it exits, and
-    that counts as the test's; one it kills first leaves the test unrecorded. A skipped test is
+    that counts as the test's; one it kills first leaves the test unrecorded, and so does a `go`
+    command it starts that builds or runs code (`go test`, `go run`, ...). A skipped test is
     unmeasured;
   * cargo -- a `Cargo.toml` that is not part of an enclosing workspace: test binaries are built
     once with `-C instrument-coverage` (in their own target folder), each test runs alone
@@ -70,7 +71,7 @@ from collections import Counter, defaultdict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 
-from auryn.core import (auryn_select, child_coverage, coverage_reader, dotnet_tools, junit_tools, source_compile,
+from auryn.core import (auryn_select, child_coverage, coverage_reader, dotnet_tools, junit_tools, object_cache, source_compile,
                         test_impact)
 
 CONFIG = os.path.join(".auryn", "tests.toml")
@@ -159,6 +160,9 @@ class Collected:
     untested_files: dict[str, set[str]] = field(default_factory=dict)
     # the repository files a line of which ran (raw: a child's function header too), any runner's
     ran_files: set[str] = field(default_factory=set)
+    # the functions seen to keep their result on the object they are read from (object_cache.read);
+    # None: a runner's run couldn't tell
+    per_object: dict[tuple[str, int], set[tuple[str, int]] | None] | None = field(default_factory=dict)
 
 
 class _Untested:
@@ -1126,7 +1130,18 @@ def _coverage_report(py: list[str], cwd: str, env: dict, data: str, dest: str, t
     rep = _sh(py + [script, data, dest, str(jobs)], cwd, env, timeout)
     if rep.returncode == 0 and os.path.exists(dest):
         return rep
-    return _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "-o", dest], cwd, env, timeout)
+    # (every measured file, as the reader: these replace the project's [report] include and omit)
+    rep = _sh(py + ["-m", "coverage", "json", "-q", "-i", "--show-contexts", "--include=*", "--omit=auryn-omits-none", "-o", dest],
+              cwd, env, timeout)
+    if rep.returncode == 2 and os.path.exists(dest):  # written, and under the project's [report] fail_under
+        rep.returncode = 0
+    return rep
+
+
+def _contexts_filtered(py: list[str], cwd: str, env: dict) -> bool:
+    """Whether the project's `[report] contexts` leaves tests out of the report (or it can't be told)."""
+    res = _sh(py + ["-c", "import coverage; print(bool(coverage.Coverage().config.report_contexts))"], cwd, env, 60)
+    return res.stdout.split()[-1:] != ["False"]
 
 
 def _compiled(prefix: str) -> dict[str, dict[str, set[int]]]:
@@ -1291,8 +1306,14 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         shutil.copyfile(source_compile.__file__, os.path.join(tmp, "auryn_srccompile.py"))
         compiled_out = os.path.join(tmp, "compiled")
         env[source_compile.OUT] = compiled_out
+        # which cached results live on an object no other test had: their coverage names every reader
+        shutil.copyfile(object_cache.__file__, os.path.join(tmp, "auryn_objects.py"))
+        objects_out = os.path.join(tmp, "objects")
+        importing_env = dict(env)
+        env[object_cache.OUT] = objects_out
+        run = run + ["-p", "auryn_objects"]
         # what each test module's import runs: a short collect-only pass, beside the test run
-        importing = ThreadPoolExecutor(1).submit(_import_contexts, py, cwd, dict(env), r, tmp, has_xdist, log)
+        importing = ThreadPoolExecutor(1).submit(_import_contexts, py, cwd, importing_env, r, tmp, has_xdist, log)
         try:
             res = _sh(run + xdist, cwd, env, None, pass_fds=(fd,) if fd is not None else ())
             if xdist and "Different tests were collected" in res.stdout + res.stderr:
@@ -1302,7 +1323,7 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
                 log("  pytest-xdist's workers collected different tests (or in a different order); "
                     "running them in one process")
                 for f in os.listdir(tmp):
-                    if f.startswith((".coverage", "fixtures.", "children.", "compiled.")):
+                    if f.startswith((".coverage", "fixtures.", "children.", "compiled.", "objects.")):
                         os.remove(os.path.join(tmp, f))
                 res = _sh(run, cwd, env, None, pass_fds=(fd,) if fd is not None else ())
         finally:
@@ -1322,12 +1343,22 @@ def _pytest(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
         users = _fixture_users(fixtures_out)
         promoted: dict[str, set[int]] = {}
         untested, ran = set(), set()
+        children: dict[str, set[int]] = {}
         cov = _rebase(test_impact.read_pytest_json(js, cwd, imports, first, every, users, listed, promoted,
-                                                   _compiled(compiled_out), untested, ran), r.root)
+                                                   _compiled(compiled_out), untested, ran, children), r.root)
         out.ran_files.update(_prefix(r.root, p) for p in ran)
         out.untested_files.setdefault(r.name, set()).update(_prefix(r.root, p) for p in untested)
         for p, ls in next(iter(_rebase({"": promoted}, r.root).values())).items():
             out.fixture_everywhere.setdefault(p, set()).update(ls)
+
+        # what a child process ran is shared: unwatched, it may live on and keep what it computed for a later test
+        ran_there = {(p, ln): None for p, ls in next(iter(_rebase({"": children}, r.root).values())).items() for ln in ls}
+
+        def ran_lines(test: str, path: str, lines: list[int]) -> bool:
+            return not cov.get(_prefix(r.root, test), {}).get(path, set()).isdisjoint(lines)
+        for seen in (ran_there, None if _contexts_filtered(py, cwd, env)
+                     else object_cache.read(objects_out, repo_root, ran_lines)):
+            out.per_object = object_cache.combine(out.per_object, seen)
         lost = _unrecorded_children(_child_records(children_out)[0], saved, users, combined)
         for ctx in _credited_outside(compiled_out, cwd):  # a shared fixture's context is each of its users'
             lost |= {ctx.rsplit("|", 1)[0]} | (users[ctx][1] if ctx in users else set())
@@ -1613,9 +1644,33 @@ def _go_relauncher(binary: str, tally: str, folder: str) -> str | None:
     return path
 
 
+# `go` commands that run no code of a package, nor build any to be run
+_GO_HARMLESS = "bug|clean|doc|env|fmt|get|help|list|mod|telemetry|version|work"
+
+
+def _go_tool_shim(tally: str, folder: str, env: dict[str, str], cwd: str) -> None:
+    """Put a `go` first on the PATH of one test (`env`, run in `cwd`): it marks `?` in `tally` (see _go_started)
+    when the test, or a script or program it starts, has the go tool build or run code, whose
+    coverage nothing records; then it execs the go that PATH had. Not seen: a go started by its path
+    ($GOROOT/bin/go), or after the test replaced its PATH, and any on Windows (no POSIX shell)."""
+    had = env.get("PATH", "")  # a relative folder on it is relative to where a command runs
+    if os.name == "nt" or not shutil.which("go", path=os.pathsep.join(os.path.join(cwd, p) for p in had.split(os.pathsep))):
+        return
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, "go")
+    with open(path, "w") as f:
+        f.write('#!/bin/sh\ncase "$1" in -C|--C) cmd=$3 ;; -C=*|--C=*) cmd=$2 ;; *) cmd=$1 ;; esac\n'
+                f'case "$cmd" in ""|-h|-help|--help|{_GO_HARMLESS}) ;; *) echo "?" >> {shlex.quote(tally)} ;; esac\n'
+                f'go=$(PATH={shlex.quote(had)}; command -v go)\n'
+                'case "$go" in */*) ;; *) go=./$go ;; esac\n'  # an empty entry: a bare name, this script's again
+                'exec "$go" "$@"\n')
+    os.chmod(path, 0o755)
+    env["PATH"] = folder + os.pathsep + had
+
+
 def _go_started(tally: str) -> set[str]:
     """The ids of the processes the relauncher started; `?` (no bash: a start whose own re-execs go
-    uncounted) never matches a process that wrote counters, so the test is unrecorded."""
+    uncounted; or the go tool, _go_tool_shim) never matches a process that wrote counters, so the test is unrecorded."""
     try:
         with open(tally) as f:
             return {ln.strip() for ln in f if ln.strip()}
@@ -1688,6 +1743,7 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             # again as the program under test) writes its coverage there as it exits
             env = _env(r, {"GOCOVERDIR": covdir})
             relaunch = _go_relauncher(bins[pkg], tally, base + ".bin")
+            _go_tool_shim(tally, base + ".bin", env, os.path.join(cwd, pkg))
             start = time.monotonic()
             try:
                 res = _sh([relaunch or bins[pkg], "-test.run", f"^{re.escape(name)}$", "-test.count=1", "-test.v",
@@ -1707,8 +1763,8 @@ def _go(repo_root: str, r: Runner, out: Collected, dry: bool, log) -> None:
             secs = time.monotonic() - start if passed and not skipped else None
             started = _go_started(tally)
             exited, child, readable = _go_child_profile(go, covdir, base + ".children.cov", cwd, _env(r))
-            # a child killed before it exited (SIGKILL) wrote nothing, and counters go can't read
-            # are no better: what it ran is unknown
+            # a child killed before it exited (SIGKILL) wrote nothing, code the go tool built or ran
+            # recorded none, and counters go can't read are no better: what it ran is unknown
             lost = bool(started - exited) or not readable
             return f"{pkg}::{name}", prof, ok, secs, child, lost, skipped, whole and not lost, failed_whole and not lost
 

@@ -42,6 +42,9 @@ name: release
 # hooks/hooks.json and README.md, and copy the skill from the release tag, writing `plugin-auryn-auryn` for
 # `user-auryn`: that is what Cursor calls the plugin's server. tests/test_cursor_plugin.py checks it.
 #
+# In the same PR, add the release's test-impact numbers to benchmarks/tia_projects/history.json: the line the
+# `gate` job of its run printed. The next release is held to them.
+#
 # ONE-TIME SETUP:
 #   1. On each existing PyPI project, add a GitHub trusted publisher: owner `FalkorDB`,
 #      repository `Auryn`, workflow `release.yml`, environment `pypi`.
@@ -90,6 +93,13 @@ jobs:
     permissions:
       contents: read
       id-token: write
+
+  # Test impact on real open source projects: nothing publishes when it misses a failing test, or saves fewer
+  # tests than the last release or than half of them (benchmarks/tia_projects/gate.py).
+  tia-savings:
+    uses: ./.github/workflows/tia-savings.yml
+    permissions:
+      contents: read
 
   build:
     runs-on: ubuntu-latest
@@ -166,7 +176,7 @@ jobs:
 
   # Manual dry run: workflow_dispatch with target=testpypi.
   publish-testpypi:
-    needs: [build, test]
+    needs: [build, test, tia-savings]
     if: ${{ github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'testpypi' }}
     runs-on: ubuntu-latest
     environment: testpypi
@@ -184,7 +194,7 @@ jobs:
 
   # Real publish: on a GitHub Release, or manual dispatch with target=pypi.
   publish-pypi:
-    needs: [build, test]
+    needs: [build, test, tia-savings]
     if: ${{ github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && github.event.inputs.target == 'pypi') }}
     runs-on: ubuntu-latest
     environment: pypi

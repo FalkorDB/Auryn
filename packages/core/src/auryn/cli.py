@@ -223,6 +223,9 @@ def view(
 @click.option("--username", default=None, help="FalkorDB username, if auth is enabled.")
 @click.option("--password", default=None, help="FalkorDB password, if auth is enabled.")
 @click.option("--ssl", is_flag=True, default=False, help="Connect to FalkorDB over TLS.")
+@click.option("--resync", type=click.Choice(["manual", "commit", "save"]), default=None,
+              help="How a repo indexed for the first time is kept fresh, unless the agent says otherwise. "
+                   "Default: the install-time choice.")
 def mcp_serve(
     graph_name: str | None,
     host: str | None,
@@ -230,6 +233,7 @@ def mcp_serve(
     username: str | None,
     password: str | None,
     ssl: bool,
+    resync: str | None,
 ) -> None:
     """Serve an MCP server exposing curated tools over one graph (stdio transport).
 
@@ -240,7 +244,9 @@ def mcp_serve(
     import threading
 
     from auryn.core import lifecycle
-    from auryn.core.project import default_graph_name, enter_editor_workspace, resolve_project_root
+    from auryn.core.project import (
+        default_graph_name, enter_editor_workspace, pinned_graph, resolve_project_root, started_in_plugin_folder,
+    )
     from auryn.core.session_hook import graph_name_for
     from auryn.mcp.server import create_server
 
@@ -257,10 +263,12 @@ def mcp_serve(
     config = _resolve_connection(host, port, username, password, ssl)
     # The repo's registered graph first: a linked worktree (or a subdirectory) of an indexed repo
     # uses the graph its main checkout was indexed into, and a custom --graph-name ingest is found.
+    fixed_graph = graph_name is not None or pinned_graph() is not None
     graph_name = graph_name or graph_name_for(resolve_project_root()) or default_graph_name()
     # An explicit --host is an ad-hoc connection the background embed daemon (which reconnects via
     # the configured backend) might not match, so force inline embedding for this server's ingests.
-    server = create_server(connect_client(config), graph_name, embed=("inline" if host else None))
+    server = create_server(connect_client(config), graph_name, embed=("inline" if host else None),
+                           follow_open_folder=started_in_plugin_folder(), fixed_graph=fixed_graph, resync=resync)
     server.run("stdio")
 
 
@@ -2205,7 +2213,7 @@ def _ingest_collected(graph, root, project, res, unmark, whole_runners, subset, 
                                       unmeasured=res.unmeasured, measured=res.measured,
                                       unrecorded=res.unrecorded, skipped_cases=res.skipped_cases,
                                       untested_files=test_collect.untested_everywhere(res) if complete else None,
-                                      ran_files=res.ran_files)
+                                      ran_files=res.ran_files, per_object=res.per_object)
     # every runner's whole list: the test classes the graph knows that none of them lists are never
     # recorded -- `tests-for` selects them on every change, and the recording says so (#1334)
     if unmark:
@@ -2421,6 +2429,12 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
                            f"(fetch it to select tests)")
                 missing_entry = f"(coverage commit {covered_at[:12]} not in this clone)"
         diff = impact_mod.git_diff(str(root), base, head, staged=staged)
+        # documentation alone: no test, whatever the coverage is of
+        touched = impact_mod.git_changed_paths(str(root), base, head, staged=staged)
+        docs_only = test_impact.only_docs(touched)
+        if docs_only:
+            click.echo("# only documentation changed: no test needed but those the project names", err=True)
+            missing = missing_entry = lag_from = None
     except subprocess.CalledProcessError as e:
         reason = ((e.stderr or "").strip().splitlines() or [str(e)])[0]
         raise click.ClickException(f"couldn't compute git diff: {reason}") from e
@@ -2570,6 +2584,12 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
     for p in sorted(ci_paths):
         if test_impact.is_ci_workflow(p) and p not in gitlinks and p not in sel.run_all:
             sel.run_all.append(p)
+    at_new = read(new_rev)
+    selected = [t for t in sel.tests if (f := t.split("::", 1)[0]) not in touched or at_new(f) is not None]
+    if docs_only:  # (those a runner's `always` or `tests` patterns name join below)
+        named = test_impact.declared_test_files(new_paths if test_files else [], test_files)[0]
+        sel = test_impact.Selection(tests={t: why for t, why in sel.tests.items() if t.split("::", 1)[0] in named},
+                                    removed_tests=sel.removed_tests)
     lag_kept = None
     lag_unsafe = lag_entry = None  # --own-changes: why the lag needs every test, and its run_all entry
     if lag_from and not missing and not sel.run_all:
@@ -2639,7 +2659,7 @@ def tests_for(base, head, staged, path, graph_name, as_json, fail_on_uncovered, 
         raise click.ClickException(why) from config_error
     if full_run and not run_all_code:
         sel.run_all = []
-    test_impact.add_always(graph, sel, always, listed, project)
+    test_impact.add_always(graph, sel, always, listed, project, also=selected)
     if test_files:
         test_impact.add_test_files(graph, sel, new_paths, test_files, project, listed)
     if doc_files:
@@ -3527,7 +3547,9 @@ def _echo_trigger(status: dict) -> None:
     """Say what lifecycle.set_up_trigger did, from the status dict it returned."""
     from auryn.core.home import resync_log_path
 
-    if status["trigger"] == "commit":
+    if "note" in status and "hooks_installed" not in status:  # nothing was set up: the repo keeps its trigger
+        click.echo(f"({status['note']})")
+    elif status["trigger"] == "commit":
         if status.get("hooks_installed"):
             click.echo(f"Resync on commit: git hooks installed (a failed resync is logged to {resync_log_path()}).")
         else:

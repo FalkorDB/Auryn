@@ -1334,7 +1334,9 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
             "proc check_new {} {\n  puts ok\n}\nproc unused {} {\n  puts untested\n}\ncheck_new\n")
         (root / "lib" / "helpers.tcl").write_text("proc helper {} {\n  puts h2\n}\n")
         (root / "tests" / "old.tcl").unlink()
-        repo.git.mv("fixtures/case.tcl", "tests/case.tcl")  # moved in unchanged: a rename with no hunk
+        repo.git.mv("fixtures/case.tcl", "tests/case.tcl")
+        with (root / "tests" / "case.tcl").open("a") as f:  # moved in with an edit (with none: every test)
+            f.write("check_case\n")
         head = _commit_all(repo, "a new test file, an edited helper (lib/), a deleted test, one moved in")
         ingest.ingest_directory(GraphWriter(graph), str(root), project_name="r", deep="off", embed="off")
         res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head,
@@ -1346,7 +1348,7 @@ def test_tests_for_runs_a_new_test_file_its_runner_declares(monkeypatch, graph, 
     declared = runner + 'tests = ["tests/*.tcl"]\n'
     got = pr(declared)["tests"]
     assert got["tests/brand_new.tcl"] == ["new test file (tests/*.tcl)"]
-    assert got["tests/case.tcl"] == ["new test file (tests/*.tcl)"]  # renamed in, no line changed
+    assert got["tests/case.tcl"] == ["new test file (tests/*.tcl)"]  # renamed in
     # a declared test file is a test: its change selects itself, not its folder's other tests
     assert not any("brand_new.tcl changed" in why for whys in got.values() for why in whys), got
     assert not any("case.tcl changed" in why for whys in got.values() for why in whys), got

@@ -43,7 +43,7 @@ import xml.etree.ElementTree as ET
 from collections import defaultdict
 from dataclasses import dataclass, field
 
-from auryn.core import test_collect
+from auryn.core import object_cache, test_collect
 
 COVERAGE = "coverage.db"
 JUNIT = "junit.xml"
@@ -224,7 +224,9 @@ def save(dest: str, saved: Saved) -> str:
         "skipped": sorted(set(c.skipped)), "errors": list(c.errors),
         "no_lines": sorted(rid for rid, files in c.coverage.items() if not any(files.values())),
         "untested_files": {r: sorted(fs) for r, fs in c.untested_files.items()},
-        "ran_files": sorted(c.ran_files)})
+        "ran_files": sorted(c.ran_files),
+        "per_object": None if c.per_object is None else [
+            [*at, None if under is None else sorted(under)] for at, under in sorted(c.per_object.items())]})
     return dest
 
 
@@ -265,6 +267,10 @@ def _collected(src: str, doc: dict, data) -> test_collect.Collected:
     c.ran_files = set(doc.get("ran_files") or [])
     c.untested_files = ({r: set(fs) for r, fs in doc["untested_files"].items()} if "untested_files" in doc
                         else {r: set() for r in doc.get("runners") or []})
+    # (one saved before Auryn watched them has none: it can't tell)
+    kept = doc.get("per_object")
+    c.per_object = None if kept is None else {
+        (p, ln): None if under is None else {(q, n) for q, n in under} for p, ln, under in kept}
     c.durations = _durations(timing)
     return c
 
@@ -412,6 +418,8 @@ def merge(saved: list[Saved], dirs: list[str] | None = None) -> test_collect.Col
     out.timing = _timing(saved)
     out.durations = _durations(out.timing)
     out.ran_files = {f for c in shards for f in c.ran_files}
+    for c in shards:
+        out.per_object = object_cache.combine(out.per_object, c.per_object)
     for c in shards:  # a runner's untested files: those no shard that ran it ran a line of
         for r, fs in c.untested_files.items():
             out.untested_files[r] = out.untested_files[r] & set(fs) if r in out.untested_files else set(fs)

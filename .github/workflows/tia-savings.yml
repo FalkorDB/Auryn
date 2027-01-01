@@ -1,0 +1,77 @@
+name: TIA savings on real projects
+
+# How many tests Auryn's test-impact analysis saves on open source projects, over their own merged changes,
+# and whether it skips one that would have failed (benchmarks/tia_projects). release.yml calls it: a release
+# that misses a test, or saves fewer than the last one or than half of them, is not published (gate.py).
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - benchmarks/tia_projects/**
+      - .github/workflows/tia-savings.yml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tia-savings-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  replay:
+    name: ${{ matrix.project }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        project: [httpx, werkzeug, networkx, black, scrapy, zap, jsoup]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951  # v10.4.2
+        with:
+          enable-cache: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5  # v7.1.0
+        if: matrix.project == 'zap'
+        with:
+          go-version: '1.25.x'
+          cache: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880  # v6.3.0
+        if: matrix.project == 'jsoup'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Install Auryn
+        run: |
+          uv venv -q --python 3.12 "$RUNNER_TEMP/auryn"
+          uv pip install -q --python "$RUNNER_TEMP/auryn/bin/python" './packages/core[embedded]' ./packages/python ./packages/go ./packages/java
+      - name: Replay
+        env:
+          PROJECT: ${{ matrix.project }}
+        run: python3 benchmarks/tia_projects/replay.py "$PROJECT" --auryn "$RUNNER_TEMP/auryn/bin/auryn" --work "$RUNNER_TEMP/work" --out result.json
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: "!cancelled()"
+        with:
+          if-no-files-found: ignore
+          name: tia-${{ matrix.project }}
+          path: |
+            result.json
+            failing.json
+
+  gate:
+    needs: replay
+    if: "!cancelled()"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with:
+          pattern: tia-*
+          path: results
+      - run: python3 benchmarks/tia_projects/gate.py results --summary "$GITHUB_STEP_SUMMARY"

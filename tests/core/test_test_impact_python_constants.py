@@ -12,6 +12,7 @@ Each keeps every test when what reads the change can't be told. Real pytest runs
 
 from __future__ import annotations
 
+import ast
 import json
 import shutil
 import sys
@@ -197,6 +198,75 @@ MARKED = mark.mark() and mark.note() and mark.alias() and mark.store() and mark.
 def test_mark():
     assert MARKED
 """
+# a probe a `skipif` condition runs as its test module loads: where a tool is, and the tool asked its version
+PROBE = """\
+import shutil
+import sys
+
+HINT = "python3"
+
+
+def _which(name):
+    return shutil.which(name)
+
+
+def tool():
+    path = _which(HINT) or sys.executable
+    return [path]
+"""
+TESTS_PROBE = """\
+import subprocess
+
+import pytest
+
+from pkg import probe
+
+
+def _available():
+    cmd = probe.tool()
+    try:
+        return subprocess.run([*cmd, "--version"], capture_output=True, check=False).returncode == 0
+    except OSError:
+        return False
+
+
+@pytest.mark.skipif(not _available(), reason="no tool")
+def test_probe():
+    assert True
+
+
+def test_probe_other():
+    assert True
+"""
+# what a test module computes as it loads, from values passed on at load time
+ALIAS = """\
+HINT = "a"
+ALIAS = HINT
+HINTS = ["a"]
+
+
+def find():
+    return ALIAS
+
+
+def first():
+    return HINTS[0]
+"""
+TESTS_ALIAS = """\
+from pkg import alias
+
+VALUE = alias.find() + alias.first()
+
+
+def test_alias():
+    assert VALUE
+"""
+TESTS_ALIAS_RUN = """\
+def test_alias_run():
+    from pkg import alias
+
+    assert alias.find() and alias.first()
+"""
 TESTS_REGISTRY = """\
 from pkg import registry
 
@@ -270,7 +340,9 @@ def _project(tmp_path):
                       "tests/test_lib.py": TESTS_LIB, "tests/test_tool.py": TESTS_TOOL, "tests/test_run.py": TESTS_RUN, "tests/test_uses.py": TESTS_USES,
                       "tests/test_hidden.py": TESTS_HIDDEN, "tests/test_hidden_direct.py": TESTS_HIDDEN_DIRECT,
                       "pkg/registry.py": REGISTRY, "pkg/mark.py": MARK, "tests/test_mark.py": TESTS_MARK,
-                      "tests/test_registry.py": TESTS_REGISTRY}.items():
+                      "tests/test_registry.py": TESTS_REGISTRY, "pkg/probe.py": PROBE,
+                      "tests/test_probe.py": TESTS_PROBE, "pkg/alias.py": ALIAS, "tests/test_alias.py": TESTS_ALIAS,
+                      "tests/test_alias_run.py": TESTS_ALIAS_RUN}.items():
         (root / rel).parent.mkdir(parents=True, exist_ok=True)
         (root / rel).write_text(textwrap.dedent(text))
     repo = git.Repo.init(str(root), initial_branch="main")
@@ -563,3 +635,216 @@ def test_what_changes_nothing_outside_a_function():
                  "p.x = 1\n", "global G\nG = 1\n", "os.chdir('..')\n", "unknown()\n",
                  "open(p, 'w').close()\n", "open(p, mode=m)\n"):
         assert not test_impact._changes_nothing(fn(body), {"helper"}), body
+
+
+def test_a_read_only_probe_run_at_import_selects_the_tests_that_ran_it(selection_for):
+    """`shutil.which`, and the program it finds asked `--version` with its output captured: a probe that
+    changes nothing outside itself -- the tests of the module whose `skipif` ran it, not every test."""
+    sel = selection_for({"pkg/probe.py": ("    return [path]", "    return [path, ]")})
+    assert not sel["run_all"], sel["run_all"]
+    assert set(sel["tests"]) == {"tests/test_probe.py::test_probe", "tests/test_probe.py::test_probe_other"}, sel
+
+
+@pytest.mark.parametrize("change", [
+    ("import shutil\n", "import shutil\nimport types\n\nshutil = types.SimpleNamespace(which=print)\n"),  # shadowed
+    ("    return shutil.which(name)", "    import subprocess\n    subprocess.run(['touch', 'x'], capture_output=True)\n"
+                                   "    return shutil.which(name)"),                                       # writes a file
+    ("    return shutil.which(name)", "    _setup()\n    return shutil.which(name)\n\n\ndef _setup():\n"
+                                   "    import os\n    os.environ['TOOL'] = '1'"),                      # env, in a helper
+    ("    return shutil.which(name)", "    return shutil.which(name, path=open('p', 'w').name)"),       # opens to write
+], ids=["shadowed", "subprocess-writes", "env-in-a-helper", "open-to-write"])
+def test_a_probe_that_may_change_something_still_runs_every_test(selection_for, change):
+    assert selection_for({"pkg/probe.py": change})["run_all"]
+
+
+def test_what_a_probe_may_run():
+    import ast
+
+    def call(src):
+        return ast.parse(src).body[0].value
+
+    for src in ("subprocess.run([*cmd, '--version'], capture_output=True, check=False)",
+                "subprocess.run(['rustup', 'which', 'rust-analyzer'], capture_output=True, text=True, cwd=root)",
+                "subprocess.check_output(['go', 'env', 'GOPATH'], text=True)",
+                "subprocess.run([tool, '-V'], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)"):
+        assert test_impact._probe_run(call(src), {"subprocess"}), src
+    for src in ("subprocess.run(['touch', 'x'], capture_output=True)",                 # not a probe
+                "subprocess.run([*cmd, '--version'])",                                  # output not captured
+                "subprocess.run('git --version', shell=True, capture_output=True)",     # a shell
+                "subprocess.run(argv, capture_output=True)",                            # an argv not written here
+                "subprocess.run([*cmd, 'build', '--version'], capture_output=True)",    # more than its version
+                "subprocess.run([*cmd, '--version'], capture_output=True, input=b'x')",
+                "subprocess.run([*cmd, '--version'], capture_output=True, **kw)",
+                "subprocess.run(['touch', 'version'], capture_output=True)",            # a file name, not a flag
+                "subprocess.run(['go', 'env', '-w', 'GOPATH=/x'], capture_output=True)",  # writes go's settings
+                "subprocess.run(['go', 'env', 'GOPATH'], executable='/usr/bin/touch', capture_output=True)",
+                "subprocess.run([*cmd, '--version'], capture_output=True, preexec_fn=writer)",
+                "subprocess.run([*cmd, extra, '--version'], capture_output=True)",     # more than one program word
+                "subprocess.run([*a.b, '--version'], capture_output=True)",
+                "subprocess.run(['bash', '-h'], capture_output=True)"):                  # an option to bash, not help
+        assert not test_impact._probe_run(call(src), {"subprocess"}), src
+    assert test_impact._std_roots(ast.parse("import os\nimport shutil\nshutil = 1\nimport sys as s\n")) == {"os"}
+    for text in ("import os\nfrom compat import *\n", "import os\nos.access = os.rename\n",
+                 "import os\ntry:\n    pass\nexcept Exception as os:\n    pass\n",
+                 "import os\nmatch 1:\n    case os:\n        pass\n"):
+        assert test_impact._std_roots(ast.parse(text)) == set(), text
+    assert test_impact._std_roots(ast.parse("import subprocess\nrunner = subprocess\nrunner.run = print\n")) == set()
+    for text in ("import os\nfrom os import path\npath.exists = print\n",
+                 "import os\nimport os.path as p\np.exists = print\n",
+                 "import os\nfrom os import path as q\nrunner = q\n",
+                 "import os\ndef f():\n    from os import path\n    path.isfile = print\n"):
+        assert test_impact._std_roots(ast.parse(text)) == set(), text
+    assert test_impact._std_roots(ast.parse("import os\nfrom os import path\npath.exists('x')\n")) == {"os"}
+    for text in ("import os\nfrom unittest import mock\nmock.patch('os.access', os.rename).start()\n",
+                 "import os\nfrom unittest.mock import patch\npatch('os.path.exists', print).start()\n",
+                 "import os\ndef test(monkeypatch):\n    monkeypatch.setattr('os.access', print)\n",
+                 "import os\nfrom unittest import mock\nmock.patch.object(os.path, 'isfile', print).start()\n",
+                 "import os\ndef test(monkeypatch):\n    monkeypatch.setattr(os.path, 'isfile', print)\n"):
+        assert test_impact._std_roots(ast.parse(text)) == set(), text
+
+    def fn(body, head="import os\nimport platform\nimport importlib.util\n"):
+        tree = ast.parse(head + "def f(p):\n" + textwrap.indent(body, "    "))
+        return tree.body[-1], test_impact._std_roots(tree)
+
+    for body, ok in (("return platform.system()\n", True), ("return platform.os.chdir('..')\n", False),
+                     ("return os.path.isfile(p)\n", True), ("return os.path.os.remove(p)\n", False),
+                     ("return importlib.util.find_spec('numpy')\n", True),
+                     ("return importlib.util.find_spec('pkg.child')\n", False),
+                     ("return importlib.util.find_spec(p)\n", False)):
+        node, trusted = fn(body)
+        assert test_impact._changes_nothing(node, set(), trusted) is ok, body
+    node, trusted = fn("return os.path.join(p, 'x')\n", head="import os\nos.path.join = print\n")
+    assert not test_impact._changes_nothing(node, set(), trusted)  # (patched: not str.join's read)
+
+
+def test_a_load_time_change_selects_the_tests_that_ran_its_readers_at_import(selection_for):
+    """A change outside any function that isn't plain data (`.strip()` runs code) falls back to the
+    tests covering the file's functions: `find()` reads it, and test_tool.py ran `find()` as it loaded,
+    a run no coverage holds -- its tests, and those of test_uses.py which imports what it computed, are
+    selected too (on main only test_run.py's were)."""
+    sel = selection_for({"pkg/tool.py": ('HINT = "install it"', 'HINT = "install it ".strip()')})
+    wanted = {"tests/test_tool.py::test_tool", "tests/test_tool.py::test_also_here", "tests/test_uses.py::test_uses",
+              "tests/test_run.py::test_run"}
+    assert sel["run_all"] or wanted <= set(sel["tests"]), sel
+
+
+@pytest.mark.parametrize("change", [
+    ('HINT = "a"\n', 'HINT = "a ".strip()\n'),                    # passed on at load: `ALIAS = HINT`, which find() reads
+    ('HINTS = ["a"]\n', 'HINTS = ["a"]\nUNUSED = HINTS.append("b")\n'),  # a call at load changing what first() reads
+    ('HINTS = ["a"]\n', 'HINTS = ["a"]\nMORE = HINTS\nMORE += ["b"]\n'),  # changed through another name
+    ('ALIAS = HINT\n', 'ALIAS_TEXT = HINT\n'),                  # renamed: find() still reads the old name
+], ids=["passed-on", "changed-by-a-call", "changed-through-an-alias", "renamed"])
+def test_a_load_time_change_passed_on_reaches_every_function_that_may_read_it(selection_for, change):
+    """test_alias.py computed VALUE from find() and first() as it loaded (no coverage holds that run):
+    a change neither function names, but that reaches what they read, selects it too."""
+    sel = selection_for({"pkg/alias.py": change})
+    assert sel["run_all"] or "tests/test_alias.py::test_alias" in sel["tests"], sel
+
+
+KEPT = """\
+import os
+from pkg.tool import HINT
+
+
+class Box:
+    size = 1
+
+    def get(self):
+        return self.size
+
+    def put(self, value):
+        return value
+
+
+def place():
+    return os.sep + HINT
+
+
+PLACE = place()
+"""
+
+
+@pytest.mark.parametrize("old, new, readers", [
+    # an import line that gains a name: what reads the new one
+    ("import HINT", "import HINT, find", []),
+    ("from pkg.tool import HINT", "from pkg.other import HINT", ["place"]),
+    ("import os", "import posixpath as os", ["place"]),
+    # an annotation passes the name on to nothing
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool) -> Tool:\n    return 1\n", ["new"]),
+    ("import HINT\n", "import HINT, Tool\n\nALIAS = Tool\n", None),
+    # a method's header: what names the method
+    ("def get(self):", "def get(self, by=None):", ["get"]),
+    ("def get(self):", "@register\n    def get(self):", None),
+    ("def get(self):", "def __len__(self):\n        return 1\n\n    def get(self):", None),
+    ("def get(self):", "def get(self, by=SEEN.append(1)):", None),
+    ("def get(self):", "@property\n    def get(self):", ["get"]),
+    ("def get(self):", "@property\n    def get(self, by=1):\n        pass\n\n    property = 1\n\n    def got(self):", None),
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool(SEEN)):\n    return 1\n", None),
+    # what reads a function may read its annotations
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool):\n    return 1\n\n\ndef describe():\n    return str(new)\n", ["new", "describe"]),
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool):\n    return 1\n\n\nNEW = new\n", None),
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: \"list[Tool]\"):\n    return 1\n", ["new"]),
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: \"list\"):\n    return 1\n\n\nNEW = 1\n", ["new"]),
+    # a method's body, changed too, is that method's own change
+    ("        return value\n", "        return [value]\n\n\ndef new():\n    return 1\n", ["new"]),
+    # an annotation of an annotation; one whose name is gone fails
+    ("import HINT\n", "import HINT, Tool\n\n\ndef new(t: Tool):\n    return 1\n\n\ndef next(t: new):\n    return 1\n\n\ndef last():\n    return str(next)\n",
+     ["new", "next", "last"]),
+    ("size = 1", "size = make()", None),
+    ("class Box:", "@register\nclass Box:", None),
+])
+def test_the_readers_of_a_load_time_change_are_those_of_what_it_changes(old, new, readers):
+    """`place()` runs once, as the module loads: a change it doesn't read must not select every test."""
+    after = KEPT.replace(old, new, 1)
+    tree, had = ast.parse(after), KEPT.split("\n")
+    spans = [test_impact.Span(n.name, n.name, "m.py", n.lineno, n.end_lineno, None, None) for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    lines = {k for k, line in enumerate(after.split("\n"), 1) if line not in had}
+    seen = {s.name for s in test_impact._readers_of_change(tree, KEPT, lines, spans)}
+    assert seen == (set(readers) if readers is not None else {s.name for s in spans})
+
+
+@pytest.mark.parametrize("before, old, new", [
+    # the last of two imports of a name is the one that counts
+    (KEPT.replace("import os\n", "import posixpath as os\nimport ntpath as os\n"),
+     "import posixpath as os\nimport ntpath as os\n", "import ntpath as os\nimport posixpath as os\n"),
+    # a base may read the methods as the class is made, and so may a `dataclass` of the project's
+    (KEPT.replace("class Box:", "class Box(Base):"), "def get(self):", "def get(self, by=None):"),
+    ("from pkg.names import *\n" + KEPT, "def get(self):", "def get(self, by=None):"),
+    (KEPT + "\n\ndef visit(box, kind):\n    return getattr(box, 'visit_' + kind)()\n", "def get(self):", "def get(self, by=None):"),
+    # an import further down: what runs between two of a name reads the first
+    (KEPT.replace("class Box:", "X = 1\nimport posixpath as os\nY = 2\nclass Box:"), "X = 1\nimport posixpath as os\nY = 2\n", "import posixpath as os\nX = 1\nY = 2\n"),
+    (KEPT + "\n\ndef visit(box, kind):\n    return builtins.getattr(box, 'visit_' + kind)()\n", "def get(self):", "def get(self, by=None):"),
+    (KEPT + "\n\nREG = register(Box)\n", "def get(self):", "def get(self, by=None):"),
+    (KEPT.replace("import HINT", "import HINT, Tool").replace("value)", "value: Tool)"), "import HINT, Tool", "import HINT"),
+    # what a class binds to a method's name, before it or after
+    (KEPT.replace("class Box:", "class Box:\n    put = 1\n") + "\n\ndef use(box):\n    return place(box.put)\n", "    put = 1\n\n    size = 1\n\n    def get(self):\n        return self.size\n",
+     "    size = 1\n    put = 1\n\n    def get(self):\n        return self.size\n\n"),
+    # a star import may bind the name
+    (KEPT.replace("import os\n", "from ntpath import sep as HINT\nfrom a import *\n").replace("from pkg.tool import HINT\n", ""), "from ntpath import sep as HINT\nfrom a import *\n",
+     "from a import *\nfrom ntpath import sep as HINT\n"),
+    ("def property(f):\n    return f\n\n\n" + KEPT.replace("    def get(", "    @property\n    def get("), "return self.size\n", "return self.size + 1\n"),
+    # a decorator may read a method's body
+    (KEPT.replace("    def get(", "    @register\n    def get("), "return self.size\n", "return self.size + 1\n"),
+    # the class's decorator may read the annotation
+    (KEPT.replace("class Box:", "@register\nclass Box:").replace("value)", "value: HINT)"), "import HINT", "import HINT_2 as HINT"),
+    ("from pkg.tool import dataclass\n" + KEPT.replace("class Box:", "@dataclass\nclass Box:"), "def get(self):", "def get(self, by=None):"),
+])
+def test_a_load_time_change_that_may_reach_further_keeps_its_readers(before, old, new):
+    after = before.replace(old, new, 1)
+    tree, had = ast.parse(after), before.split("\n")
+    spans = [test_impact.Span(n.name, n.name, "m.py", n.lineno, n.end_lineno, None, None) for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    lines = {k for k, (a, b) in enumerate(zip(after.split("\n"), had, strict=True), 1) if a != b}
+    assert "place" in {s.name for s in test_impact._readers_of_change(tree, before, lines, spans)}
+
+
+@pytest.mark.skipif(sys.version_info < (3, 12), reason="type parameters are Python 3.12's")
+@pytest.mark.parametrize("old, new, readers", [
+    ("def get(", "def get[T: int](", {"get"}),
+    ("class Box:", "class Box[T: int]:", {"get", "put", "place"}),
+])
+def test_a_type_parameter_is_part_of_the_header(old, new, readers):
+    after = KEPT.replace(old, new)
+    tree, had = ast.parse(after), KEPT.split("\n")
+    spans = [test_impact.Span(n.name, n.name, "m.py", n.lineno, n.end_lineno, None, None) for n in ast.walk(tree) if isinstance(n, ast.FunctionDef)]
+    lines = {k for k, line in enumerate(after.split("\n"), 1) if line not in had}
+    assert {s.name for s in test_impact._readers_of_change(tree, KEPT, lines, spans)} == readers
