@@ -762,8 +762,14 @@ def _pytest_fixture_names(tree) -> set[str]:
                     other |= {child.name} if getattr(child, "name", None) else set()
                     other |= ({n for e in ast.walk(child.pattern) for n in (getattr(e, "name", None), getattr(e, "rest", None)) if n}
                               if isinstance(child, ast.match_case) else set())
-                else:
-                    other |= {e.id for e in ast.walk(child) if isinstance(e, ast.Name) and isinstance(e.ctx, ast.Store)}
+                else:  # a name assigned, or an attribute of it (`pytest.fixture = ...`)
+                    for e in ast.walk(child):
+                        if isinstance(e, ast.Attribute) and isinstance(e.ctx, ast.Store):
+                            while isinstance(e, ast.Attribute):
+                                e = e.value
+                            other |= {e.id} if isinstance(e, ast.Name) else set()
+                        elif isinstance(e, ast.Name) and isinstance(e.ctx, ast.Store):
+                            other.add(e.id)
 
     def resolved(d) -> str | None:
         d = d.func if isinstance(d, ast.Call) else d
