@@ -561,12 +561,12 @@ def test_related_covers_callers_and_callees(falkordb_connection, graph):
     server = create_server(falkordb_connection, graph.name)
 
     callers = _call_tool(
-        server, "related", {"node_id": "b", "direction": "in", "edge_types": ["CALLS"]}
+        server, "related", {"node_id": "b", "direction": "in", "edge_types": ["CALLS"], "format": "json"}
     ).structured_content
     assert {r["name"] for r in callers["related"]} == {"TransferEmployee"}
 
     callees = _call_tool(
-        server, "related", {"node_id": "a", "direction": "out", "edge_types": ["CALLS"]}
+        server, "related", {"node_id": "a", "direction": "out", "edge_types": ["CALLS"], "format": "json"}
     ).structured_content
     assert {r["name"] for r in callees["related"]} == {"LogChange"}
 
@@ -577,7 +577,9 @@ def test_an_edge_type_the_graph_does_not_have_is_named(falkordb_connection, grap
     server = create_server(falkordb_connection, graph.name)
 
     def related(*types):
-        return _call_tool(server, "related", {"node_id": "b", "edge_types": list(types)}).structured_content
+        return _call_tool(
+            server, "related", {"node_id": "b", "edge_types": list(types), "format": "json"}
+        ).structured_content
 
     typo = related("CALL")
     assert typo["total"] == 0
@@ -602,7 +604,7 @@ def test_an_edge_type_past_the_servers_result_cap_is_not_called_absent(falkordb_
     server = create_server(falkordb_connection, graph.name)
     graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", 20)  # the client reads its labels under it too
     try:
-        got = {t: _call_tool(server, "related", {"node_id": "b", "edge_types": [t]}).structured_content
+        got = {t: _call_tool(server, "related", {"node_id": "b", "edge_types": [t], "format": "json"}).structured_content
                for t in [*types, "CALL"]}
     finally:
         graph.execute_command("GRAPH.CONFIG", "SET", "RESULTSET_SIZE", -1)
@@ -1048,12 +1050,12 @@ def test_deepening_note_while_a_project_is_shallow(falkordb_connection, graph):
     )
     server = create_server(falkordb_connection, graph.name)
 
-    wc = _call_tool(server, "related", {"node_id": "b", "direction": "in"}).structured_content
+    wc = _call_tool(server, "related", {"node_id": "b", "direction": "in", "format": "json"}).structured_content
     assert wc["deepening"]["depth"] == "fast" and "demo" in wc["deepening"]["projects"]
     assert "deepening" in _call_tool(server, "auryn_status", {}).structured_content
 
     graph.query("MATCH (p:Project {id:'py://demo'}) SET p.depth = 'deep'")
-    assert "deepening" not in _call_tool(server, "related", {"node_id": "b", "direction": "in"}).structured_content
+    assert "deepening" not in _call_tool(server, "related", {"node_id": "b", "direction": "in", "format": "json"}).structured_content
     assert "deepening" not in _call_tool(server, "auryn_status", {}).structured_content
 
 
@@ -1232,7 +1234,7 @@ def test_deepening_scopes_compact_answers_and_solution_qualified_ids(falkordb_co
     compact = _call_tool(server, "locate", {"name": "runCs"}).content[0].text
     assert "CSharp still at 'fast' depth" in compact
     assert "TS still at" not in compact
-    note = _call_tool(server, "related", {"node_id": "runCs"}).structured_content["deepening"]
+    note = _call_tool(server, "related", {"node_id": "runCs", "format": "json"}).structured_content["deepening"]
     assert note["projects"] == ["CSharp"]
     assert note["project_ids"] == ["csharp://Solution/Library"]
 
@@ -1250,16 +1252,16 @@ def test_deepening_keeps_shallow_projects_observed_during_traversal(
         "(b:Function {id:'ts://demo/pkg/call', name:'callTs'}) "
         "CREATE (a)-[:CALLS]->(b)"
     )
-    original = gq.related
+    original = gq.related_uses  # what a blank `edge_types` runs
 
     def related(*args, **kwargs):
         out = original(*args, **kwargs)
         graph.query("MATCH (p:Project {id:'go://demo'}) SET p.depth = 'deep'")
         return out
 
-    monkeypatch.setattr(gq, "related", related)
+    monkeypatch.setattr(gq, "related_uses", related)
     server = create_server(falkordb_connection, graph.name)
-    note = _call_tool(server, "related", {"node_id": "runGo", "direction": "out"}).structured_content["deepening"]
+    note = _call_tool(server, "related", {"node_id": "runGo", "direction": "out", "format": "json"}).structured_content["deepening"]
     assert note["projects"] == ["Go", "TS"]
     assert note["project_ids"] == ["go://demo", "ts://demo"]
 
@@ -1272,7 +1274,7 @@ def test_deepening_owns_ids_that_extend_the_project_id_with_a_dot(falkordb_conne
         "(:Function {id:'cpp://demo.func.main()', name:'main'})"
     )
     server = create_server(falkordb_connection, graph.name, tools="all")
-    note = _call_tool(server, "related", {"node_id": "main"}).structured_content["deepening"]
+    note = _call_tool(server, "related", {"node_id": "main", "format": "json"}).structured_content["deepening"]
     assert note["project_ids"] == ["cpp://demo"]
     assert "Cpp still at 'fast' depth" in _call_tool(server, "ask", {"query": "main"}).content[0].text
 
@@ -1310,16 +1312,16 @@ def test_deepening_catches_a_project_downgraded_during_traversal(falkordb_connec
         "(:Project {id:'ts://demo', name:'TS', depth:'deep'}), "
         "(:Function {id:'go://demo/pkg/run', name:'runGo'})"
     )
-    original = gq.related
+    original = gq.related_uses  # what a blank `edge_types` runs
 
     def related(*args, **kwargs):  # a concurrent fast resync lands mid-read
         out = original(*args, **kwargs)
         graph.query("MATCH (p:Project) SET p.depth = 'fast'")
         return out
 
-    monkeypatch.setattr(gq, "related", related)
+    monkeypatch.setattr(gq, "related_uses", related)
     server = create_server(falkordb_connection, graph.name)
-    note = _call_tool(server, "related", {"node_id": "runGo"}).structured_content["deepening"]
+    note = _call_tool(server, "related", {"node_id": "runGo", "format": "json"}).structured_content["deepening"]
     assert note["project_ids"] == ["go://demo"]
 
 
@@ -1332,7 +1334,7 @@ def test_deepening_owns_ids_embedded_in_a_synthesized_id(falkordb_connection, gr
         "(:APIEndpoint {id:'pyapi://python://demo/m/app.func.items()#GET:/items', name:'GET /items'})"
     )
     server = create_server(falkordb_connection, graph.name, tools="all")
-    note = _call_tool(server, "related", {"node_id": "GET /items"}).structured_content["deepening"]
+    note = _call_tool(server, "related", {"node_id": "GET /items", "format": "json"}).structured_content["deepening"]
     assert note["project_ids"] == ["python://demo"]
 
 
@@ -1392,8 +1394,8 @@ def test_tools_answer_about_the_code_a_heading_is_named_after(falkordb_connectio
         return _call_tool(server, tool, arguments)
 
     for name, node_id in (("Ledger.post", "p"), ("ledger", "c"), ("config", "f")):
-        related = answer("related", node_id=name).structured_content
-        assert related == answer("related", node_id=node_id).structured_content, name
+        related = answer("related", node_id=name, format="json").structured_content
+        assert related == answer("related", node_id=node_id, format="json").structured_content, name
     path = answer("path_between", from_id="config", to_id="Ledger.post").structured_content
     assert path == answer("path_between", from_id="f", to_id="p").structured_content
     assert "ambiguous" not in path
@@ -1404,7 +1406,7 @@ def test_tools_answer_about_the_code_a_heading_is_named_after(falkordb_connectio
     assert answer("ask", query="who calls Ledger.post").content[0].text.startswith("callers of app.billing.Ledger.post")
     section = "docs://demo/doc/api.md#ledgerpost"
     assert section in answer("get_entities", ids=[section]).content[0].text
-    assert "ambiguous" not in answer("related", node_id=section).structured_content
+    assert "ambiguous" not in answer("related", node_id=section, format="json").structured_content
 
 
 @pytest.mark.parametrize(("second", "hint"), [

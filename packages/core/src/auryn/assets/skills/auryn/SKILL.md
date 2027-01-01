@@ -28,14 +28,17 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
    the signature; `format="json"` adds `line_end` and the `id`), or **`search_code(query=...)`**
    by meaning when you don't know the name (a hit has the `id`, `qualified_name` and a `snippet`).
    `related` and `path_between` also take a name in place of an id; `get_entities` takes ids only
-   (from `locate(format="json")`, `search_code`, `related` or `path_between`).
+   (from `search_code`, `path_between`, or `locate` / `related` with `format="json"`).
 2. **EXPLORE from an id.**
    - **`related(node_id, direction, edge_types?, max_depth?)`** — the SET of nodes connected to one
      node. `direction="in"` = nodes pointing AT it (callers over `CALLS`, subtypes over
      `EXTENDS`/`IMPLEMENTS`, what-breaks-if-it-changes); `direction="out"` = nodes it points at
-     (callees, supertypes). `edge_types` blank = any edge; e.g. `["CALLS"]` or
-     `["EXTENDS","IMPLEMENTS"]`. Raise `max_depth` for transitive (e.g. all subtypes). One call,
-     not many hops; returns minimal records (ids) — hydrate the ones you want with `get_entities`.
+     (callees, supertypes). `edge_types` blank = calls and every other use, such as type references
+     and subtypes (for a class or file: its own and those of its methods/functions); name types to
+     follow only them, e.g. `["CALLS"]` or `["EXTENDS","IMPLEMENTS"]`, or a structure link, e.g. `["IMPORTS"]`.
+     Raise `max_depth` for transitive (e.g. all subtypes). One call, not many hops; the answer lists every
+     node, one line each with its file and line (direct callers with their call line), and names
+     the links it did not follow; `format="json"` gives ids to hydrate with `get_entities`.
    - **`path_between(from_id, to_id)`** — how two specific nodes connect (does X reach Y, and how;
      `edge_types=["CALLS"]` for a pure call chain). It searches up to `max_depth` hops (default 8,
      limit 10), from `from_id` to `to_id` only unless `directed=false`: raise `max_depth` for a long

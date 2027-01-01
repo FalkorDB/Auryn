@@ -150,7 +150,7 @@ No file dumps, no guessing — id-backed answers you can cite. Each repo gets it
 | `index_repository` | **write** | Build or update the graph for a local directory. |
 | `locate` | read | Find a node by name, exact name first; `kind` in any case. The entry point: pass the name to `related` or `path_between`. When the name is not unique, `locate` prints an `id` to pass instead. |
 | `search_code` | read | Find a node by meaning (semantic/vector) when you don't know the name. On by default — the vector index builds automatically in the background. |
-| `related` | read | The **set** of nodes connected to one node — callers/callees (`CALLS`), sub/supertypes (`EXTENDS`/`IMPLEMENTS`), change-impact. `direction` in/out/both, `edge_types` (blank = any edge), `max_depth` for transitive. |
+| `related` | read | The **set** of nodes connected to one node — callers/callees (`CALLS`), sub/supertypes (`EXTENDS`/`IMPLEMENTS`), change-impact. `direction` in/out/both, `edge_types` (blank = calls and every other use, no structure links), `max_depth` for transitive. |
 | `path_between` | read | How two specific nodes connect: does X reach Y, and how. |
 | `get_entities` | read | Full records (or just the attributes you name) for a list of ids — the hydrate step after a traversal returns ids. |
 | `get_schema` / `run_cypher` | read | The meta-model, and arbitrary **read-only** Cypher for aggregates. |

@@ -76,11 +76,12 @@ _CORPUS = {
 # -- the shape of the planner regression #920 removed (an all-node scan per lookup).
 _INJECT = """
 from auryn.core import graph_queries as gq
-_real = gq.related
-def related(graph, *a, **kw):
-    graph.ro_query("MATCH (n) WHERE n.id IS NOT NULL RETURN count(n)")  # visits every node
-    return _real(graph, *a, **kw)
-gq.related = related
+def scanning(real):
+    def related(graph, *a, **kw):
+        graph.ro_query("MATCH (n) WHERE n.id IS NOT NULL RETURN count(n)")  # visits every node
+        return real(graph, *a, **kw)
+    return related
+gq.related, gq.related_uses = scanning(gq.related), scanning(gq.related_uses)
 """
 # Test-impact regressions: one more test selected for every change (over-selection), and a selection
 # that leaves everything out (missed tests).

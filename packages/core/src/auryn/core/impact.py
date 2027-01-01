@@ -37,6 +37,7 @@ from typing import NamedTuple
 
 from auryn.core.graph_client import (
     SHARED_NODE_LABEL,
+    CapWatch,
     GraphWriter,
     read_cap,
     ro_rows_chunked,
@@ -907,7 +908,7 @@ def impact_of_diff(
     # The server's RESULTSET_SIZE cap would silently drop rows past it -- a file's symbols, a hop's
     # callers: lift it, and if this connection can't, watch every read (the diff mapping's too) for one
     # that reached it, so the report says it is incomplete.
-    reader = _CapWatch(reader, read_cap(graph))
+    reader = CapWatch(reader, read_cap(graph))
     projects = _projects(reader)
     pids = list(projects)
     mapped = _map_diff(reader, changed, projects, repo, sides)
@@ -1066,20 +1067,6 @@ def stale_warning(files: list[str]) -> str:
 def _capped_flag(cap: int | None) -> str:
     return (f"incomplete: a read reached the server's RESULTSET_SIZE cap ({cap}), which this connection can't "
             "lift -- the changed symbols or blast radius may be missing nodes (set RESULTSET_SIZE -1 on the server)")
-
-
-class _CapWatch:
-    """A reader that notes whether any read came back with as many rows as the server's RESULTSET_SIZE
-    `cap` (None: no cap) -- i.e. may have been cut short by it."""
-
-    def __init__(self, reader, cap: int | None) -> None:
-        self._reader, self.cap, self.hit = reader, cap, False
-
-    def ro_query(self, cypher: str, params: dict | None = None):
-        result = self._reader.ro_query(cypher, params)
-        if self.cap is not None and len(result.result_set) >= self.cap:
-            self.hit = True
-        return result
 
 
 def _endpoint_names(rows) -> list[str]:

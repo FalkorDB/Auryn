@@ -11,8 +11,8 @@ default so you don't have to repeat the argument.
 
 The default tool set is deliberately small and general, shaped around three question shapes:
 find a node (`locate` by name, `search_code` by meaning), explore from its id (`related` -- the
-one point->set traversal over any edge type, covering callers/callees, sub/supertypes and
-change-impact; `path_between` for how two specific nodes connect), and hydrate ids
+one point->set traversal: calls by default, any edge types you name, covering callers/callees,
+sub/supertypes and change-impact; `path_between` for how two specific nodes connect), and hydrate ids
 (`get_entities`). `get_schema` + `run_cypher` cover aggregates and anything bespoke. The
 natural-language `ask` is added by AURYN_MCP_TOOLS=ask, and the graph-admin tools by AURYN_MCP_TOOLS=all.
 """
@@ -68,7 +68,7 @@ Auryn codegraph of this repo -- query it, don't grep, for structural questions. 
 (1) FIND a node id: locate(name) or search_code(query). (2) EXPLORE an id with \
 related(node_id, direction, edge_types?, max_depth?) -> the SET of connected nodes (direction \
 "in"=points at it: callers, subtypes; "out"=it points at: callees, supertypes; edge_types \
-blank=any edge; raise max_depth for transitive), or path_between(a, b). (3) HYDRATE ids: \
+blank=calls and other uses, or name some e.g. ["CALLS"], ["IMPORTS"]; raise max_depth for transitive), or path_between(a, b). (3) HYDRATE ids: \
 get_entities([ids], fields?). (4) AGGREGATE: run_cypher (get_schema first). \
 Empty graph? index_repository(path=".").
 """
@@ -464,7 +464,7 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
         }
 
     def _text(g, projects_before, fn, *args, **kwargs) -> str:
-        """A compact-text answer, with the deepening note (see _attach_deepening) as a last line."""
+        """A compact-text answer, with the deepening note (see _attach_deepening) as the last line or two."""
         try:
             with compact.collect_hit_ids() as hit_ids:
                 text = fn(*args, **kwargs)
@@ -472,8 +472,16 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError(str(e)) from None
         note = _scoped_note(g, hit_ids, projects_before)
         if note is not None:
-            text += (f"\nnote: {', '.join(note['projects'])} still at 'fast' depth -- calls through dynamic "
-                     "dispatch may be missing until the deep pass lands; re-query to confirm.")
+            cannot = note.get("deep_unavailable", {})
+            waiting = [pid for pid in note["project_ids"] if pid not in cannot] if cannot else note["projects"]
+            missing = "calls through dynamic dispatch may be missing"
+            if waiting:
+                text += (f"\nnote: {', '.join(waiting)} still at 'fast' depth -- {missing} until the deep pass "
+                         "lands; re-query to confirm.")
+            if cannot:  # asking again would bring nothing new
+                why = "; ".join(f"{pid} ({' '.join(reason.split())})" for pid, reason in sorted(cannot.items()))
+                text += (f"\nnote: deep analysis could not run for {why} -- {missing} until that is fixed and the "
+                         "project is re-indexed; don't re-query for them.")
         return text
 
     def tool(annotations: ToolAnnotations, op: str, **tool_kwargs):
@@ -775,25 +783,33 @@ def create_server(client: FalkorDB, graph_name: str, tools: str | None = None, *
             raise ValueError("one of the endpoint ids doesn't exist -- call locate() first")
         return _attach_deepening(g, {"graph": gname, **result}, deepening)
 
-    @tool(read_only, "read")
+    @tool(read_only, "read", structured_output=False)
     def related(
         node_id: str,
         direction: str = "in",
         edge_types: list[str] | None = None,
         max_depth: int = 1,
         limit: int = gq.DEFAULT_TRAVERSAL_LIMIT,
+        format: str | None = None,
         graph: str | None = None,
-    ) -> dict[str, Any]:
-        """The SET of nodes connected to ONE node (id or name) -- the general traversal that covers callers/callees, subtypes/supertypes and change-impact. `direction`: "in" = nodes pointing AT it (callers, subtypes, what-breaks-if-it-changes); "out" = nodes it points at (callees, supertypes). `edge_types` blank = ANY edge; ["CALLS"] = calls (direction "in" also counts calls made through an interface/base method it implements, marked via_dispatch), ["EXTENDS","IMPLEMENTS"] = type hierarchy. Raise `max_depth` for TRANSITIVE (e.g. all subtypes). Returns minimal records -- hydrate ids with get_entities."""
+    ) -> Any:
+        """The nodes connected to ONE node (id or name). `direction`: "in" = callers / what points at it (for calls, this includes calls made through an interface/base method it implements, tagged "via interface"); "out" = callees / what it points at. `edge_types` blank = calls and every other use (type references, subtypes, endpoints...) but no structure (HAS_*, DEFINES, IMPORTS), and a class, struct, interface, file or module answers for its methods/functions too; name some to follow only them, e.g. ["CALLS"], ["EXTENDS","IMPLEMENTS"], ["IMPORTS"]. Raise `max_depth` for transitive. Text: every node, one line each under its file, direct calls with their line, other links and tests tagged, and the links not followed; `format="json"` gives ids."""
         g, gname = _read_graph(graph)
         deepening = _fast_projects(g)  # snapshot before the traversal (see _attach_deepening)
         node_id, ambiguous = _node_ref(g, gname, node_id, prefer_callable=False)
         if ambiguous:
-            return ambiguous
-        result = gq.related(g, node_id, direction, edge_types, max_depth, limit)
+            return _json(ambiguous)
+        default_edges = not edge_types
+        if default_edges:
+            result, own = gq.related_uses(g, node_id, direction, max_depth, limit)
+        else:
+            result, own = gq.related(g, node_id, direction, edge_types, max_depth, limit), None
         if result is None:
             raise ValueError(_NOT_FOUND.format(node_id=node_id, graph_name=gname))
-        return _attach_deepening(g, {"graph": gname, **result}, deepening)
+        if _check_format(format):
+            return _json(_attach_deepening(g, {"graph": gname, **result}, deepening))
+        return _text(g, deepening, compact.related, g, result, direction=direction, default_edges=default_edges,
+                     limit=limit, own=own)
 
     @tool(read_only, "read")
     def get_entities(ids: list[str], fields: list[str] | None = None, graph: str | None = None) -> dict[str, Any]:

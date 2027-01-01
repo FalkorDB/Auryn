@@ -967,6 +967,24 @@ All notable changes to Auryn are documented here. The format is based on
 - **BREAKING (MCP output): `locate` returns compact text by default**, not JSON. A client that
   parses the old structured records must pass `format="json"` to `locate` to get the full-record
   view back. Interactive agents get the cheaper compact text automatically.
+- **BREAKING (MCP output): `related` follows no structure links and returns compact text by default.** A blank
+  `edge_types` used to walk ANY edge, so the callers of a function came back mixed with its file,
+  the file's package and every file importing that package -- often hundreds of nodes, or an answer
+  too big to read. A blank `edge_types` now means calls and every other link by which one thing uses
+  another (type references, subtypes, endpoints, and any type a new ingestor writes), but not where
+  code is written or what it is made of (`HAS_*`, `DEFINES`, `DECLARES`, `DEFINED_IN`, `CONTAINS`,
+  `IMPORTS`, `INCLUDES`), nor the tests that ran it (`COVERS`) or the commits that changed it
+  (`CHANGED`). Callers and callees come first, and a node that calls alone don't lead to is tagged
+  with its links (`links` in the JSON). A class, struct, interface, file or module answers for itself
+  and for every method and function in it, at any depth (a module's classes and nested modules too),
+  each node tagged with the member it uses or is used by. A
+  file answers for what it defines (a C or C++ header for what it declares), not for the rest of its
+  package. A project, a build module made of packages (Go, Java, Kotlin), or a node that holds more
+  than 5,000 functions and types keeps its own links only, and says so. The text lists every node up
+  to `limit`, one line each under its file, direct callers and callees with their call line, and names
+  the link types it did not follow (`other links here, not followed: IMPORTS 30 ...`). A walk that hits
+  `limit`, or a reply the server cut, says so. Name the edge types to follow only those (`["CALLS"]`)
+  or a structure link (`["IMPORTS"]`), and pass `format="json"` for the old records with ids.
 - Relicensed the project from the Server Side Public License (SSPL-1.0) to the
   **MIT License**. MIT covers Auryn's own code in the repository and all subsequent
   releases; vendored third-party components (e.g. the ANTLR-generated PL/SQL grammar

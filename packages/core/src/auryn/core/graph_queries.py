@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import re
 import time
-from collections.abc import Callable, Iterator, Sequence
+from collections.abc import Callable, Collection, Iterator, Sequence
 from types import SimpleNamespace
 from typing import Any
 
@@ -32,6 +32,7 @@ from auryn.core.graph_client import (
     _LIST_WARN,
     SHARED_EMBEDDING_LABEL,
     SHARED_NODE_LABEL,
+    CapWatch,
     first_semantic_label,
     read_cap,
     ro_rows_chunked,
@@ -1072,14 +1073,30 @@ def _validated_rel_type_pattern(rel_types: Sequence[str]) -> str:
     return "|".join(rel_types)
 
 
+def _link_types(graph: Graph) -> list[str]:
+    # one row: a server with a RESULTSET_SIZE cuts a longer answer without a word
+    rows = graph.ro_query("CALL db.relationshipTypes() YIELD relationshipType RETURN collect(relationshipType)",
+                          timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+    return sorted(rows[0][0])
+
+
+# Links that don't say one thing uses another: where code is written, what it is made of (every HAS_* link too) and
+# which file or module imports which; and two records about it, the tests that ran it and the commits that changed it.
+_NOT_USES = frozenset({"DEFINES", "DECLARES", "DEFINED_IN", "CONTAINS", "IMPORTS", "INCLUDES", "COVERS", "CHANGED"})
+
+
+def use_links(graph: Graph) -> list[str]:
+    """The link types of `graph` that say one thing uses another: all it has but HAS_* and `_NOT_USES`, so that a
+    type a new ingestor writes is followed without a change here."""
+    return [t for t in _link_types(graph)
+            if _SAFE_REL_TYPE.match(t) and not t.startswith("HAS_") and t not in _NOT_USES]
+
+
 def _absent_types_hint(graph: Graph, edge_types: Sequence[str]) -> str | None:
     """What to say when `graph` has no edge of some of the asked `edge_types` (a misspelled `CALL`,
     or `EXTENDS` in a C project), with the types it has: following none of them finds nothing, which
     reads as "no callers"."""
-    # one row: a server with a RESULTSET_SIZE cuts a longer answer without a word
-    rows = graph.ro_query("CALL db.relationshipTypes() YIELD relationshipType RETURN collect(relationshipType)",
-                          timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
-    have = sorted(rows[0][0])
+    have = _link_types(graph)
     absent = [t for t in edge_types if t not in have]
     return f"no {' or '.join(absent)} edges in this graph; it has: {', '.join(have) or 'none'}" if absent else None
 
@@ -1087,6 +1104,14 @@ def _absent_types_hint(graph: Graph, edge_types: Sequence[str]) -> str | None:
 def _check_limit(limit: int) -> None:
     if type(limit) is not int or limit < 1:
         raise ValueError(f"limit must be a positive integer, got {limit!r}")
+
+
+def _check_walk(direction: str, max_depth: int, limit: int) -> None:
+    if direction not in ("in", "out", "both"):
+        raise ValueError(f"direction must be 'in', 'out', or 'both', got {direction!r}")
+    if not 1 <= max_depth <= MAX_ALLOWED_DEPTH:
+        raise ValueError(f"max_depth must be between 1 and {MAX_ALLOWED_DEPTH}, got {max_depth!r}")
+    _check_limit(limit)
 
 
 def impact_of(
@@ -1170,12 +1195,7 @@ def related(
     center = node_summary(graph, node_id)
     if center is None:
         return None
-    if direction not in ("in", "out", "both"):
-        raise ValueError(f"direction must be 'in', 'out', or 'both', got {direction!r}")
-    if not 1 <= max_depth <= MAX_ALLOWED_DEPTH:
-        raise ValueError(f"max_depth must be between 1 and {MAX_ALLOWED_DEPTH}, got {max_depth!r}")
-
-    _check_limit(limit)
+    _check_walk(direction, max_depth, limit)
 
     tp = (":" + _validated_rel_type_pattern(edge_types)) if edge_types else ""
     specs: list[tuple[str, str]] = []
@@ -1259,7 +1279,7 @@ _DISPATCH_SOURCES = (
 # override may leave a parameter unnamed, which the fast pass need not count.)
 _SAME_ARITY_OVERRIDE_SCHEMES = ("java://", "csharp://", "kotlin://")
 # Go's deep pass writes the concrete -> interface method link itself: exact, no name matching.
-_METHOD_IMPLEMENTS = "MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:IMPLEMENTS]->(s) RETURN DISTINCT s.id"
+_METHOD_IMPLEMENTS = "MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:IMPLEMENTS]->(s) RETURN DISTINCT n.id, s.id"
 # One row per DISTINCT caller (with the targets it calls), capped in the database: a hot method's
 # whole caller set is never shipped to Python when `limit` is small. A sibling override's `super.m()`
 # is filtered out BEFORE the cap, so it never uses up a row: a caller is dropped when it is a Method
@@ -1276,34 +1296,32 @@ _CALLERS_OF = (
 )
 
 
-def _dispatch_sources(graph: Graph, ids: list[str]) -> tuple[set[str], dict[str, str]]:
-    """(interface sources, base-class sources -> their name) for the methods `ids`. Same-name methods
-    on an ancestor are the dispatch candidates; when that ancestor OVERLOADS the name (several
-    methods), only those with the same parameter count as the reached method are kept -- a call to
-    `read(string)` must not count for the override of `read(int)` -- and in Java/C#/Kotlin, whose
-    overrides keep the base's parameter list, a lone base method of another count is not kept either."""
-    ifaces: set[str] = set()
-    bases: dict[str, str] = {}
+def _dispatch_sources(graph: Graph, ids: list[str]) -> tuple[dict[str, set[str]], dict[str, set[str]]]:
+    """(interface sources, base-class sources) for the methods `ids`: the id of each method a call may have
+    been written against -> which of `ids` that call may run. Same-name methods on an ancestor are the
+    dispatch candidates; when that ancestor OVERLOADS the name (several methods), only those with the same
+    parameter count as the reached method are kept -- a call to `read(string)` must not count for the
+    override of `read(int)` -- and in Java/C#/Kotlin, whose overrides keep the base's parameter list, a lone
+    base method of another count is not kept either."""
+    ifaces: dict[str, set[str]] = {}
+    bases: dict[str, set[str]] = {}
     by_pair: dict[tuple[str, str], list[tuple]] = {}
     for i in range(0, len(ids), _DISPATCH_CHUNK):
         rows = graph.ro_query(_DISPATCH_SOURCES, {"ids": ids[i:i + _DISPATCH_CHUNK], "ifaces": _INTERFACE_LABELS,
                                                   **_CTOR_PARAMS},
                               timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
-        for nid, tid, sid, sname, is_iface, s_arity, n_arity in rows:
-            by_pair.setdefault((nid, tid), []).append((sid, sname, is_iface, s_arity, n_arity))
-        for (sid,) in graph.ro_query(_METHOD_IMPLEMENTS, {"ids": ids[i:i + _DISPATCH_CHUNK]},
+        for nid, tid, sid, _sname, is_iface, s_arity, n_arity in rows:
+            by_pair.setdefault((nid, tid), []).append((sid, is_iface, s_arity, n_arity))
+        for nid, sid in graph.ro_query(_METHOD_IMPLEMENTS, {"ids": ids[i:i + _DISPATCH_CHUNK]},
                                      timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set:
-            ifaces.add(sid)
+            ifaces.setdefault(sid, set()).add(nid)
     for (nid, _tid), cands in by_pair.items():
         # an overload set on that ancestor, or a language whose overrides keep the parameter list:
         # keep the same-arity ones only
         if len(cands) > 1 or nid.startswith(_SAME_ARITY_OVERRIDE_SCHEMES):
-            cands = [c for c in cands if c[3] == c[4]]
-        for sid, sname, is_iface, _sa, _na in cands:
-            if is_iface:
-                ifaces.add(sid)
-            else:
-                bases[sid] = sname
+            cands = [c for c in cands if c[2] == c[3]]
+        for sid, is_iface, _sa, _na in cands:
+            (ifaces if is_iface else bases).setdefault(sid, set()).add(nid)
     return ifaces, bases
 
 
@@ -1328,7 +1346,7 @@ def _callers_across_dispatch(graph: Graph, direct: dict, node_id: str, max_depth
         if not frontier or truncated:
             break
         ifaces, bases = _dispatch_sources(graph, frontier)
-        targets = sorted(set(frontier) | ifaces | set(bases))
+        targets = sorted({*frontier, *ifaces, *bases})
         nxt: list[str] = []
         cap = limit + len(seen) + len(added) + 1
         for i in range(0, len(targets), _DISPATCH_CHUNK):
@@ -1360,6 +1378,310 @@ def _callers_across_dispatch(graph: Graph, direct: dict, node_id: str, max_depth
     related_nodes = sorted([*seen.values(), *_attach_file_paths(graph, list(added.values()))],
                            key=lambda r: (r.get("name") or ""))
     return {**direct, "related": related_nodes, "total": len(related_nodes), "truncated": truncated}
+
+
+# What a class, file or module holds: every type, nested module and callable below it. A sub-package or a
+# sub-namespace is not inside its parent: it answers for itself. Only HAS_* links are followed more than one
+# step. `DEFINES` can't be: a Go, Java, Rust, C++ or Lean File also DEFINES the Package, Module or Namespace it
+# is a part of, and that node HAS the functions of all the other files.
+_HOLDS = f"{_CONTAINS}|HAS_PROCEDURE|HAS_THEOREM|HAS_MODULE|HAS_SUBMODULE"
+_HELD = (f"MATCH (c:Entity {{id: $id}})-[:{_HOLDS}*1..]->(m:Entity) "
+         "RETURN DISTINCT m.id, m.name, labels(m)")
+# Links to what a node is made of but doesn't answer for: a Go or Java build module's packages (most of a repository),
+# a Cargo package's crates, a C# solution's projects, and the packages and namespaces below one.
+_MADE_OF = {"HAS_PACKAGE": "packages", "HAS_SUBPACKAGE": "packages", "HAS_TARGET": "crates", "HAS_PROJECT": "projects",
+            "HAS_NAMESPACE": "namespaces", "HAS_SUBNAMESPACE": "namespaces"}
+_PARTS = f"MATCH (c:Entity {{id: $id}})-[r:{'|'.join(_MADE_OF)}]->() RETURN DISTINCT type(r)"
+# What a File is linked to itself, one query per kind of link.
+_FILE_HOLDS = (
+    "MATCH (f:Entity {id: $id})-[:DEFINES]->(x:Entity) "
+    "WHERE NOT any(l IN labels(x) WHERE l IN ['Package', 'Module', 'Crate', 'Namespace']) "
+    "RETURN DISTINCT x.id, x.name, labels(x)",
+    # C and C++: a header answers for the functions and methods it declares, wherever their bodies are. Not for
+    # a type it only names (`class Store;`).
+    "MATCH (f:Entity {id: $id})-[:DECLARES]->(x:Entity) WHERE any(l IN labels(x) WHERE l IN ['Function', 'Method']) "
+    "RETURN DISTINCT x.id, x.name, labels(x)",
+    # The only link to its file a Kotlin, C#, PHP, Swift or Ruby type has. A C++ type has one to every header
+    # with a forward declaration of it (`class Store;`) too: those only DECLARE it.
+    "MATCH (f:Entity {id: $id})<-[:DEFINED_IN]-(x:Entity) WHERE NOT (f)-[:DECLARES]->(x) "
+    "RETURN DISTINCT x.id, x.name, labels(x)",
+    # Julia: a file defines methods, and a call is an edge to the function they are methods of
+    "MATCH (f:Entity {id: $id})<-[:DEFINED_IN]-(:Method)<-[:HAS_METHOD]-(x:Function) "
+    "RETURN DISTINCT x.id, x.name, labels(x)",
+)
+# What a file's types hold, without what another file defines: a Go method, a C++ method defined out of line,
+# a method of a reopened Ruby class or a Swift extension (those carry their own `file_path`, C# `file`). It starts at
+# the types no other of $ids holds: from each link of a chain of nested types, the rest would be walked again.
+_HELD_BY_TYPES = (f"MATCH (t:Entity) WHERE t.id IN $ids OPTIONAL MATCH (up:Entity)-[:{_HOLDS}]->(t) WHERE up.id IN $ids "
+                  f"WITH t, count(up) AS holders WHERE holders = 0 MATCH (t)-[:{_HOLDS}*1..]->(m:Entity) "
+                  "WHERE NOT ()-[:DEFINES|DECLARES]->(m) AND NOT (m)-[:DEFINED_IN]->() "
+                  "AND (coalesce(m.file_path, m.file) IS NULL OR coalesce(m.file_path, m.file) = $path) "
+                  "RETURN DISTINCT m.id, m.name, labels(m)")
+# The most members one answer is made of. A crate or a root namespace can hold most of a repository, and walking
+# from all of it is slow. A cut list is not used at all: calls from the members it left out would look like calls
+# from outside.
+_MAX_MEMBERS = 5_000
+# Languages where only a path ties some functions or methods to their File. The other readers link what they give a
+# path to its File as well (C, Lean, a SCIP import) or store no path, so a search by path would find nothing more.
+_TIED_BY_PATH = ("ruby://", "swift://", "csharp://")
+# A top-level Kotlin function neither linked to its File nor carrying its path: nothing says which file it is in.
+_KOTLIN_FILE_HINT = ("this file's top-level functions are not linked to it in the graph -- ask for one by name, "
+                     "or for their package")
+# One row per DISTINCT callee, with the callers among $ids: `_CALLERS_OF` the other way round.
+_CALLEES_OF = ("MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[:CALLS]->(m) "
+               "WITH m, collect(DISTINCT n.id) AS callers RETURN m, callers LIMIT $cap")
+# The same over the other links, with the types that join the two. `%s`: the types.
+_USERS_OF = ("MATCH (n:Entity) WHERE n.id IN $ids MATCH (m)-[r:%s]->(n) "
+             "WITH m, collect(DISTINCT n.id) AS used, collect(DISTINCT type(r)) AS links RETURN m, used, links LIMIT $cap")
+_USED_BY = ("MATCH (n:Entity) WHERE n.id IN $ids MATCH (n)-[r:%s]->(m) "
+            "WITH m, collect(DISTINCT n.id) AS users, collect(DISTINCT type(r)) AS links RETURN m, users, links LIMIT $cap")
+
+
+def _is_callable(labels: Sequence[str]) -> bool:
+    return not set(labels).isdisjoint(CALLABLE_LABELS)
+
+
+def _callables_at(graph: Graph, read: Callable[..., list[tuple]], file_id: str, path: str) -> list[tuple]:
+    """The functions and methods that carry `path` as their own file: the only thing that ties a Ruby or Swift
+    function, or a method of a class reopened, extended or continued (C# `partial`) in this file, to the File
+    `file_id`. Only those of the file's own project: two projects of a graph may each have a `lib/util.rb`."""
+    project = file_id.split("/file/", 1)[0]
+    # a longer project id that starts the same (`csharp://shop/api` and `csharp://shop/api.tests`)
+    others = graph.ro_query("MATCH (p:Project) WHERE p.id STARTS WITH $project AND p.id <> $project RETURN p.id",
+                            {"project": project}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set
+    ours, theirs = [f"{project}/", f"{project}."], [f"{pid}{sep}" for (pid,) in others for sep in "/."]
+    rows: list[tuple] = []
+    for label in ("Function", "Method"):  # by label: `file_path` has no index
+        # by project in the query: `read` cuts a long reply, and another project's functions must not fill it
+        rows += read(f"MATCH (m:{label}) WHERE (m.file_path = $path OR m.file = $path) "
+                     "AND any(p IN $ours WHERE m.id STARTS WITH p) AND NOT any(p IN $theirs WHERE m.id STARTS WITH p) "
+                     "RETURN m.id, m.name, labels(m)", path=path, ours=ours, theirs=theirs)
+    return rows
+
+
+def _kotlin_functions_unlinked(graph: Graph, file_id: str) -> bool:
+    """Whether the Kotlin File `file_id` may hold top-level functions the graph doesn't show in it: none is linked
+    to it, and its project has some that are linked to no file. Without those there is nothing to miss, as in a
+    file with only classes."""
+    def one(query: str, **params) -> bool:
+        return bool(graph.ro_query(f"{query} RETURN x.id LIMIT 1", params, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set)
+
+    if one("MATCH (f:Entity {id: $id})<-[:DEFINED_IN]-(x:Function)", id=file_id):
+        return False
+    project = file_id.split("/file/", 1)[0]
+    return one("MATCH (x:Function) WHERE (x.id STARTS WITH $below OR x.id STARTS WITH $top) "
+               "AND NOT (x)-[:DEFINED_IN]->()", below=f"{project}/", top=f"{project}.")
+
+
+def _members(graph: CapWatch, center: dict) -> tuple[dict[str, str], dict[str, str]] | None:
+    """(callables, types) that `center` (a class, struct, interface, file, module, package...) holds, at any
+    depth, as {id: name}, or None when there are more than `_MAX_MEMBERS` or the server cut the list
+    (`graph.hit`). A type counts because it can be called itself: a Python call to a class without an `__init__`
+    of its own is a CALLS edge to the class. A file holds what it defines, never what another file of its package
+    does."""
+    cut = False
+
+    def read(query: str, **params) -> list[tuple]:
+        nonlocal cut
+        rows = [tuple(r) for r in graph.ro_query(f"{query} LIMIT $cap", {**params, "cap": _MAX_MEMBERS + 1},
+                                                 timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set]
+        cut = cut or len(rows) > _MAX_MEMBERS
+        return rows
+
+    rows = read(_HELD, id=center["id"])
+    if center.get("label") == "File":
+        for query in _FILE_HOLDS:
+            rows += read(query, id=center["id"])
+        path = graph.ro_query("MATCH (f:Entity {id: $id}) RETURN f.path", {"id": center["id"]},
+                              timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set[0][0]
+        if path and str(center["id"]).startswith(_TIED_BY_PATH):
+            rows += _callables_at(graph, read, center["id"], path)
+        types = sorted({mid for mid, _name, labels in rows if not _is_callable(labels)})
+        for i in range(0, len(types), _DISPATCH_CHUNK):
+            rows += read(_HELD_BY_TYPES, ids=types[i:i + _DISPATCH_CHUNK], path=path)
+    callables: dict[str, str] = {}
+    held_types: dict[str, str] = {}
+    for mid, name, labels in rows:
+        if mid != center["id"]:
+            (callables if _is_callable(labels) else held_types)[str(mid)] = str(name or mid)
+    if cut or graph.hit or len(callables) + len(held_types) > _MAX_MEMBERS:
+        return None
+    return callables, held_types
+
+
+def _links_on_the_way(found: dict[str, dict], ends: Sequence[str], types: Sequence[str], direction: str) -> set[str]:
+    """The link types on the way to a node that links of `types` (none: a call) join to `ends`, nodes of `found` or
+    roots. Empty when calls alone lead to it."""
+    before = [((found.get(e) or {}).get("links") or {}).get(direction) for e in ends]
+    if not types and not all(before):
+        return set()
+    called = [["CALLS"] if e in found else [] for e in ends]  # a root is where the way starts
+    return {*(types or ["CALLS"]), *(t for links, call in zip(before, called) for t in links or call)}
+
+
+def _uses_of_all(graph: Graph | CapWatch, roots: dict[str, str], direction: str, max_depth: int, limit: int,
+                 types: Sequence[str], dispatched: Collection[str] | None = None) -> tuple[dict[str, dict], bool]:
+    """What uses (`direction` "in") or is used by ("out") all `roots` ({id: name}) together, over calls and the
+    other links of `types`, one level at a time: two queries per level, or up to five when callers cross dispatch
+    (two find the interface/base methods, one more their callers), not a walk per root, and none after `limit`
+    nodes. Each takes `_DISPATCH_CHUNK` ids at once. Returns ({id: record}, whether `limit` stopped it). Links
+    between roots are left out; a function alone may call itself.
+
+    A record says how many links away it is (`hop`), and in `members[direction]` which roots it uses or is used by
+    at that distance, when there are several. Callers and callees come before the others of their level. A node
+    that calls alone don't lead to carries in `links[direction]` the link types on the way. With `dispatched`, the
+    roots that are methods, callers also cross interface / base-class dispatch, as in `_callers_across_dispatch`;
+    those come after the direct ones of their level and carry `via_dispatch: true`."""
+    found: dict[str, dict] = {}
+    reach: dict[str, set[str]] = {rid: {rid} for rid in roots}  # node -> the roots it leads to
+    inside = roots if len(roots) > 1 else {}
+    calls = _CALLERS_OF if direction == "in" else _CALLEES_OF
+    others = "|".join(t for t in types if t != "CALLS")
+    linked = (_USERS_OF if direction == "in" else _USED_BY) % others
+    frontier = sorted(roots)
+    for hop in range(1, max_depth + 1):
+        sources: dict[str, set[str]] = {}
+        bases: dict[str, set[str]] = {}
+        if dispatched is not None:
+            ifaces, bases = _dispatch_sources(graph, [n for n in frontier if hop > 1 or n in dispatched])
+            for many in (ifaces, bases):
+                for sid, runs in many.items():
+                    sources.setdefault(sid, set()).update(runs)
+        level: dict[str, dict] = {}
+        steps = [(calls, frontier, False), (calls, sorted(sources.keys() - set(frontier)), True)]
+        for query, ids, across in [*steps, (linked, frontier, False)] if others else steps:
+            for i in range(0, len(ids), _DISPATCH_CHUNK):
+                # At most the roots and the nodes already found come back again, so a full reply holds
+                # more than `limit` nodes and the check below stops the walk. (One the server cut shorter is
+                # noted by the CapWatch.)
+                params = {"ids": ids[i:i + _DISPATCH_CHUNK], "cap": limit + len(found) + len(roots) + 1}
+                if query is _CALLERS_OF:
+                    params["bases"] = sorted(bases) if across else []
+                for node, ends, *by in graph.ro_query(query, params, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set:
+                    nid = node.properties.get("id")
+                    if nid is None or nid in inside or nid in found:
+                        continue
+                    if across:
+                        ends = sorted(set().union(*(sources[e] for e in ends)))
+                    indirect = across or (hop > 1 and all(found[e].get("via_dispatch") for e in ends))
+                    links = _links_on_the_way(found, ends, by[0] if by else (), direction)
+                    rec = level.get(nid)
+                    if rec is None:
+                        if len(found) + len(level) >= limit:
+                            return _with_members(found | level, reach, roots, direction), True
+                        rec = level[nid] = {**serialize_node_min(node), "direction": direction, "hop": hop}
+                        if indirect:
+                            rec["via_dispatch"] = True
+                        if links:
+                            rec["links"] = {direction: sorted(links)}
+                    elif (across and not rec.get("via_dispatch")) or (by and "links" not in rec):
+                        continue  # it calls a root directly: what it may also reach is not a call it makes
+                    else:
+                        if not indirect:
+                            rec.pop("via_dispatch", None)
+                        if not links:
+                            rec.pop("links", None)
+                        elif "links" in rec:
+                            rec["links"] = {direction: sorted(links.union(rec["links"][direction]))}
+                    reach.setdefault(nid, set()).update(*(reach[e] for e in ends))
+        if not level:
+            break
+        found |= level
+        frontier = sorted(level)
+    return _with_members(found, reach, roots, direction), False
+
+
+def _with_members(found: dict[str, dict], reach: dict[str, set[str]], roots: dict[str, str],
+                  direction: str) -> dict[str, dict]:
+    if len(roots) > 1:
+        for nid, rec in found.items():
+            rec["members"] = {direction: {"hop": rec["hop"], "names": sorted({roots[r] for r in reach[nid]})}}
+    return found
+
+
+def _answers_for(graph: Graph, reader: CapWatch, center: dict) -> tuple[dict[str, str], dict[str, str], str | None]:
+    """(callables, types) as {id: name} that an answer for `center` covers: a function itself; for a class, struct,
+    interface, file or module, everything it holds. And what to say when that leaves something out.
+
+    Some answer for themselves only: a node that holds more than `_MAX_MEMBERS`, and one made of packages (a
+    Project, a Go or Java build module). Those packages are not among what it holds here, so links from them would
+    look like links from outside."""
+    def only_itself(why: str, parts: str = "modules, files or classes") -> tuple[dict, dict, str]:
+        return {}, {}, f"{why}, so only its own links are here -- ask for one of its {parts}"
+
+    cid, label = str(center["id"]), center.get("label")
+    if label in CALLABLE_LABELS:
+        return {cid: str(center.get("name") or cid)}, {}, None
+    if label == "Project":
+        return only_itself("it is a whole project")
+    below = {t for (t,) in graph.ro_query(_PARTS, {"id": cid}, timeout=DEFAULT_QUERY_TIMEOUT_MS).result_set}
+    members = ({}, {}) if "HAS_PACKAGE" in below else _members(reader, center)
+    if members is None:
+        return only_itself(f"{_server_cuts(reader)}; it may hold more functions and types than that" if reader.hit
+                           else f"it holds more than {_MAX_MEMBERS:,} functions and types")
+    if below and not any(members):
+        made_of = " and ".join(sorted({_MADE_OF[t] for t in below}))
+        return only_itself(f"it is made of {made_of}", f"{made_of}, files or classes")
+    unlinked = label == "File" and cid.startswith("kotlin://") and _kotlin_functions_unlinked(graph, cid)
+    return *members, _KOTLIN_FILE_HINT if unlinked else None
+
+
+def _server_cuts(reader: CapWatch) -> str:
+    return (f"the server cuts a reply at {reader.cap} rows, and this connection can't lift that (set RESULTSET_SIZE "
+            "-1 on the server)")
+
+
+def related_uses(graph: Graph, node_id: str, direction: str = "in", max_depth: int = 1,
+                 limit: int = DEFAULT_TRAVERSAL_LIMIT) -> tuple[dict | None, dict[str, bool]]:
+    """`related` when no edge type is named: what uses `node_id` ("in"), or what it uses ("out"), over every link of
+    the graph but the structure ones (`use_links`), nearest first. A class, struct, interface, file or module
+    answers for everything it holds (`_answers_for`); links between those are left out. `_uses_of_all` says what a
+    record carries. For a node found in both directions `hop` is the nearer of the two, and `hops` gives each when
+    they differ.
+
+    Returns `related`'s answer (None if `node_id` is unknown), and {id: is it callable} of the node and what it
+    holds. When the server cuts replies and this connection can't lift that, `truncated` and `server_capped` are
+    set."""
+    center = node_summary(graph, node_id)
+    if center is None:
+        return None, {}
+    _check_walk(direction, max_depth, limit)
+    types = use_links(graph)
+    reader = CapWatch(graph, read_cap(graph))
+    callables, held_types, hint = _answers_for(graph, reader, center)
+    members_cut = reader.hit
+    roots = {center["id"]: str(center.get("name") or center["id"]), **held_types, **callables}
+    seen: dict[str, dict] = {}
+    truncated = False
+    for way in ("in", "out"):
+        if direction not in (way, "both"):
+            continue
+        # `related` crosses dispatch for direction "in" alone; so does this
+        found, stopped = _uses_of_all(reader, roots, way, max_depth, limit, types,
+                                      callables if direction == "in" else None)
+        truncated = truncated or stopped
+        for nid, rec in found.items():
+            prev = seen.setdefault(nid, rec)
+            if prev is not rec:  # it uses one of them and is used by another
+                prev["direction"] = "both"
+                if prev["hop"] != rec["hop"]:
+                    prev["hops"] = {"in": prev["hop"], "out": rec["hop"]}
+                prev["hop"] = min(prev["hop"], rec["hop"])
+                for key in ("members", "links"):
+                    if key in rec:
+                        prev.setdefault(key, {}).update(rec[key])
+    nodes = _attach_file_paths(graph, sorted(seen.values(), key=lambda r: (r.get("name") or "")))
+    answer = {"center": center, "direction": direction, "edge_types": types, "max_depth": max_depth, "related": nodes,
+              "total": len(nodes), "truncated": truncated or reader.hit}
+    if len(roots) > 1:
+        answer["through_members"] = len(callables)
+    if reader.hit:
+        answer["server_capped"] = True
+        if not members_cut:
+            hint = "; ".join(filter(None, (hint, f"{_server_cuts(reader)}: some links may be missing here")))
+    if hint:
+        answer["hint"] = hint
+    return answer, {rid: rid in callables for rid in roots}
 
 
 def get_entities(graph: Graph, ids: Sequence[str], fields: Sequence[str] | None = None) -> dict:

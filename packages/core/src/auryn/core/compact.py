@@ -32,6 +32,7 @@ Everything here is formatting over the read-only helpers in graph_queries.py.
 
 from __future__ import annotations
 
+import math
 import re
 from collections import Counter
 from contextlib import contextmanager
@@ -81,6 +82,7 @@ class Hit:
     call_lines: list = field(default_factory=list)  # call lines of its edge to the center (direct hits)
     call_code: str | None = None  # the code on call_lines[0]
     call_flag: str | None = None  # why that call fails as written (runtime_flag), if it does
+    sites: list[str] = field(default_factory=list)  # `related`: the calls that connect it, one line each
     via_broken: bool = False  # reached only through calls that fail as written
     show_id: bool = False  # its line adds the id: the name alone names several symbols (_show_ids)
 
@@ -277,6 +279,25 @@ def _rank_key(h: Hit):
     return (h.test, h.external, h.depth, h.inferred, h.path or "~", h.line or 0)
 
 
+def _site_text(lines: list[int], code: str | None, path: str | None = None) -> str:
+    """One call site, the line under a node: `call L12: save(x)  (+1: L40)`. `path` when the line is in
+    neither the file the node is listed under nor the one the head names."""
+    first, rest = lines[0], lines[1:]
+    site = f"      call {path}:{first}" if path else f"      call L{first}"
+    if code:
+        code = " ".join(code.split())
+        site += ": " + (code if len(code) <= _SITE_CODE_MAX else code[: _SITE_CODE_MAX - 1] + "…")
+    if rest:
+        shown = ", ".join(f"L{n}" for n in rest[:_SITE_MORE_MAX])
+        site += f"  (+{len(rest)}: {shown}{', …' if len(rest) > _SITE_MORE_MAX else ''})"
+    return site
+
+
+def _reach_tags(h: Hit, show_depth: bool) -> str:
+    """How an external symbol was reached, as `_node_text` says it for the others."""
+    return (f" [{h.via}]" if h.via else "") + (f" (hop {h.depth})" if show_depth and h.depth > 1 else "")
+
+
 def _node_text(h: Hit, *, show_depth: bool, show_label: bool, show_test: bool) -> str:
     line = f"L{h.line}" if h.line is not None else "-"
     text = f"  {line}  {h.display()}"
@@ -293,16 +314,8 @@ def _node_text(h: Hit, *, show_depth: bool, show_label: bool, show_test: bool) -
     if show_test and h.test:
         text += " [test]"
     if h.call_lines:
-        first, rest = h.call_lines[0], h.call_lines[1:]
-        site = f"      call L{first}"
-        if h.call_code:
-            code = " ".join(h.call_code.split())
-            site += ": " + (code if len(code) <= _SITE_CODE_MAX else code[: _SITE_CODE_MAX - 1] + "…")
-        if rest:
-            shown = ", ".join(f"L{n}" for n in rest[:_SITE_MORE_MAX])
-            site += f"  (+{len(rest)}: {shown}{', …' if len(rest) > _SITE_MORE_MAX else ''})"
-        if h.call_flag:
-            site += f"  [!] {h.call_flag}"
+        text += "\n" + _site_text(h.call_lines, h.call_code) + (f"  [!] {h.call_flag}" if h.call_flag else "")
+    for site in h.sites:
         text += "\n" + site
     if h.via_broken:
         text += " [!] only via a call that fails at runtime"
@@ -445,15 +458,17 @@ def render(
     show_test: bool = False,
     narrow: str = 'budget=<more> or format="json"',
     extra_dropped: int = 0,
+    uncut: bool = False,
 ) -> str:
     """The shared layout: `head` lines, then hits grouped by file in rank order until the budget
     runs out, then edges between the nodes shown, then external symbols on one line, then a
-    "+N more" tail naming where the rest are and how to narrow."""
-    limit = budget_chars(budget)
+    "+N more" tail naming where the rest are and how to narrow. `uncut` prints every hit, the external
+    ones with their tags: for a tool with no `budget` argument, whose reader could not ask for the rest."""
+    limit = math.inf if uncut else budget_chars(budget)
     out = list(head)
     used = sum(len(s) + 1 for s in out)
     project = sorted((h for h in hits if not h.external), key=_rank_key)
-    external = sorted((h for h in hits if h.external), key=lambda h: (h.depth, h.qualified))
+    external = sorted((h for h in hits if h.external), key=lambda h: (h.depth, h.qualified, h.id))
 
     kept: list[Hit] = []
     file_order: list[str] = []
@@ -510,7 +525,10 @@ def render(
                     out.append(f"  +{len(edge_lines) - len(block)} more callers' edges")
 
     if external:
-        names = list(dict.fromkeys(h.qualified for h in external))
+        # `httpx.get` and `requests.get` are both `get` where only the short name is kept: those show their id
+        alike = Counter(name for name, _id in {(h.qualified, h.id) for h in external})
+        names = list(dict.fromkeys((h.id if alike[h.qualified] > 1 else h.qualified)
+                                   + (_reach_tags(h, show_depth) if uncut else "") for h in external))
         room = max(0, limit - _TAIL_RESERVE - used - 20)
         shown_names: list[str] = []
         for n in names:
@@ -676,3 +694,164 @@ def locate(graph, name: str, kind: str | None = None, limit: int = 20, *, includ
         h.depth = i  # keep the relevance order through render()'s ranking
     return render(head, shown, budget=budget, show_label=True, show_test=include_tests,
                   extra_dropped=len(rest), narrow="kind=, a longer name, or limit=")
+
+
+# -- related: one line per node, nothing cut ---------------------------------------------------
+
+_MAX_NODE_SITES = 3  # call sites printed under one node (a node may call several members of a class)
+# For each node m of $shown: how many calls join it to $own, and the first ones, the only ones printed. A node can be
+# joined to thousands of a big file's functions. A call to a method of $across counts for the nodes of $dispatched only.
+_CALLS_WITH = ("MATCH (m:Entity) WHERE m.id IN $shown MATCH {calls} WHERE n.id IN $own AND size(r.lines) > 0 "
+               "AND (NOT n.id IN $across OR m.id IN $dispatched) WITH m, n, r ORDER BY r.lines, n.id "
+               f"WITH m, count(r) AS total, collect(r)[0..{_MAX_NODE_SITES}] AS first "
+               "RETURN m.id, total, [c IN first | [startNode(c).id, endNode(c).id, properties(c)]]")
+_CALLS_IN = _CALLS_WITH.replace("{calls}", "(m)-[r:CALLS]->(n:Entity)")
+_CALLS_OUT = _CALLS_WITH.replace("{calls}", "(m)<-[r:CALLS]-(n:Entity)")
+_SHOWN_CHUNK = 500
+_OTHER_IN = "MATCH (n:Entity {id: $id})<-[r]-() WHERE NOT type(r) IN $followed RETURN type(r), count(*)"
+_OTHER_OUT = "MATCH (n:Entity {id: $id})-[r]->() WHERE NOT type(r) IN $followed RETURN type(r), count(*)"
+
+
+def _related_call_sites(graph, center: Hit, own: dict[str, bool], pairs: list[tuple[dict, Hit]],
+                        direction: str) -> None:
+    """Print under each node the calls that connect it DIRECTLY to `own`, {id: is it callable} of the
+    center and, for a class or file, its members. Every site is read from the CALLS edge between those two
+    nodes, never matched by name; for a caller reached across dispatch, that edge goes to the interface or
+    base method the call was written against. A caller's line is in its own file. A callee's is in the file
+    of `own` that calls it, named when the head doesn't: another file than the center's, or an answer that
+    mixes callers and callees."""
+    for way in ("in", "out"):
+        near = {h.id: (rec, h) for rec, h in pairs
+                if (rec.get("direction") or direction) in (way, "both") and not h.external and _hops(rec, way) <= 1}
+        if not near:
+            continue
+        across: set[str] = set()
+        if way == "in" and any(rec.get("via_dispatch") for rec, _ in near.values()):
+            ifaces, bases = gq._dispatch_sources(graph, sorted(i for i, callable_ in own.items() if callable_))
+            across = {*ifaces, *bases} - own.keys()
+        params = {"own": sorted({*own, *across}), "across": sorted(across),
+                  "dispatched": sorted(i for i, (rec, _) in near.items() if rec.get("via_dispatch"))}
+        shown_ids, totals, edges = sorted(near), {}, []
+        for i in range(0, len(shown_ids), _SHOWN_CHUNK):
+            for nid, total, first in graph.ro_query(
+                    _CALLS_IN if way == "in" else _CALLS_OUT, {**params, "shown": shown_ids[i:i + _SHOWN_CHUNK]},
+                    timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set:
+                totals[nid] = total
+                edges += [gq.serialize_edge_lean(a, b, "CALLS", props) for a, b, props in first]
+        sites: dict[str, list[tuple]] = {}
+        for e in gq._add_call_evidence(graph, edges):
+            h = near[e["from"] if way == "in" else e["to"]][1]
+            lines = [n for n in e.get("lines") or [] if isinstance(n, int)]
+            if not lines:
+                continue
+            path = e.get("file") if way == "out" else None
+            if direction == "out" and path == center.path:
+                path = None
+            code = next((s["code"] for s in e.get("sites") or [] if s["line"] == lines[0]), None)
+            sites.setdefault(h.id, []).append((path or "", lines, code))
+        for hid, found in sites.items():
+            found.sort(key=lambda site: site[:2])
+            shown = [_site_text(lines, code, path) for path, lines, code in found]
+            if totals[hid] > len(found):
+                shown.append(f"      +{totals[hid] - len(found)} more calls")
+            near[hid][1].sites += shown
+
+
+def _hops(rec: dict, way: str) -> int:
+    """How many links away a `related` record is in the direction `way`; 1 when the walk didn't record it."""
+    return int((rec.get("hops") or {}).get(way) or rec.get("hop") or 1)
+
+
+def _related_tag(rec: dict, direction: str, calls: bool) -> str:
+    """What a node has to do with the center, where the title alone doesn't say: the member of a class or
+    file it calls or is called by (`calls save`; `reaches save` when through other functions), the links it
+    is joined by when not by calls (`DEPENDS_ON`; `EXTENDS Base`), or, in an answer for both directions,
+    which of the two it is."""
+    tags = ["via interface"] if rec.get("via_dispatch") else []
+    members, links, label = rec.get("members") or {}, rec.get("links") or {}, rec.get("label")
+    roles = []
+    for way, role, near, far in (("in", "caller", "calls", "reaches"), ("out", "callee", "called by", "reached from")):
+        by = "/".join(links.get(way, ()))
+        at = f" at hop {_hops(rec, way)}" if rec.get("hops") else ""  # the line's own `(hop N)` is the nearer one's
+        if way in members:
+            names = members[way]["names"]
+            named = ", ".join(names[:3]) + (f" +{len(names) - 3}" if len(names) > 3 else "")
+            if _hops(rec, way) > 1:
+                tags.append(f"{far} {named}" + (f" by {by}" if by else "") + at)
+            else:
+                tags.append((f"{by}{'' if way == 'in' else ' of'} {named}" if by else f"{near} {named}") + at)
+        elif by:
+            tags.append(f"{by} {way}{at}" if direction == "both" else by)
+        elif direction == "both" and not members and (rec.get("direction") or "both") in (way, "both"):
+            roles.append(role + at)
+    if roles:
+        tags.append(" and ".join(roles) if calls else rec.get("direction") or "both")
+    if links and label and label not in gq.CALLABLE_LABELS:
+        tags.append(label)
+    return "; ".join(tags)
+
+
+def _other_links(graph, node_id: str, direction: str, followed: list[str]) -> str | None:
+    """The links `related` did not follow when none was named (all but the types `followed`), counted by type,
+    so a node that is imported, or that only tests run, does not read as unused."""
+    counts: Counter = Counter()
+    for d, cypher in (("in", _OTHER_IN), ("out", _OTHER_OUT)):
+        if direction in (d, "both"):
+            for t, n in graph.ro_query(cypher, {"id": node_id, "followed": followed},
+                                       timeout=gq.DEFAULT_QUERY_TIMEOUT_MS).result_set:
+                counts[str(t)] += int(n)
+    if not counts:
+        return None
+    most = sorted(counts.items(), key=lambda c: (-c[1], c[0]))  # by name too: equal counts come back in any order
+    listed = ", ".join(f"{t} {n}" for t, n in most[:6])
+    return f"other links here, not followed: {listed} -- pass edge_types=[...] to follow them"
+
+
+_CALL_NOUNS = {"in": "callers", "out": "callees", "both": "callers and callees"}
+_USE_NOUNS = {"in": "callers and other links", "out": "callees and other links", "both": "callers, callees and other links"}
+
+
+def related(graph, result: dict, *, direction: str, default_edges: bool,
+            limit: int = gq.DEFAULT_TRAVERSAL_LIMIT, own: dict[str, bool] | None = None) -> str:
+    """`related` as text: every node found, one line each (`L<line>  name(signature)`) under its
+    file, direct callers/callees with their call line, deeper ones tagged `(hop N)`, tests last and
+    tagged. Nothing is cut: a walk that hit `limit` says so. Hops (`hop`) and interface/base
+    dispatch (`via_dispatch`) are shown when the walk recorded them. `default_edges`: no edge type was named;
+    `own` is then what `related_uses` returns with the answer."""
+    center, _ = resolve(graph, result["center"]["id"])
+    edge_types = list(result.get("edge_types") or [])
+    calls = default_edges or [str(t).upper() for t in edge_types] == ["CALLS"]
+    records = result["related"]
+    # A plain walk returns the set it reached, not how far away each node is: say nothing about hops then.
+    hops_known = any("hop" in rec for rec in records)
+    max_depth = int(result.get("max_depth") or 1) if hops_known else 1
+    hits = make_hits(graph, [(rec, {"depth": int(rec.get("hop") or 1), "via": _related_tag(rec, direction, calls)})
+                             for rec in records])
+    linked = sum(1 for rec in records if rec.get("links"))
+    if calls:
+        _related_call_sites(graph, center, own or {center.id: True}, list(zip(records, hits)), direction)
+        noun = (_USE_NOUNS if linked else _CALL_NOUNS)[direction]
+        title = f"{noun} of {center_line(center)}"
+    else:
+        noun = "nodes"
+        title = f"{'/'.join(edge_types) or 'any'} links ({direction}) of {center_line(center)}"
+    head = [title, _count_line(noun, hits, 0, max_depth if calls else 1)]
+    if linked:
+        head[-1] += f"; {linked} not by calls alone, tagged with the link"
+    if result.get("through_members"):
+        head[-1] += f"; of it and its {result['through_members']} methods/functions (links between them left out)"
+    if not hits:  # with a hint the graph is known to miss some, so don't say it has none
+        head[-1] = f"no {noun} {'found' if result.get('hint') else 'in the graph'}"
+    if result.get("hint"):
+        head.append(result["hint"])
+    if calls and not default_edges and center.label not in (*gq.CALLABLE_LABELS, "Project"):
+        head.append("(its own calls only -- leave `edge_types` blank to add those of its methods/functions)")
+    if result.get("truncated") and not result.get("server_capped"):  # a higher limit would not help then: see the hint
+        head.append(f"(walk stopped at limit={limit} nodes{' each way' if direction == 'both' else ''} "
+                    "-- raise `limit` to see the rest)")
+    if default_edges:
+        other = _other_links(graph, center.id, direction, edge_types)
+        if other:
+            head.append(other)
+    return render(head, hits, budget=None, uncut=True, show_depth=max_depth > 1,
+                  show_label=not calls, show_test=True)

@@ -26,7 +26,7 @@ X", "what does this endpoint/handler do end to end", "list the public API / entr
    - **`related(node_id, direction, edge_types?, max_depth?)`** — the SET of connected nodes.
      `direction="in"` = who points at it (callers over `CALLS`, subtypes over
      `EXTENDS`/`IMPLEMENTS`, change-impact); `direction="out"` = what it points at (callees,
-     supertypes). `edge_types` blank = any edge; raise `max_depth` for transitive. One call.
+     supertypes). `edge_types` blank = calls and other uses; raise `max_depth` for transitive. One call.
    - **`path_between(from_id, to_id)`** — the shortest path between two symbols (any edge
      type; pass `edge_types=["CALLS"]` for a pure call chain).
    - **`get_entities([ids], fields?)`** — hydrate a list of ids: full records (or chosen

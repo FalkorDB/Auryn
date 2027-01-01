@@ -206,6 +206,20 @@ def read_cap(graph, *, lift: bool = True) -> int | None:
     return value if value >= 0 else None
 
 
+class CapWatch:
+    """A reader that notes whether any read came back with as many rows as the server's RESULTSET_SIZE
+    `cap` (None: no cap) -- i.e. may have been cut short by it."""
+
+    def __init__(self, reader, cap: int | None) -> None:
+        self._reader, self.cap, self.hit = reader, cap, False
+
+    def ro_query(self, cypher: str, params: dict | None = None, **kwargs):
+        result = self._reader.ro_query(cypher, params, **kwargs)
+        if self.cap is not None and len(result.result_set) >= self.cap:
+            self.hit = True
+        return result
+
+
 _SUBGRAPH_QUERY_TIMEOUT_MS = 30_000
 """FalkorDB's own query TIMEOUT config defaults to 1000ms. Confirmed via
 GRAPH.EXPLAIN that an unlabeled `MATCH (n) WHERE n.id STARTS WITH ...` (or the

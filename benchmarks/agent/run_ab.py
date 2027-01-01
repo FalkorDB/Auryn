@@ -106,7 +106,7 @@ def build_priming() -> str:
         "1. FIND a node -> its id: mcp__auryn__locate(name) by name, or mcp__auryn__search_code(query) by meaning.\n"
         "2. EXPLORE from an id: mcp__auryn__related(node_id, direction, edge_types?, max_depth?) returns the SET "
         "of connected nodes with hop distance -- direction='in' = nodes pointing AT it, 'out' = nodes it points "
-        "at; edge_types blank = ANY edge type (narrow to specific types to scope); raise max_depth for "
+        "at; edge_types blank = calls and other uses (name types to follow only them); raise max_depth for "
         "TRANSITIVE/multi-hop. Or mcp__auryn__path_between(a, b) for how two specific nodes connect. One such "
         "call, not many small ones.\n"
         "3. HYDRATE ids: mcp__auryn__get_entities([ids], fields?) returns full records (or chosen attributes) for a list of ids.\n"
