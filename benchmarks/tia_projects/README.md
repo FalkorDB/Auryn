@@ -45,8 +45,8 @@ this folder or when started by hand. For one project
 
 ```bash
 mkdir -p results/httpx
-python benchmarks/tia_projects/replay.py httpx --auryn "$(which auryn)" --out results/httpx/result.json
-python benchmarks/tia_projects/gate.py results   # a project with no result counts as failed
+uv run python benchmarks/tia_projects/replay.py httpx --auryn "$PWD/.venv/bin/auryn" --out results/httpx/result.json
+uv run python benchmarks/tia_projects/gate.py results   # a project with no result counts as failed
 ```
 
 After a release, its numbers go into `history.json` (the line the run's `gate` job prints), and the next
