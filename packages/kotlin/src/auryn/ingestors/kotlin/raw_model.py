@@ -108,6 +108,8 @@ class RawType:
     type_parameters: list[str] = field(default_factory=list)
     superclass: str | None = None  # class/object only -- the delegation specifier with a ctor call
     interfaces: list[str] = field(default_factory=list)  # implemented (class/enum/object) or extended (interface)
+    superclass_ref: str | None = None  # superclass as written (generic arguments kept, for arity matching)
+    interface_refs: list[str] = field(default_factory=list)  # interfaces as written (generic arguments kept)
     is_object: bool = False  # `object`/`companion object` (a singleton), modelled as a Class
     is_companion: bool = False
     is_data: bool = False  # `data class`

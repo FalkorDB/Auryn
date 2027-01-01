@@ -103,6 +103,8 @@ class RawType:
     type_parameters: list[str] = field(default_factory=list)
     superclass: str | None = None  # class only -- single base (simple name)
     interfaces: list[str] = field(default_factory=list)  # implemented (class/enum/record) or extended (interface)
+    superclass_ref: str | None = None  # superclass as written (generic arguments kept, for arity matching)
+    interface_refs: list[str] = field(default_factory=list)  # interfaces as written (generic arguments kept)
     annotations: list[RawAnnotation] = field(default_factory=list)
     methods: list[RawMethod] = field(default_factory=list)
     fields: list[RawField] = field(default_factory=list)

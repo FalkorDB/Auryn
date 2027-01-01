@@ -101,6 +101,9 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
     def type_text(node) -> str:
         return " ".join(txt(node).split()) if node is not None else ""
 
+    def base_type_text(node) -> str:
+        return txt(node).strip() if node is not None else ""
+
     def type_node_of(node):
         return next((c for c in node.children if c.type in _TYPE_NODES), None)
 
@@ -145,12 +148,14 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                     out.append(txt(ident))
         return out
 
-    def delegation(node) -> tuple[str | None, list[str]]:
+    def delegation(node) -> tuple[str | None, list[str], str | None, list[str]]:
         ds = next((c for c in node.children if c.type == "delegation_specifiers"), None)
         if ds is None:
-            return None, []
+            return None, [], None, []
         superclass: str | None = None
+        superclass_ref: str | None = None
         interfaces: list[str] = []
+        interface_refs: list[str] = []
         for spec in ds.children:
             if spec.type != "delegation_specifier":
                 continue
@@ -159,17 +164,22 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 continue
             if child.type == "constructor_invocation":  # `Base()` -> the single superclass
                 nm = simple_type_name(child)
+                type_node = next((c for c in child.children if c.type == "user_type"), None)
                 if nm and superclass is None:
                     superclass = nm
+                    superclass_ref = base_type_text(type_node) or None
             elif child.type in ("user_type", "nullable_type"):  # `Named` -> an interface
                 nm = simple_type_name(child)
                 if nm:
                     interfaces.append(nm)
+                    interface_refs.append(base_type_text(child))
             elif child.type == "explicit_delegation":  # `I by impl` -> I is an interface
-                nm = simple_type_name(type_node_of(child))
+                type_node = type_node_of(child)
+                nm = simple_type_name(type_node)
                 if nm:
                     interfaces.append(nm)
-        return superclass, interfaces
+                    interface_refs.append(base_type_text(type_node))
+        return superclass, interfaces, superclass_ref, interface_refs
 
     def parameters(fvp) -> list[RawParameter]:
         """function_value_parameters -> RawParameters. `vararg` arrives as a preceding
@@ -421,11 +431,12 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         if is_companion and not name:
             name = "Companion"  # an unnamed companion object's implicit name
 
-        superclass, interfaces = delegation(node)
+        superclass, interfaces, superclass_ref, interface_refs = delegation(node)
         ls, le = lines(node)
         rt = RawType(
             kind=kind, name=name, package=package, accessibility=accessibility(kws), modifiers=kws,
             type_parameters=type_parameters(node), superclass=superclass, interfaces=interfaces,
+            superclass_ref=superclass_ref, interface_refs=interface_refs,
             is_object=is_object, is_companion=is_companion, is_data="data" in kws, annotations=anns,
             source=txt(node), doc=leading_comment(node, source), line_start=ls, line_end=le,
         )

@@ -81,6 +81,52 @@ def test_object_implements_interface():
     assert ("p.class.registry", "p.interface.named") in _edges(edges, "IMPLEMENTS")
 
 
+def test_extends_implements_uses_generic_arity():
+    """#1339: a generic base resolves by arity, never to a same-named non-generic type."""
+    _, edges = _resolve({
+        "p/Types.kt": (
+            "package p\n"
+            "interface IBar\n"
+            "interface IBar<T>\n"
+            "open class Base\n"
+            "open class Base<T>\n"
+            "class Foo<T> : Base<T>(), IBar<T>\n"
+            "class Bar : Base(), IBar\n"
+        ),
+    })
+    assert set(_edges(edges, "IMPLEMENTS")) == {
+        ("p.class.foo`1", "p.interface.ibar`1"),
+        ("p.class.bar", "p.interface.ibar"),
+    }
+    assert set(_edges(edges, "EXTENDS")) == {
+        ("p.class.foo`1", "p.class.base`1"),
+        ("p.class.bar", "p.class.base"),
+    }
+
+
+def test_generic_arity_rejects_malformed_generic_text():
+    assert resolution._generic_arity("Base<") is None
+    assert resolution._generic_arity("Base<T") is None
+    assert resolution._generic_arity("Base<T>>") is None
+    assert resolution._generic_arity("Base<>") is None
+    assert resolution._generic_arity("Base<T,>") is None
+    assert resolution._generic_arity("Base") == 0
+    assert resolution._generic_arity("Base<T>") == 1
+    assert resolution._generic_arity("Map<K, List<V>>") == 2
+    assert resolution._generic_arity("Outer<T>.Inner") == 0
+
+
+def test_generic_arity_ignores_delimiters_in_quoted_annotations():
+    assert resolution._generic_arity('Base<@A(")") String, Int>') == 2
+    assert resolution._generic_arity("Base<@A(',') String, Int>") == 2
+
+
+def test_generic_arity_ignores_commas_in_comments():
+    assert resolution._generic_arity("Base<String /* left, right */>") == 1
+    assert resolution._generic_arity("Base</* left, right */ String, Int>") == 2
+    assert resolution._generic_arity("Base<String // left, right\n>") == 1
+
+
 def test_depends_on_param_return_and_field_types():
     _, edges = _resolve({
         "p/Store.kt": "package p\nclass Store",
@@ -816,3 +862,11 @@ def test_a_receivers_type_is_the_outer_type_not_a_type_argument():
         "nested": "app.class.box`1.class.lid.method.clear()", "plain": client, "annotated": client, "escaped": client, "arrow": client, "qualified": client,
     }.items())
     assert ("app.fn.list(mutablelist<client>)", "model.class.client") in _edges(edges, "DEPENDS_ON")
+
+
+def test_base_ref_preserves_line_comment_boundary_from_parser():
+    _, edges = _resolve({
+        "Base.kt": "open class Base\nopen class Base<T>\n",
+        "Child.kt": "class Child : Base<String // note\n>()\n",
+    })
+    assert list(_edges(edges, "EXTENDS")) == [("~.class.child", "~.class.base`1")]

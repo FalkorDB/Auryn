@@ -106,11 +106,14 @@ class JavaGraphIndex:
 
 
 def make_type_stub(type_id: str, kind: str, name: str, package: str, module: str,
-                   superclass: str | None = None, interfaces: list[str] | None = None, accessibility: str = "package") -> _Entry:
+                   superclass: str | None = None, interfaces: list[str] | None = None, accessibility: str = "package",
+                   superclass_ref: str | None = None, interface_refs: list[str] | None = None) -> _Entry:
     """A lightweight `_Entry` for a NON-emit type the seed provides: only id/kind/name/package/module
     are needed to point a resolved edge at it (module biases same-module resolution); the supertype
-    names let a typed receiver find a method the type inherits, and a private type isn't inherited."""
+    names and their written refs let a typed receiver find a method the type inherits (including
+    generic-arity matching), and a private type isn't inherited."""
     raw = RawType(kind=kind, name=name, package=package, superclass=superclass or None, interfaces=list(interfaces or []),
+                  superclass_ref=superclass_ref or None, interface_refs=list(interface_refs or []),
                   accessibility=accessibility)
     return _Entry(type_id, kind, name, package, raw,
                   file_id="", parent_type_id=None, scope_id="", scope_label=None, module=module)
@@ -377,6 +380,10 @@ def _type_properties(rt: RawType) -> dict:
     # CLEARS the stale value -- `SET n += props` is additive, so a dropped key would otherwise linger.
     props["superclass"] = rt.superclass or None
     props["interfaces"] = list(rt.interfaces) or None
+    # The refs as written keep generic arity (`Base<T>` vs `Base`) for incremental stubs reading
+    # this node back; None when absent so a resync clears a stale value.
+    props["superclass_ref"] = rt.superclass_ref or None
+    props["interface_refs"] = list(rt.interface_refs) or None
     if rt.kind == "Class":
         props.update(is_abstract="abstract" in rt.modifiers, is_final="final" in rt.modifiers,
                      is_static="static" in rt.modifiers)
@@ -498,10 +505,142 @@ def _emit_field(type_id: str, type_label: str, f) -> Iterator[GraphNode | GraphE
 
 # -- pass 2: hierarchy, type references, calls ---------------------------------------------
 
-def _resolve_target(name: str, type_index: dict[str, list[_Entry]], from_package: str, from_module: str) -> _Entry | None:
-    matches = type_index.get(name)
-    if not matches:
+def _mask_quoted(text: str) -> str:
+    """Blank out string and char literals (keeping offsets) so delimiters inside them are ignored."""
+    out = list(text)
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch in ('"', "'"):
+            quote = ch
+            out[i] = " "
+            i += 1
+            while i < len(text):
+                cur = text[i]
+                out[i] = " "
+                if cur == "\\" and i + 1 < len(text):
+                    out[i + 1] = " "
+                    i += 2
+                    continue
+                i += 1
+                if cur == quote:
+                    break
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _generic_arity(type_text: str | None) -> int | None:
+    """The type-argument count written on a type's LAST segment: `IBar<T>` -> 1, `Outer<T>.Inner`
+    -> 0, `Map<K, List<V>>` -> 2. A type without generic arguments has arity 0; malformed generic
+    text (unbalanced/empty arguments) is None."""
+    text = (type_text or "").strip().rstrip("?").strip()
+    if not text or text.startswith("(") or text.endswith("]"):
         return None
+    structural = _mask_quoted(text)
+    angle = 0
+    last_dot = -1
+    for i, ch in enumerate(structural):
+        if ch == "<":
+            angle += 1
+        elif ch == ">":
+            angle -= 1
+            if angle < 0:
+                return None
+        elif ch == "." and angle == 0:
+            last_dot = i
+    if angle != 0:
+        return None
+    last = text[last_dot + 1:]
+    last_structural = structural[last_dot + 1:]
+    if "<" not in last_structural:
+        return 0
+    if not last_structural.endswith(">"):
+        return None
+    depth = 0
+    start = -1
+    for i in range(len(last_structural) - 1, -1, -1):
+        ch = last_structural[i]
+        if ch == ">":
+            depth += 1
+        elif ch == "<":
+            depth -= 1
+            if depth == 0:
+                start = i
+                break
+    if start <= 0:
+        return None
+    head = last_structural[:start]
+    if not head or "<" in head or ">" in head:
+        return None
+    content = last[start + 1:-1]
+    content_structural = last_structural[start + 1:-1]
+    args: list[str] = []
+    depth = nested = 0
+    seg_start = 0
+    for i, ch in enumerate(content_structural):
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif ch in "([":
+            nested += 1
+        elif ch in ")]":
+            nested -= 1
+        elif ch == "," and depth == 0 and nested == 0:
+            args.append(content[seg_start:i])
+            seg_start = i + 1
+    args.append(content[seg_start:])
+    if any(not a.strip() for a in args):
+        return None
+    return len(args)
+
+
+def _type_arity(entry: _Entry) -> int:
+    """A project type's generic arity, read from its declaration or (a graph-seeded stub) its id suffix."""
+    if entry.raw_type.type_parameters:
+        return len(entry.raw_type.type_parameters)
+    _, sep, suffix = entry.type_id.rsplit(".", 1)[-1].rpartition("`")
+    return int(suffix) if sep and suffix.isdigit() else 0
+
+
+def _base_arity(ref: str | None, name: str | None) -> int | None:
+    """The arity written for a base ref; None when the model only kept a stripped simple name."""
+    text = ref or (name if name and "<" in name else None)
+    return _generic_arity(text) if text else None
+
+
+def _superclass_ref(rt: RawType) -> tuple[str, int | None] | None:
+    if not rt.superclass:
+        return None
+    return rt.superclass, _base_arity(rt.superclass_ref, rt.superclass)
+
+
+def _interface_refs(rt: RawType) -> list[tuple[str, int | None]]:
+    refs = rt.interface_refs or ()
+    return [
+        (name, _base_arity(refs[i] if i < len(refs) else None, name))
+        for i, name in enumerate(rt.interfaces)
+    ]
+
+
+def _resolve_target(name: str, type_index: dict[str, list[_Entry]], from_package: str, from_module: str,
+                    arity: int | None = None) -> _Entry | None:
+    base_matches = type_index.get(name)
+    if not base_matches:
+        return None
+    matches = base_matches
+    if arity is not None:
+        matches = [m for m in base_matches if _type_arity(m) == arity]
+        if not matches:
+            # A raw Java use (`extends Base`) of a single generic declaration has arity 0 but
+            # denotes that one declaration; two generic arities of the name stay ambiguous.
+            if arity == 0 and len(base_matches) == 1:
+                matches = base_matches
+            else:
+                return None
     # Bias toward the referrer's own module/package: within one build only the caller's module (plus
     # its deps) is on the classpath, so two modules' same-package `Helper` must not cross-bind. Prefer
     # same-module+same-package, then same-package, then same-module, then anywhere (deterministic).
@@ -514,12 +653,14 @@ def _resolve_target(name: str, type_index: dict[str, list[_Entry]], from_package
 
 def _emit_hierarchy(e: _Entry, type_index: dict[str, list[_Entry]]) -> Iterator[GraphEdge]:
     rt = e.raw_type
-    if rt.superclass:  # class -> class
-        target = _resolve_target(rt.superclass, type_index, e.package, e.module)
+    sup = _superclass_ref(rt)
+    if sup is not None:  # class -> class
+        name, arity = sup
+        target = _resolve_target(name, type_index, e.package, e.module, arity=arity)
         if target is not None and target.type_id != e.type_id:
             yield GraphEdge("EXTENDS", e.kind, {"id": e.type_id}, target.kind, {"id": target.type_id})
-    for iface in rt.interfaces:
-        target = _resolve_target(iface, type_index, e.package, e.module)
+    for iface, arity in _interface_refs(rt):
+        target = _resolve_target(iface, type_index, e.package, e.module, arity=arity)
         if target is None or target.type_id == e.type_id:
             continue
         # an interface's `interfaces` list is really its super-interfaces -> EXTENDS.
@@ -808,11 +949,18 @@ def _resolve_fqcn(fqcn: str, simple: str, type_index: dict[str, list[_Entry]], b
     return _resolve_target(simple, {simple: pool}, e.package, e.module) if pool else None
 
 
-def _unique_type(name: str, type_index: dict[str, list[_Entry]]) -> _Entry | None:
-    """The project type a recorded supertype name denotes, only when exactly one has that name: telling
-    `p.Base` from `q.Base` would need the declaring file's imports, which a graph-seeded type doesn't
-    carry, so an ambiguous name denotes nothing (no edge rather than a guess)."""
-    found = type_index.get(name) or []
+def _unique_type(name: str, type_index: dict[str, list[_Entry]], arity: int | None = None) -> _Entry | None:
+    """The project type a recorded supertype name denotes, only when exactly one has that name (and
+    generic arity): telling `p.Base` from `q.Base` would need the declaring file's imports, which a
+    graph-seeded type doesn't carry, so an ambiguous name denotes nothing (no edge rather than a guess).
+    A raw use (arity 0) may denote a single generic declaration of that name."""
+    base_matches = type_index.get(name) or ()
+    if arity is None:
+        found = list(base_matches)
+    else:
+        found = [t for t in base_matches if _type_arity(t) == arity]
+        if not found and arity == 0 and len(base_matches) == 1:
+            found = list(base_matches)
     return found[0] if len(found) == 1 else None
 
 
@@ -820,14 +968,15 @@ def _supertypes(t: _Entry, type_index: dict[str, list[_Entry]], consulted: set[s
     """(type, is it on the class chain): `t`, then its project superclass chain (True), then the project
     interfaces those implement or extend, breadth-first (False) -- the order Java finds an inherited
     method in (a class's method wins over an interface's). A supertype is followed only when its name
-    is unique (_unique_type); a cycle stops. `consulted` collects every supertype name looked up,
-    project type or not."""
+    and generic arity identify one type (_unique_type); a cycle stops. `consulted` collects every
+    supertype name looked up, project type or not."""
     seen = {t.type_id}
     chain = [t]
     cur = t
-    while cur.raw_type.superclass:
-        consulted.add(cur.raw_type.superclass)
-        sup = _unique_type(cur.raw_type.superclass, type_index)
+    while (sup_ref := _superclass_ref(cur.raw_type)) is not None:
+        name, arity = sup_ref
+        consulted.add(name)
+        sup = _unique_type(name, type_index, arity)
         if sup is None or sup.type_id in seen:
             break
         seen.add(sup.type_id)
@@ -840,9 +989,9 @@ def _supertypes(t: _Entry, type_index: dict[str, list[_Entry]], consulted: set[s
     while i < len(queue):
         cur = queue[i]
         i += 1
-        for name in cur.raw_type.interfaces:
+        for name, arity in _interface_refs(cur.raw_type):
             consulted.add(name)
-            sup = _unique_type(name, type_index)
+            sup = _unique_type(name, type_index, arity)
             if sup is not None and sup.type_id not in seen:
                 seen.add(sup.type_id)
                 queue.append(sup)
@@ -850,12 +999,12 @@ def _supertypes(t: _Entry, type_index: dict[str, list[_Entry]], consulted: set[s
 
 
 def _interface_ancestors(t: _Entry, type_index: dict[str, list[_Entry]]) -> set[str]:
-    """Type ids of every project interface `t` extends, transitively (unique names only, as _supertypes)."""
+    """Type ids of every project interface `t` extends, transitively (unique names/arity only, as _supertypes)."""
     out: set[str] = set()
     todo = [t]
     while todo:
-        for name in todo.pop().raw_type.interfaces:
-            sup = _unique_type(name, type_index)
+        for name, arity in _interface_refs(todo.pop().raw_type):
+            sup = _unique_type(name, type_index, arity)
             if sup is not None and sup.type_id not in out and sup.type_id != t.type_id:
                 out.add(sup.type_id)
                 todo.append(sup)

@@ -608,7 +608,7 @@ def _base_entry_ref(node) -> str:
     if node.type == "primary_constructor_base_type":  # `record B(int X) : A(X)`
         type_node = node.named_children[0] if node.named_children else None
         return _base_entry_ref(type_node) if type_node is not None else ""
-    return node.text.decode().removeprefix("global::")
+    return node.text.decode()
 
 
 def _base_entry_name(node) -> str:

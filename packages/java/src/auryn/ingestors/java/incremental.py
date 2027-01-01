@@ -141,23 +141,27 @@ def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: 
 
     `after` = the `_Entry`s the emit files define; the graph is still the pre-edit one here."""
     touched = sorted({ids.file_id(proj_id, raw.path) for raw in emit_raws} | set(removed_file_ids))
-    # type id -> (name, superclass, interfaces, accessibility, {(method id, method name, accessibility, varargs)}) --
-    # accessibility too: a superclass method turning private / visible changes what a typed receiver inherits
-    before: dict[str, tuple[str, str | None, tuple, str, set[tuple]]] = {}
+    # type id -> (name, superclass, superclass_ref, interfaces, interface_refs, accessibility,
+    # {(method id, method name, accessibility, varargs)}) -- the refs keep generic arity changes
+    # visible; accessibility too: a superclass method turning private / visible changes what a typed receiver inherits
+    before: dict[str, tuple[str, str | None, str | None, tuple, tuple, str, set[tuple]]] = {}
     if touched:
         varargs = _varargs_method_ids(writer, touched)
-        for tid, name, sup, ifaces, access, methods in ro_rows_chunked(
+        for tid, name, sup, sup_ref, ifaces, iface_refs, access, methods in ro_rows_chunked(
             writer,
             "MATCH (f:File)-[:DEFINES]->(t) WHERE f.id IN $fids AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
             "OPTIONAL MATCH (t)-[:HAS_METHOD]->(m:Method) "
-            "RETURN t.id, t.name, t.superclass, t.interfaces, t.accessibility, collect([m.id, m.name, m.accessibility])",
+            "RETURN t.id, t.name, t.superclass, t.superclass_ref, t.interfaces, t.interface_refs, t.accessibility, "
+            "collect([m.id, m.name, m.accessibility])",
             {"fids": touched},
             "fids",
         ):
             ms = {(str(mid), str(mname), acc, str(mid) in varargs) for mid, mname, acc in methods if mid is not None}
             prev = before.get(str(tid))  # a type defined by files in two chunks comes back once per chunk
-            before[str(tid)] = (str(name), sup or None, tuple(ifaces or ()), str(access), ms | (prev[4] if prev else set()))
-    now: dict[str, tuple[str, str | None, tuple, str, set[tuple]]] = {}
+            before[str(tid)] = (str(name), sup or None, str(sup_ref) if sup_ref else None,
+                                tuple(ifaces or ()), tuple(iface_refs or ()), str(access),
+                                ms | (prev[6] if prev else set()))
+    now: dict[str, tuple[str, str | None, str | None, tuple, tuple, str, set[tuple]]] = {}
     for e in after:  # `after` is in path order: keep-first == the definition _resolve keeps for a shared id
         if e.type_id in now:
             continue
@@ -166,16 +170,17 @@ def _recv_ref_caller_files(writer: GraphWriter, proj_id: str, emit_raws, after: 
         for m in e.raw_type.methods:  # one per method id, the first declaration's -- the node's
             mid = resolution._method_id(e.type_id, m)
             methods.setdefault(mid, (mid, m.name, m.accessibility, mid in varargs_now))
-        now[e.type_id] = (e.name, e.raw_type.superclass or None, tuple(e.raw_type.interfaces),
+        now[e.type_id] = (e.name, e.raw_type.superclass or None, e.raw_type.superclass_ref or None,
+                          tuple(e.raw_type.interfaces), tuple(e.raw_type.interface_refs),
                           e.raw_type.accessibility, set(methods.values()))
     prefixes: set[str] = set()
     keys: set[str] = set()
     for tid in before.keys() | now.keys():
         old, new = before.get(tid), now.get(tid)
-        old_methods, new_methods = (old[4] if old else set()), (new[4] if new else set())
-        if old is None or new is None or old[:4] != new[:4]:
-            # added / removed / re-parented / more or less visible -- or renamed by case only (`Foo` -> `FOO` keeps the lowercased
-            # id), which re-decides callers under either name
+        old_methods, new_methods = (old[6] if old else set()), (new[6] if new else set())
+        if old is None or new is None or old[:6] != new[:6]:
+            # added / removed / re-parented / generic-arity rewritten / more or less visible -- or renamed by
+            # case only (`Foo` -> `FOO` keeps the lowercased id), which re-decides callers under either name
             prefixes.update(f"{x[0]}#" for x in (old, new) if x is not None)
         else:
             keys.update(f"{new[0]}#{m[1]}" for m in old_methods ^ new_methods)
@@ -327,19 +332,24 @@ def read_java_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
         writer,
         f"MATCH (file:File)-[:DEFINES]->(t) WHERE file.id IN $fids "
         f"AND (t:Class OR t:Interface OR t:Enum OR t:Record) "
-        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name, t.module, t.superclass, t.interfaces, t.accessibility",
+        f"RETURN DISTINCT t.id, {semantic_label('t')}, t.name, t.qualified_name, t.module, t.superclass, t.interfaces, "
+        f"t.accessibility, t.superclass_ref, t.interface_refs",
         {"fids": seed_file_ids},
         "fids",
     )
-    # DISTINCT is per chunk (interfaces is a list: tuple it for the key)
-    type_rows = list({(*r[:6], tuple(r[6] or ()), r[7]): r for r in type_rows}.values())
-    for tid, label, tname, qn, module, sup, ifaces, access in type_rows:
+    # DISTINCT is per chunk (interfaces/interface_refs are lists: tuple them for the key)
+    type_rows = list({
+        (*r[:6], tuple(r[6] or ()), r[7], r[8], tuple(r[9] or ())): r for r in type_rows
+    }.values())
+    for tid, label, tname, qn, module, sup, ifaces, access, sup_ref, iface_refs in type_rows:
         tid, label, tname = str(tid), str(label), str(tname)
         qn = str(qn) if qn is not None else tname
         pkg = qn.rsplit(".", 1)[0] if "." in qn else ""
         idx.type_index.setdefault(tname, []).append(
             resolution.make_type_stub(tid, label, tname, pkg, str(module) if module is not None else "",
-                                      superclass=str(sup) if sup else None, interfaces=[str(i) for i in ifaces or ()], accessibility=str(access))
+                                      superclass=str(sup) if sup else None, interfaces=[str(i) for i in ifaces or ()],
+                                      accessibility=str(access), superclass_ref=str(sup_ref) if sup_ref else None,
+                                      interface_refs=[str(i) for i in iface_refs or ()])
         )
 
     # method_index carries the owner type's module (via t.module) so an incremental resolve biases

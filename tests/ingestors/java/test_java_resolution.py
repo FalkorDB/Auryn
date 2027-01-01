@@ -75,6 +75,86 @@ def test_interface_extends_is_extends_not_implements():
     assert _edges(edges, "IMPLEMENTS") == {}
 
 
+def test_extends_implements_uses_generic_arity():
+    """#1339: a generic base resolves by arity, never to a same-named non-generic type."""
+    _, edges = _resolve({
+        "p/IBar.java": "package p; public interface IBar {}",
+        "p/GenIBar.java": "package p; public interface IBar<T> {}",
+        "p/Base.java": "package p; public class Base {}",
+        "p/GenBase.java": "package p; public class Base<T> {}",
+        "p/Foo.java": "package p; public class Foo<T> extends Base<T> implements IBar<T> {}",
+        "p/Bar.java": "package p; public class Bar extends Base implements IBar {}",
+    })
+    assert set(_edges(edges, "IMPLEMENTS")) == {
+        ("p.class.foo`1", "p.interface.ibar`1"),
+        ("p.class.bar", "p.interface.ibar"),
+    }
+    assert set(_edges(edges, "EXTENDS")) == {
+        ("p.class.foo`1", "p.class.base`1"),
+        ("p.class.bar", "p.class.base"),
+    }
+
+
+def test_raw_base_type_resolves_a_single_generic_declaration():
+    """A raw Java `extends Base`/`implements IBar` denotes the one generic declaration of that name."""
+    _, edges = _resolve({
+        "p/GenBase.java": "package p; public class Base<T> { public void save() {} }",
+        "p/GenIBar.java": "package p; public interface IBar<T> {}",
+        "p/Raw.java": "package p; public class Raw extends Base implements IBar {}",
+        "p/Use.java": "package p; public class Use { void run(Raw r) { r.save(); } }",
+    })
+    assert set(_edges(edges, "EXTENDS")) == {("p.class.raw", "p.class.base`1")}
+    assert set(_edges(edges, "IMPLEMENTS")) == {("p.class.raw", "p.interface.ibar`1")}
+    assert _calls_from(edges, "use.method.run(raw)") == {
+        "p.class.base`1.method.save()": {"resolution": "name", "receiver_type": "Raw"},
+    }
+
+
+def test_raw_base_type_with_both_arities_picks_the_plain_declaration():
+    _, edges = _resolve({
+        "p/Base.java": "package p; public class Base {}",
+        "p/GenBase.java": "package p; public class Base<T> {}",
+        "p/IBar.java": "package p; public interface IBar {}",
+        "p/GenIBar.java": "package p; public interface IBar<T> {}",
+        "p/Raw.java": "package p; public class Raw extends Base implements IBar {}",
+        "p/Gen.java": "package p; public class Gen<T> extends Base<T> implements IBar<T> {}",
+    })
+    assert set(_edges(edges, "EXTENDS")) == {
+        ("p.class.raw", "p.class.base"),
+        ("p.class.gen`1", "p.class.base`1"),
+    }
+    assert set(_edges(edges, "IMPLEMENTS")) == {
+        ("p.class.raw", "p.interface.ibar"),
+        ("p.class.gen`1", "p.interface.ibar`1"),
+    }
+
+
+def test_raw_base_type_with_multiple_generic_arities_is_ambiguous():
+    _, edges = _resolve({
+        "p/Base1.java": "package p; public class Base<T> {}",
+        "p/Base2.java": "package p; public class Base<K, V> {}",
+        "p/Raw.java": "package p; public class Raw extends Base {}",
+    })
+    assert _edges(edges, "EXTENDS") == {}
+
+
+def test_generic_arity_rejects_malformed_generic_text():
+    assert resolution._generic_arity("Base<") is None
+    assert resolution._generic_arity("Base<T") is None
+    assert resolution._generic_arity("Base<T>>") is None
+    assert resolution._generic_arity("Base<>") is None
+    assert resolution._generic_arity("Base<T,>") is None
+    assert resolution._generic_arity("Base") == 0
+    assert resolution._generic_arity("Base<T>") == 1
+    assert resolution._generic_arity("Map<K, List<V>>") == 2
+    assert resolution._generic_arity("Outer<T>.Inner") == 0
+
+
+def test_generic_arity_ignores_delimiters_in_quoted_annotations():
+    assert resolution._generic_arity('Base<@A(")") String, Integer>') == 2
+    assert resolution._generic_arity("Base<@A(',') String, Integer>") == 2
+
+
 def test_depends_on_param_return_and_field_types():
     _, edges = _resolve({
         "p/Store.java": "package p; public class Store {}",

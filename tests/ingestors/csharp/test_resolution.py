@@ -66,6 +66,58 @@ def test_unresolved_base_falls_back_to_naming_convention_and_emits_no_edge():
     assert _edges(items, "IMPLEMENTS") == []
 
 
+def test_base_type_match_includes_generic_arity():
+    """#1339: `Foo<T> : IBar<T>` links IMPLEMENTS to `IBar`1, never to a same-named non-generic IBar."""
+    plain = RawType(kind="Interface", name="IBar", namespace="Acme")
+    generic = RawType(kind="Interface", name="IBar", namespace="Acme", type_parameters=["T"])
+    generic_impl = RawType(
+        kind="Class", name="Foo", namespace="Acme", type_parameters=["T"],
+        base_list=["IBar"], base_refs=["IBar<T>"],
+    )
+    plain_impl = RawType(kind="Class", name="Bar", namespace="Acme", base_list=["IBar"], base_refs=["IBar"])
+    items = _resolve([RawFile(path="a.cs", types=[plain, generic, generic_impl, plain_impl])])
+
+    targets = {(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "IMPLEMENTS")}
+    assert targets == {
+        ("csharp://demo/ns/acme.class.foo`1", "csharp://demo/ns/acme.interface.ibar`1"),
+        ("csharp://demo/ns/acme.class.bar", "csharp://demo/ns/acme.interface.ibar"),
+    }
+    assert _edges(items, "EXTENDS") == []
+
+
+def test_base_type_resolves_enclosing_type_before_same_namespace_candidates():
+    """#1339: `A.Derived : Base` binds to nested `A.Base`, not sibling nested `Z.Base`."""
+    a_base = RawType(kind="Class", name="Base", namespace="Acme")
+    a_derived = RawType(kind="Class", name="Derived", namespace="Acme", base_list=["Base"], base_refs=["Base"])
+    outer_a = RawType(kind="Class", name="A", namespace="Acme", nested_types=[a_base, a_derived])
+    z_base = RawType(kind="Class", name="Base", namespace="Acme")
+    outer_z = RawType(kind="Class", name="Z", namespace="Acme", nested_types=[z_base])
+    items = _resolve([RawFile(path="a.cs", types=[outer_a, outer_z])])
+
+    extends = _edges(items, "EXTENDS")
+    assert len(extends) == 1
+    assert extends[0].from_key["id"] == "csharp://demo/ns/acme.class.a.class.derived"
+    assert extends[0].to_key["id"] == "csharp://demo/ns/acme.class.a.class.base"
+
+
+def test_generic_base_type_resolves_enclosing_type_preserving_arity():
+    """#1339: enclosing-chain priority still filters by written generic arity."""
+    a_base = RawType(kind="Class", name="Base", namespace="Acme", type_parameters=["T"])
+    a_derived = RawType(
+        kind="Class", name="Derived", namespace="Acme", type_parameters=["T"],
+        base_list=["Base"], base_refs=["Base<T>"],
+    )
+    outer_a = RawType(kind="Class", name="A", namespace="Acme", nested_types=[a_base, a_derived])
+    z_base = RawType(kind="Class", name="Base", namespace="Acme", type_parameters=["T"])
+    outer_z = RawType(kind="Class", name="Z", namespace="Acme", nested_types=[z_base])
+    items = _resolve([RawFile(path="a.cs", types=[outer_a, outer_z])])
+
+    extends = _edges(items, "EXTENDS")
+    assert len(extends) == 1
+    assert extends[0].from_key["id"] == "csharp://demo/ns/acme.class.a.class.derived`1"
+    assert extends[0].to_key["id"] == "csharp://demo/ns/acme.class.a.class.base`1"
+
+
 def test_interface_base_list_is_always_extends_even_when_name_says_otherwise():
     parent = RawType(kind="Interface", name="IParent", namespace="Acme")
     child = RawType(kind="Interface", name="IChild", namespace="Acme", base_list=["IParent"])
@@ -491,3 +543,479 @@ def test_httpclient_call_materializes_route_keyed_endpoint():
     assert len(calls_api) == 1 and calls_api[0].to_key["id"] == "extern://http/GET:/api/widgets/5"
     # no spurious CALLS to a GetAsync placeholder for the HTTP call
     assert not _edges(items, "CALLS")
+
+
+def test_namespace_lookup_ignores_unrelated_nested_types():
+    base = RawType(kind="Class", name="Base", namespace="Acme")
+    unrelated_outer = RawType(
+        kind="Class",
+        name="Z",
+        namespace="Acme",
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    derived = RawType(kind="Class", name="Derived", namespace="Acme", base_list=["Base"])
+
+    items = _resolve([RawFile(path="a.cs", types=[base, unrelated_outer, derived])])
+
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    base_id = next(
+        n.key["id"] for n in _nodes(items, "Class")
+        if n.properties["name"] == "Base" and ".class.z." not in n.key["id"]
+    )
+    assert extends == [(derived_id, base_id)]
+
+
+def test_qualified_base_matches_enclosing_generic_arity():
+    plain_outer = RawType(
+        kind="Class",
+        name="Outer",
+        namespace="Acme",
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    generic_outer = RawType(
+        kind="Class",
+        name="Outer",
+        namespace="Acme",
+        type_parameters=["T"],
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    derived = RawType(
+        kind="Class",
+        name="Derived",
+        namespace="Acme",
+        base_refs=["Outer.Base"],
+    )
+    derived_generic = RawType(
+        kind="Class",
+        name="DerivedGeneric",
+        namespace="Acme",
+        base_refs=["Outer<int>.Base"],
+    )
+
+    items = _resolve([RawFile(path="a.cs", types=[plain_outer, generic_outer, derived, derived_generic])])
+
+    extends = {(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")}
+    id_by_name = {n.properties["name"]: n.key["id"] for n in _nodes(items, "Class") if n.properties["name"].startswith("Derived")}
+    plain_base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.key["id"].endswith(".class.outer.class.base"))
+    generic_base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.key["id"].endswith(".class.outer`1.class.base"))
+    assert extends == {
+        (id_by_name["Derived"], plain_base_id),
+        (id_by_name["DerivedGeneric"], generic_base_id),
+    }
+
+
+def test_aliased_generic_outer_matches_enclosing_arity():
+    plain_outer = RawType(
+        kind="Class",
+        name="Outer",
+        namespace="Acme",
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    generic_outer = RawType(
+        kind="Class",
+        name="Outer",
+        namespace="Acme",
+        type_parameters=["T"],
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    derived = RawType(
+        kind="Class",
+        name="Derived",
+        namespace="App",
+        base_refs=["GOuter.Base"],
+    )
+    items = _resolve([
+        RawFile(path="defs.cs", types=[plain_outer, generic_outer]),
+        RawFile(path="use.cs", using_aliases={"GOuter": "Acme.Outer<int>"}, types=[derived]),
+    ])
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    generic_base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.key["id"].endswith(".class.outer`1.class.base"))
+    assert extends == [(derived_id, generic_base_id)]
+
+
+def test_nested_base_call_resolution_uses_enclosing_type_not_top_level_same_name():
+    top_base = RawType(
+        kind="Class",
+        name="Base",
+        namespace="Acme",
+        methods=[RawMethod(name="M", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+    )
+    outer = RawType(
+        kind="Class",
+        name="A",
+        namespace="Acme",
+        nested_types=[
+            RawType(kind="Class", name="Base", namespace="Acme"),
+            RawType(
+                kind="Class",
+                name="Derived",
+                namespace="Acme",
+                base_list=["Base"],
+                methods=[
+                    RawMethod(
+                        name="Run",
+                        kind="ORDINARY",
+                        accessibility="public",
+                        return_type="void",
+                        calls=[RawCall(name="M")],
+                    )
+                ],
+            ),
+        ],
+    )
+    items = _resolve([RawFile(path="a.cs", types=[top_base, outer])])
+    calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "CALLS")]
+    assert not any(to_id.endswith(".class.base.method.m()") and ".class.a." not in to_id for _, to_id in calls)
+
+
+def test_commented_qualified_generic_base_matches_enclosing_arity():
+    plain_outer = RawType(
+        kind="Class",
+        name="Outer",
+        namespace="Acme",
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    generic_outer = RawType(
+        kind="Class",
+        name="Outer",
+        namespace="Acme",
+        type_parameters=["T"],
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    derived = RawType(
+        kind="Class",
+        name="Derived",
+        namespace="Acme",
+        base_refs=["Outer<int /* , */> /* . */ .Base"],
+    )
+    items = _resolve([RawFile(path="a.cs", types=[plain_outer, generic_outer, derived])])
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    generic_base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.key["id"].endswith(".class.outer`1.class.base"))
+    assert extends == [(derived_id, generic_base_id)]
+
+
+def test_inherited_member_type_resolves_in_declaring_context():
+    lib_service = RawType(
+        kind="Class",
+        name="Service",
+        namespace="Lib",
+        methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+    )
+    holder = RawType(
+        kind="Class",
+        name="Holder",
+        namespace="Lib",
+        nested_types=[
+            RawType(
+                kind="Class",
+                name="Service",
+                namespace="Lib",
+                methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+            ),
+        ],
+        fields=[RawField(name="_service", accessibility="protected", type="Service")],
+    )
+    outer_a = RawType(
+        kind="Class",
+        name="A",
+        namespace="App",
+        nested_types=[
+            RawType(
+                kind="Class",
+                name="Service",
+                namespace="App",
+                methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+            ),
+            RawType(
+                kind="Class",
+                name="Derived",
+                namespace="App",
+                base_list=["Holder"],
+                methods=[
+                    RawMethod(
+                        name="Run",
+                        kind="ORDINARY",
+                        accessibility="public",
+                        modifiers=["public"],
+                        return_type="void",
+                        calls=[RawCall(name="Work", receiver="_service")],
+                    )
+                ],
+            ),
+        ],
+    )
+    items = _resolve([
+        RawFile(path="lib.cs", types=[lib_service, holder]),
+        RawFile(path="app.cs", using_namespaces=["Lib"], types=[outer_a]),
+    ])
+    calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "CALLS")]
+    derived_run_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.derived.method.run" in n.key["id"]
+    )
+    holder_service_work_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.holder.class.service.method.work" in n.key["id"]
+    )
+    assert calls == [(derived_run_id, holder_service_work_id)]
+
+
+def test_using_static_target_ignores_caller_enclosing_nested_type():
+    global_tools = RawType(
+        kind="Class",
+        name="Tools",
+        namespace="",
+        methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public", "static"], return_type="void")],
+    )
+    outer_a = RawType(
+        kind="Class",
+        name="A",
+        namespace="App",
+        nested_types=[
+            RawType(
+                kind="Class",
+                name="Tools",
+                namespace="App",
+                methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public", "static"], return_type="void")],
+            ),
+            RawType(
+                kind="Class",
+                name="Caller",
+                namespace="App",
+                methods=[
+                    RawMethod(
+                        name="Run",
+                        kind="ORDINARY",
+                        accessibility="public",
+                        modifiers=["public"],
+                        return_type="void",
+                        calls=[RawCall(name="Work")],
+                    )
+                ],
+            ),
+        ],
+    )
+    items = _resolve([
+        RawFile(path="tools.cs", types=[global_tools]),
+        RawFile(path="app.cs", using_statics=["Tools"], types=[outer_a]),
+    ])
+    calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "CALLS")]
+    caller_run_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.caller.method.run" in n.key["id"]
+    )
+    global_work_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.a." not in n.key["id"] and n.properties["name"] == "Work"
+    )
+    assert calls == [(caller_run_id, global_work_id)]
+
+
+def test_receiver_lookup_finds_current_types_own_nested_type():
+    top_service = RawType(
+        kind="Class",
+        name="Service",
+        namespace="Acme",
+        methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+    )
+    container = RawType(
+        kind="Class",
+        name="Container",
+        namespace="Acme",
+        nested_types=[
+            RawType(
+                kind="Class",
+                name="Service",
+                namespace="Acme",
+                methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+            ),
+        ],
+        methods=[
+            RawMethod(
+                name="Run",
+                kind="ORDINARY",
+                accessibility="public",
+                modifiers=["public"],
+                return_type="void",
+                calls=[RawCall(name="Work", receiver="svc", receiver_local=True, receiver_type="Service")],
+            )
+        ],
+    )
+    items = _resolve([RawFile(path="a.cs", types=[top_service, container])])
+    calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "CALLS")]
+    run_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.container.method.run" in n.key["id"]
+    )
+    nested_work_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.container.class.service.method.work" in n.key["id"]
+    )
+    assert calls == [(run_id, nested_work_id)]
+
+
+def test_multiline_qualified_base_name_normalizes_whitespace():
+    base = RawType(kind="Class", name="Base", namespace="Acme")
+    derived = RawType(kind="Class", name="Derived", namespace="App", base_refs=["Acme.\n\tBase"])
+    items = _resolve([RawFile(path="a.cs", types=[base, derived])])
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Base")
+    assert extends == [(derived_id, base_id)]
+
+
+def test_global_qualified_receiver_bypasses_nested_and_namespace_types():
+    global_service = RawType(
+        kind="Class",
+        name="Service",
+        namespace="",
+        methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+    )
+    container = RawType(
+        kind="Class",
+        name="Container",
+        namespace="Acme",
+        nested_types=[
+            RawType(
+                kind="Class",
+                name="Service",
+                namespace="Acme",
+                methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+            )
+        ],
+        methods=[
+            RawMethod(
+                name="Run",
+                kind="ORDINARY",
+                accessibility="public",
+                modifiers=["public"],
+                return_type="void",
+                calls=[RawCall(name="Work", receiver="svc", receiver_local=True, receiver_type="global::Service")],
+            )
+        ],
+    )
+    items = _resolve([RawFile(path="a.cs", types=[global_service, container])])
+    calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "CALLS")]
+    run_id = next(n.key["id"] for n in _nodes(items, "Method") if ".class.container.method.run" in n.key["id"])
+    global_work_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.container." not in n.key["id"] and n.properties["name"] == "Work"
+    )
+    assert calls == [(run_id, global_work_id)]
+
+
+def test_global_qualified_base_ref_bypasses_nested_type(tmp_path):
+    from auryn.ingestors.csharp.file_parser import parse_file
+
+    src = """
+public class Base {}
+namespace Acme {
+    public class Outer {
+        public class Base {}
+        public class Derived : global::Base {}
+    }
+}
+"""
+    cs_path = tmp_path / "a.cs"
+    cs_path.write_text(src, encoding="utf-8")
+    raw = parse_file(cs_path)
+    items = _resolve([raw])
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    global_base_id = next(
+        n.key["id"] for n in _nodes(items, "Class")
+        if n.properties["name"] == "Base" and ".class.outer." not in n.key["id"]
+    )
+    assert extends == [(derived_id, global_base_id)]
+
+
+def test_class_nested_type_search_skips_implemented_interfaces():
+    top_base = RawType(kind="Class", name="Base", namespace="Acme")
+    iface = RawType(
+        kind="Interface",
+        name="I",
+        namespace="Acme",
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    type_b = RawType(
+        kind="Class",
+        name="B",
+        namespace="Acme",
+        base_refs=["I"],
+        nested_types=[RawType(kind="Class", name="Derived", namespace="Acme", base_refs=["Base"])],
+    )
+    items = _resolve([RawFile(path="a.cs", types=[top_base, iface, type_b])])
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    top_base_id = next(
+        n.key["id"] for n in _nodes(items, "Class")
+        if n.properties["name"] == "Base" and ".interface.i." not in n.key["id"]
+    )
+    assert extends == [(derived_id, top_base_id)]
+
+
+def test_inherited_nested_base_beats_namespace_level_type():
+    top_base = RawType(kind="Class", name="Base", namespace="Acme")
+    type_a = RawType(
+        kind="Class",
+        name="A",
+        namespace="Acme",
+        nested_types=[RawType(kind="Class", name="Base", namespace="Acme")],
+    )
+    type_b = RawType(
+        kind="Class",
+        name="B",
+        namespace="Acme",
+        base_refs=["A"],
+        nested_types=[RawType(kind="Class", name="Derived", namespace="Acme", base_refs=["Base"])],
+    )
+    items = _resolve([RawFile(path="a.cs", types=[top_base, type_a, type_b])])
+    extends = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")]
+    derived_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "Derived")
+    inherited_base_id = next(n.key["id"] for n in _nodes(items, "Class") if n.key["id"].endswith(".class.a.class.base"))
+    type_a_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "A")
+    type_b_id = next(n.key["id"] for n in _nodes(items, "Class") if n.properties["name"] == "B")
+    assert set(extends) == {(type_b_id, type_a_id), (derived_id, inherited_base_id)}
+
+
+def test_using_alias_ignores_caller_enclosing_nested_type():
+    global_service = RawType(
+        kind="Class",
+        name="Service",
+        namespace="",
+        methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+    )
+    container = RawType(
+        kind="Class",
+        name="Container",
+        namespace="Acme",
+        nested_types=[
+            RawType(
+                kind="Class",
+                name="Service",
+                namespace="Acme",
+                methods=[RawMethod(name="Work", kind="ORDINARY", accessibility="public", modifiers=["public"], return_type="void")],
+            )
+        ],
+        methods=[
+            RawMethod(
+                name="Run",
+                kind="ORDINARY",
+                accessibility="public",
+                modifiers=["public"],
+                return_type="void",
+                calls=[RawCall(name="Work", receiver="svc", receiver_local=True, receiver_type="S")],
+            )
+        ],
+    )
+    items = _resolve([RawFile(path="a.cs", using_aliases={"S": "Service"}, types=[global_service, container])])
+    calls = [(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "CALLS")]
+    run_id = next(n.key["id"] for n in _nodes(items, "Method") if ".class.container.method.run" in n.key["id"])
+    global_work_id = next(
+        n.key["id"] for n in _nodes(items, "Method")
+        if ".class.container." not in n.key["id"] and n.properties["name"] == "Work"
+    )
+    assert calls == [(run_id, global_work_id)]

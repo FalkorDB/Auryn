@@ -138,11 +138,13 @@ class _FileScope:
 
 @dataclass(frozen=True)
 class _MemberType:
-    """A field/property type as seen from a method: the declared text plus the namespace and usings
-    of the type that DECLARES it -- an inherited member's type is read in its own file's scope."""
+    """A field/property type as seen from a method: the declared text plus the namespace, usings,
+    and declaring entry of the type that DECLARES it -- an inherited member's type is read in its
+    own declaring scope."""
     type_text: str
     namespace: str
     scope: _FileScope | None
+    declaring_entry: _TypeEntry | None = None
 
 
 def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[str, ...]) -> Iterator[GraphNode | GraphEdge]:
@@ -187,7 +189,7 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
             if method.is_extension:
                 extensions[method.name].append((entry.namespace, shape))
 
-    controller_like = _compute_controller_like(entries, type_index)
+    controller_like = _compute_controller_like(entries, type_index, entries_by_id)
     definitive_dto_names = _definitive_dto_names(entries, controller_like)
     final_label_by_type_id = {
         entry.type_id: _final_label(entry, definitive_dto_names, dto_name_suffixes) for entry in entries
@@ -219,7 +221,7 @@ def resolve(raw_files: list[RawFile], project_id: str, dto_name_suffixes: tuple[
     call_edges: dict[tuple[str, str], GraphEdge] = {}
     call_lines: dict[tuple[str, str], set[int]] = defaultdict(set)
     for entry in entries:
-        yield from _emit_extends_implements(entry, type_index, final_label_by_type_id)
+        yield from _emit_extends_implements(entry, type_index, final_label_by_type_id, entries_by_id)
         yield from _emit_type_references(entry, type_index, final_label_by_type_id)
         yield from _emit_calls(
             entry, method_index, type_index, emitted_externs, entries_by_id, method_shapes, extensions,
@@ -362,18 +364,23 @@ def _classify_base_entry(name: str, type_index: dict[str, list[_TypeEntry]]) -> 
     return "EXTENDS"
 
 
-def _compute_controller_like(entries: list[_TypeEntry], type_index: dict[str, list[_TypeEntry]]) -> set[str]:
+def _compute_controller_like(
+    entries: list[_TypeEntry], type_index: dict[str, list[_TypeEntry]],
+    entries_by_id: dict[str, _TypeEntry] | None = None,
+) -> set[str]:
     parent_of: dict[str, str] = {}
     for entry in entries:
         if entry.kind == "Interface":
             continue
-        for base_name in entry.raw_type.base_list:
-            if _classify_base_entry(base_name, type_index) != "EXTENDS":
+        for ref in entry.raw_type.base_refs or entry.raw_type.base_list:
+            _, matches = _resolve_type(
+                ref, entry.scope, entry.namespace, type_index,
+                enclosing_entry=entry, entries_by_id=entries_by_id,
+            )
+            if matches is None or len(matches) != 1 or matches[0].kind == "Interface":
                 continue
-            target = _resolve_target(base_name, type_index, entry.namespace)
-            if target is not None:
-                parent_of[entry.type_id] = target.type_id
-                break
+            parent_of[entry.type_id] = matches[0].type_id
+            break
 
     controller_like: set[str] = set()
     for entry in entries:
@@ -634,14 +641,19 @@ def _emit_enum_member(type_id: str, member: RawEnumMember) -> Iterator[GraphNode
 
 
 def _emit_extends_implements(
-    entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]], final_label_by_type_id: dict[str, str]
+    entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]], final_label_by_type_id: dict[str, str],
+    entries_by_id: dict[str, _TypeEntry] | None = None,
 ) -> Iterator[GraphEdge]:
     from_label = final_label_by_type_id[entry.type_id]
-    for base_name in entry.raw_type.base_list:
-        rel_type = "EXTENDS" if entry.kind == "Interface" else _classify_base_entry(base_name, type_index)
-        target = _resolve_target(base_name, type_index, entry.namespace)
-        if target is None:
-            continue  # external/BCL base -- no node of ours to point to
+    for ref in entry.raw_type.base_refs or entry.raw_type.base_list:
+        _, matches = _resolve_type(
+            ref, entry.scope, entry.namespace, type_index,
+            enclosing_entry=entry, entries_by_id=entries_by_id,
+        )
+        if matches is None or len(matches) != 1:
+            continue  # external/BCL or ambiguous base -- no single node of ours to point to
+        target = matches[0]
+        rel_type = "EXTENDS" if entry.kind == "Interface" or target.kind != "Interface" else "IMPLEMENTS"
         to_label = final_label_by_type_id[target.type_id]
         yield GraphEdge(rel_type, from_label, {"id": entry.type_id}, to_label, {"id": target.type_id})
 
@@ -744,6 +756,8 @@ def _resolve_call(
         if call.receiver_type_variable:
             return None
         type_namespace, type_scope = from_namespace, scope  # where the receiver's type is read
+        caller = (entries_by_id or {}).get(from_type_id)
+        type_entry = caller
         if call.receiver_local:
             receiver_type = call.receiver_type
             if receiver_type is None:
@@ -755,10 +769,15 @@ def _resolve_call(
             if not member.type_text:  # a `dynamic` member: untyped
                 return _unknown_receiver_target(call, candidates, method_shapes, from_type_id)
             receiver_type, type_namespace, type_scope = member.type_text, member.namespace, member.scope
+            type_entry = member.declaring_entry
         else:
             receiver_type = None
         if receiver_type is not None:
-            type_name, project_types = _resolve_type(receiver_type, type_scope, type_namespace, type_index)
+            type_name, project_types = _resolve_type(
+                receiver_type, type_scope, type_namespace, type_index,
+                enclosing_entry=type_entry, entries_by_id=entries_by_id,
+                include_self_nested=True,
+            )
             if type_name == "dynamic":
                 return _unknown_receiver_target(call, candidates, method_shapes, from_type_id)
             if not type_name or type_name.rsplit(".", 1)[-1] in type_params:
@@ -766,7 +785,8 @@ def _resolve_call(
             # A non-project type (BCL / another repo) can't own a project method: no edge here --
             # _external_callee turns it into a placeholder instead.
             return _unique_method(
-                project_types or [], candidates, type_index, call.arg_count, method_shapes, static_call=False
+                project_types or [], candidates, type_index, call.arg_count, method_shapes,
+                static_call=False, entries_by_id=entries_by_id,
             )
         if call.receiver in type_params:
             return None  # `T.Create()` on a generic parameter: a type variable, not a project class `T`
@@ -774,9 +794,14 @@ def _resolve_call(
             # `Helper.Do()` (or `R.Create()` through `using R = Acme.Repo;`) -- a static call on a
             # project type; any other capitalized receiver is an external type or a property
             # inherited from an external base: no project method is reachable without semantics.
-            _, target_types = _resolve_type(call.receiver, scope, from_namespace, type_index)
+            _, target_types = _resolve_type(
+                call.receiver, scope, from_namespace, type_index,
+                enclosing_entry=caller, entries_by_id=entries_by_id,
+                include_self_nested=True,
+            )
             return _unique_method(
-                target_types or [], candidates, type_index, call.arg_count, method_shapes, static_call=True
+                target_types or [], candidates, type_index, call.arg_count, method_shapes,
+                static_call=True, entries_by_id=entries_by_id,
             )
         return _unknown_receiver_target(call, candidates, method_shapes, from_type_id)
 
@@ -812,17 +837,18 @@ def _bare_call_target(
             current, candidates, type_index,
             lambda c, owner_id=owner_id: (shape := method_shapes.get(c[1])) is None
             or (_fits(shape, call.arg_count, shape.is_static) and (shape.accessibility != "private" or c[0] == owner_id)),
+            entries_by_id=entries_by_id,
         )
         if found:
             return _pick(found)
-        external_base = external_base or _has_external_base(current, type_index)
+        external_base = external_base or _has_external_base(current, type_index, entries_by_id=entries_by_id)
         current = entries_by_id.get(current.parent_type_id) if current.parent_type_id else None
     if external_base:
         return None
     for namespace, names in scope.static_types if scope is not None else ():
         imported: set[str] = set()
         for name in names:
-            _, types = _resolve_type(name, scope, namespace, type_index)
+            _, types = _resolve_type(name, scope, namespace, type_index, entries_by_id=entries_by_id)
             if types is not None and len(types) == 1:
                 imported.add(types[0].type_id)
         found = [
@@ -849,6 +875,7 @@ def _unique_method(
     method_shapes: dict[str, _MethodShape] | None,
     *,
     static_call: bool,
+    entries_by_id: dict[str, _TypeEntry] | None = None,
 ) -> tuple[str, str] | None:
     """The method a call binds on the receiver's ONE project type -- None when the receiver's
     type name denotes several project types (C# itself can't resolve it: no edge, even if only one
@@ -857,7 +884,10 @@ def _unique_method(
         return None
     targets = {
         target for target in (
-            _method_on_type(t, candidates, type_index, arg_count, method_shapes, static_call=static_call)
+            _method_on_type(
+                t, candidates, type_index, arg_count, method_shapes,
+                static_call=static_call, entries_by_id=entries_by_id,
+            )
             for t in target_types
         ) if target is not None
     }
@@ -883,6 +913,10 @@ def _receiver_type_candidates(
     from_namespace: str,
     scope: _FileScope | None,
     arity: int | None = None,
+    enclosing_entry: _TypeEntry | None = None,
+    entries_by_id: dict[str, _TypeEntry] | None = None,
+    include_self_nested: bool = False,
+    _visited_parents: frozenset[str] = frozenset(),
 ) -> list[_TypeEntry] | None:
     """The project types a receiver's simple type name can denote -- the C# lookup order
     approximated, level by level: the caller's own namespace, then each enclosing one nearest
@@ -896,19 +930,76 @@ def _receiver_type_candidates(
     matches = [m for m in type_index.get(name, ()) if arity is None or len(m.raw_type.type_parameters) == arity]
     if not matches:
         return []
+    if enclosing_entry is not None and entries_by_id is not None:
+        parent_id = enclosing_entry.type_id if include_self_nested else enclosing_entry.parent_type_id
+        visited = _visited_parents
+        while parent_id is not None and parent_id not in visited:
+            visited = visited | {parent_id}
+            nested = [m for m in matches if m.parent_type_id == parent_id]
+            if nested:
+                return _distinct(nested)
+            parent = entries_by_id.get(parent_id)
+            if parent is not None:
+                inherited = _inherited_nested_matches(
+                    parent, matches, type_index, entries_by_id, visited,
+                )
+                if inherited:
+                    return _distinct(inherited)
+            parent_id = parent.parent_type_id if parent is not None else None
     external_namespaces = set(bcl.TYPE_NAMESPACES.get(name, ()))
     for namespace in (*_namespace_chain(from_namespace), ""):
-        level = [m for m in matches if m.namespace == namespace]
+        level = [m for m in matches if m.namespace == namespace and m.parent_type_id is None]
         if level:
             return _distinct(level)
         if namespace in external_namespaces:
             return []
     visible = scope.visible_namespaces if scope is not None else frozenset()
-    imported = [m for m in matches if m.namespace in visible]
+    imported = [m for m in matches if m.namespace in visible and m.parent_type_id is None]
     external_imported = bool(external_namespaces & visible)
     if imported:
         return None if external_imported else _distinct(imported)
     return [] if external_imported else _distinct(matches)
+
+
+def _inherited_nested_matches(
+    owner: _TypeEntry,
+    matches: list[_TypeEntry],
+    type_index: dict[str, list[_TypeEntry]],
+    entries_by_id: dict[str, _TypeEntry],
+    visited_parents: frozenset[str],
+) -> list[_TypeEntry]:
+    """Direct nested declarations matching `matches` inherited from `owner`'s base types."""
+    seen_bases: set[str] = {owner.type_id}
+    queue: list[_TypeEntry] = [owner]
+    while queue:
+        current = queue.pop(0)
+        next_level: list[_TypeEntry] = []
+        for part in _parts(current, type_index):
+            for ref in part.raw_type.base_refs or part.raw_type.base_list:
+                _, base_matches = _resolve_type(
+                    ref, part.scope, part.namespace, type_index,
+                    enclosing_entry=part, entries_by_id=entries_by_id,
+                    _visited_parents=visited_parents,
+                )
+                if base_matches is None or len(base_matches) != 1:
+                    continue
+                base = base_matches[0]
+                if base.type_id in seen_bases or base.type_id in visited_parents:
+                    continue
+                if owner.kind != "Interface" and base.kind == "Interface":
+                    continue
+                seen_bases.add(base.type_id)
+                next_level.append(base)
+        found = [
+            m
+            for base in next_level
+            for m in matches
+            if m.parent_type_id == base.type_id
+        ]
+        if found:
+            return found
+        queue.extend(next_level)
+    return []
 
 
 def _distinct(entries: list[_TypeEntry]) -> list[_TypeEntry]:
@@ -921,6 +1012,11 @@ def _project_types_for(
     from_namespace: str,
     scope: _FileScope | None,
     arity: int | None = None,
+    enclosing_entry: _TypeEntry | None = None,
+    entries_by_id: dict[str, _TypeEntry] | None = None,
+    segment_arities: list[int | None] | None = None,
+    include_self_nested: bool = False,
+    _visited_parents: frozenset[str] = frozenset(),
 ) -> list[_TypeEntry] | None:
     """The project types a normalized (alias-expanded) receiver type name denotes (None:
     ambiguous with a visible external type). A simple name goes through the lookup order of
@@ -929,7 +1025,12 @@ def _project_types_for(
     either as written or relative to a namespace the scope sees -- so `System.Text.StringBuilder`
     is never a project `Acme.StringBuilder`."""
     if "." not in type_name:
-        return _receiver_type_candidates(type_name, type_index, from_namespace, scope, arity)
+        return _receiver_type_candidates(
+            type_name, type_index, from_namespace, scope, arity,
+            enclosing_entry=enclosing_entry, entries_by_id=entries_by_id,
+            include_self_nested=include_self_nested,
+            _visited_parents=_visited_parents,
+        )
     simple = type_name.rsplit(".", 1)[-1]
     reachable = {type_name} | {
         f"{ns}.{type_name}"
@@ -937,8 +1038,99 @@ def _project_types_for(
     }
     return _distinct([
         m for m in type_index.get(simple, ())
-        if m.qualified_name in reachable and (arity is None or len(m.raw_type.type_parameters) == arity)
+        if m.qualified_name in reachable
+        and (arity is None or len(m.raw_type.type_parameters) == arity)
+        and _matches_enclosing_arities(m, segment_arities, entries_by_id)
     ])
+
+
+def _strip_comments(type_text: str) -> str:
+    """Replace C# block and line comments with spaces so type splitting ignores comment punctuation."""
+    out: list[str] = []
+    i = 0
+    n = len(type_text)
+    while i < n:
+        ch = type_text[i]
+        if ch in ('"', "'"):
+            out.append(ch)
+            i += 1
+            while i < n:
+                cur = type_text[i]
+                out.append(cur)
+                if cur == "\\" and i + 1 < n:
+                    out.append(type_text[i + 1])
+                    i += 2
+                    continue
+                i += 1
+                if cur == ch:
+                    break
+        elif type_text.startswith("//", i):
+            while i < n and type_text[i] not in "\r\n":
+                out.append(" ")
+                i += 1
+        elif type_text.startswith("/*", i):
+            out.append("  ")
+            i += 2
+            while i < n and not type_text.startswith("*/", i):
+                out.append(" ")
+                i += 1
+            if i < n:
+                out.append("  ")
+                i += 2
+        else:
+            out.append(ch)
+            i += 1
+    return "".join(out)
+
+
+def _split_type_segments(type_text: str) -> list[str]:
+    """Split `type_text` on `.` outside `<>`, `()`, and `[]`."""
+    text = _strip_comments(type_text).strip().removeprefix("global::").rstrip("?").strip()
+    if not text:
+        return []
+    parts: list[str] = []
+    angle = nested = start = 0
+    for i, ch in enumerate(text):
+        if ch == "<":
+            angle += 1
+        elif ch == ">":
+            angle = max(0, angle - 1)
+        elif ch in "([":
+            nested += 1
+        elif ch in ")]":
+            nested = max(0, nested - 1)
+        elif ch == "." and angle == 0 and nested == 0:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
+def _segment_arities(type_text: str) -> list[int | None]:
+    return [_generic_arity(part) for part in _split_type_segments(type_text)]
+
+
+def _matches_enclosing_arities(
+    entry: _TypeEntry,
+    segment_arities: list[int | None] | None,
+    entries_by_id: dict[str, _TypeEntry] | None,
+) -> bool:
+    if not segment_arities or entries_by_id is None or entry.parent_type_id is None:
+        return True
+    idx = len(segment_arities) - 2
+    parent_id = entry.parent_type_id
+    while parent_id is not None:
+        if idx < 0:
+            return False
+        parent = entries_by_id.get(parent_id)
+        if parent is None:
+            break
+        expected = segment_arities[idx]
+        if expected is not None and len(parent.raw_type.type_parameters) != expected:
+            return False
+        parent_id = parent.parent_type_id
+        idx -= 1
+    return True
 
 
 def _generic_arity(type_text: str) -> int | None:
@@ -1001,20 +1193,31 @@ def _parts(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> list[_
     return [m for m in type_index.get(entry.name, ()) if m.type_id == entry.type_id] or [entry]
 
 
-def _project_bases(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> list[_TypeEntry]:
+def _project_bases(
+    entry: _TypeEntry,
+    type_index: dict[str, list[_TypeEntry]],
+    entries_by_id: dict[str, _TypeEntry] | None = None,
+) -> list[_TypeEntry]:
     """The project base types/interfaces of `entry`'s type (all parts), each base reference resolved
     as written (`Alpha.Base<int>`, or `Base` through its declaring part's namespace and usings, by
     arity). A reference that could mean two project types is skipped -- no guessing which one."""
     bases: list[_TypeEntry] = []
     for part in _parts(entry, type_index):
         for ref in part.raw_type.base_refs or part.raw_type.base_list:
-            _, matches = _resolve_type(ref, part.scope, part.namespace, type_index)
+            _, matches = _resolve_type(
+                ref, part.scope, part.namespace, type_index,
+                enclosing_entry=part, entries_by_id=entries_by_id,
+            )
             if matches is not None and len(matches) == 1:
                 bases.append(matches[0])
     return bases
 
 
-def _has_external_base(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> bool:
+def _has_external_base(
+    entry: _TypeEntry,
+    type_index: dict[str, list[_TypeEntry]],
+    entries_by_id: dict[str, _TypeEntry] | None = None,
+) -> bool:
     """Whether `entry`'s type extends, itself or through its project base classes, a class the project
     doesn't declare. An external interface (told by its `I...` name, or as any base of a struct) doesn't
     count: it gives no members."""
@@ -1029,10 +1232,16 @@ def _has_external_base(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]
         seen.add(current.type_id)
         for part in _parts(current, type_index):
             for ref in part.raw_type.base_refs or part.raw_type.base_list:
-                name, matches = _resolve_type(ref, part.scope, part.namespace, type_index)
+                name, matches = _resolve_type(
+                    ref, part.scope, part.namespace, type_index,
+                    enclosing_entry=part, entries_by_id=entries_by_id,
+                )
                 if not matches and _classify_base_entry(name.rsplit(".", 1)[-1], {}) == "EXTENDS":
                     return True
-        queue.extend(base for base in _project_bases(current, type_index) if base.kind != "Interface")
+        queue.extend(
+            base for base in _project_bases(current, type_index, entries_by_id=entries_by_id)
+            if base.kind != "Interface"
+        )
     return False
 
 
@@ -1044,6 +1253,7 @@ def _method_on_type(
     method_shapes: dict[str, _MethodShape] | None = None,
     *,
     static_call: bool = False,
+    entries_by_id: dict[str, _TypeEntry] | None = None,
 ) -> tuple[str, str] | None:
     """The fitting candidate declared on `target` itself, else on its nearest project base class
     (breadth-first, cycle-safe) -- an inherited `repo.GetById()` binds to the base that declares it,
@@ -1058,6 +1268,7 @@ def _method_on_type(
     fitting = _nearest_fitting(
         target, candidates, type_index,
         lambda c: arg_count is None or _fits(shapes.get(c[1]), arg_count, static_call),
+        entries_by_id=entries_by_id,
     )
     return _pick(fitting) if len(fitting) == 1 else None
 
@@ -1067,6 +1278,7 @@ def _nearest_fitting(
     candidates: list[_Candidate],
     type_index: dict[str, list[_TypeEntry]],
     accepts,
+    entries_by_id: dict[str, _TypeEntry] | None = None,
 ) -> list[_Candidate]:
     """The distinct candidates `accepts` admits on the NEAREST inheritance level of `target` that has
     any: `target` itself, else its project base classes (base interfaces only for an interface
@@ -1084,12 +1296,17 @@ def _nearest_fitting(
         if fitting:
             return list(fitting.values())
         level = [
-            b for t in level for b in _project_bases(t, type_index) if follow_interfaces or b.kind != "Interface"
+            b for t in level for b in _project_bases(t, type_index, entries_by_id=entries_by_id)
+            if follow_interfaces or b.kind != "Interface"
         ]
     return []
 
 
-def _member_types(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) -> dict[str, _MemberType]:
+def _member_types(
+    entry: _TypeEntry,
+    type_index: dict[str, list[_TypeEntry]],
+    entries_by_id: dict[str, _TypeEntry] | None = None,
+) -> dict[str, _MemberType]:
     """name -> declared type of every field/property (and record positional parameter) visible as a
     bare receiver inside `entry`'s methods: its own (from every partial part) first, then those
     inherited from project base classes (nearest wins), so `_repo.Get()` in a subclass types `_repo`
@@ -1113,8 +1330,16 @@ def _member_types(entry: _TypeEntry, type_index: dict[str, list[_TypeEntry]]) ->
                 *((p.name, p.type) for p in raw_type.positional_parameters),
             ):
                 if type_text and name not in member_types:
-                    member_types[name] = _MemberType("" if type_text == "dynamic" else type_text, part.namespace, part.scope)
-        queue.extend(base for base in _project_bases(current, type_index) if base.kind != "Interface")
+                    member_types[name] = _MemberType(
+                        "" if type_text == "dynamic" else type_text,
+                        part.namespace,
+                        part.scope,
+                        declaring_entry=part,
+                    )
+        queue.extend(
+            base for base in _project_bases(current, type_index, entries_by_id=entries_by_id)
+            if base.kind != "Interface"
+        )
     return member_types
 
 
@@ -1151,7 +1376,7 @@ def _normalize_type(type_text: str) -> str:
     declared on, as Roslyn reports them); a tuple `(int, string)` is "" (no nameable type).
     Keeps dots (they may carry the namespace) so a linkage key is as qualified as the source was.
     (A nullable VALUE type is told apart in _resolve_type, once aliases are expanded.)"""
-    text = type_text.strip()
+    text = _strip_comments(type_text).strip()
     if not text or text.startswith("("):
         return ""
     text = text.removeprefix("global::")
@@ -1162,14 +1387,17 @@ def _normalize_type(type_text: str) -> str:
         text = stripped
     if "[" in text:
         return "System.Array"
-    return text.replace("*", "").replace(" ", "").replace("?", "")
+    return "".join(text.replace("*", "").replace("?", "").split())
 
 
 _SYSTEM_VALUE_TYPES = frozenset(v for k, v in bcl.KEYWORD_TYPES.items() if k not in ("string", "object"))
 
 
 def _resolve_type(
-    type_text: str, scope: _FileScope | None, namespace: str, type_index: dict[str, list[_TypeEntry]]
+    type_text: str, scope: _FileScope | None, namespace: str, type_index: dict[str, list[_TypeEntry]],
+    *, enclosing_entry: _TypeEntry | None = None, entries_by_id: dict[str, _TypeEntry] | None = None,
+    include_self_nested: bool = False,
+    _visited_parents: frozenset[str] = frozenset(),
 ) -> tuple[str, list[_TypeEntry] | None]:
     """A declared type text, read in `scope`/`namespace` -> (name, project types it denotes).
 
@@ -1181,20 +1409,42 @@ def _resolve_type(
     names them), unlike `string?`'s, a reference annotation that stays String's. The project types
     come from _project_types_for (None: ambiguous with a visible external type)."""
     name = _normalize_type(type_text)
-    arity = _generic_arity(type_text)
-    if scope is not None and name:
+    stripped_text = _strip_comments(type_text)
+    is_global = stripped_text.lstrip().startswith("global::")
+    used_alias = False
+    arity = _generic_arity(stripped_text)
+    segment_arities = _segment_arities(stripped_text) if "." in name else None
+    if scope is not None and name and not is_global:
         head, _, rest = name.partition(".")
         target = scope.aliases.get(head)
         if target is not None:
+            used_alias = True
             name = _expand_alias(name, scope.aliases)
+            stripped_target = _strip_comments(target)
+            is_global = stripped_target.lstrip().startswith("global::")
             if not rest:
-                arity = _generic_arity(target)
+                arity = _generic_arity(stripped_target)
+                segment_arities = _segment_arities(stripped_target) if "." in name else None
+            else:
+                written_segs = _split_type_segments(stripped_text)
+                segment_arities = [*_segment_arities(stripped_target), *[_generic_arity(s) for s in written_segs[1:]]]
     if not name:
         return "", []
     if name == "dynamic":
         return name, []
-    project_types = _project_types_for(name, type_index, namespace, scope, arity)
-    text = type_text.strip()
+    project_types = _project_types_for(
+        name,
+        type_index,
+        "" if is_global else namespace,
+        None if is_global else scope,
+        arity,
+        enclosing_entry=None if (is_global or used_alias) else enclosing_entry,
+        entries_by_id=entries_by_id,
+        segment_arities=segment_arities,
+        include_self_nested=False if (is_global or used_alias) else include_self_nested,
+        _visited_parents=_visited_parents,
+    )
+    text = stripped_text.strip()
     if text.endswith("?") and not text.rstrip("?").rstrip().endswith("]"):
         if _is_bcl_value_type(name) or (project_types is not None and len(project_types) == 1 and _is_value_kind(project_types[0])):
             return "System.Nullable", []
@@ -1261,6 +1511,8 @@ def _external_callee(
     scope: _FileScope | None = None,
     type_params: frozenset[str] = frozenset(),
     extensions: dict[str, list[tuple[str, _MethodShape]]] | None = None,
+    enclosing_entry: _TypeEntry | None = None,
+    entries_by_id: dict[str, _TypeEntry] | None = None,
 ) -> tuple[str, str, str] | None:
     """For a call that didn't resolve to a project method, decide whether it names an *external*
     callee whose receiver type we can name -- returning (qualified_name, short_name, origin) for a
@@ -1289,11 +1541,13 @@ def _external_callee(
     scope = scope or _FileScope(bcl.IMPLICIT_USINGS, {})
     caller_scope = scope  # extensions are looked up where the CALL is written
     type_namespace = from_namespace
+    type_entry = enclosing_entry
     if call.receiver_local:
         receiver_type_text = call.receiver_type
     elif call.receiver in member_types:
         member = member_types[call.receiver]  # `_x.Y()` -> _x's declared type, in its declaring scope
         receiver_type_text, type_namespace, scope = member.type_text, member.namespace, member.scope or scope
+        type_entry = member.declaring_entry
     elif call.receiver in bcl.KEYWORD_TYPES or _maybe_type_name(call.receiver, scope):
         receiver_type_text = call.receiver  # a static call on a type name, e.g. `Console.WriteLine()`
     else:
@@ -1301,7 +1555,11 @@ def _external_callee(
     if not receiver_type_text:
         return None
     type_name_receiver = not call.receiver_local and call.receiver not in member_types
-    receiver_type, project_types = _resolve_type(receiver_type_text, scope, type_namespace, type_index)
+    receiver_type, project_types = _resolve_type(
+        receiver_type_text, scope, type_namespace, type_index,
+        enclosing_entry=type_entry, entries_by_id=entries_by_id,
+        include_self_nested=True,
+    )
     if not receiver_type or receiver_type == "dynamic":
         return None
     simple = receiver_type.rsplit(".", 1)[-1]
@@ -1330,24 +1588,32 @@ def _project_or_type_variable_receiver(
     member_types: dict[str, _MemberType],
     scope: _FileScope | None,
     type_params: frozenset[str],
+    enclosing_entry: _TypeEntry | None = None,
+    entries_by_id: dict[str, _TypeEntry] | None = None,
 ) -> bool:
     """Whether a call's receiver is known NOT to be an HttpClient: a type variable, or a receiver
     whose type is a project type (or a name that may be one -- ambiguous)."""
     if call.receiver_type_variable or call.receiver in type_params:
         return True
     namespace = from_namespace
+    type_entry = enclosing_entry
     if call.receiver_local:
         text = call.receiver_type
     elif call.receiver in member_types:
         member = member_types[call.receiver]
         text, namespace, scope = member.type_text, member.namespace, member.scope or scope
+        type_entry = member.declaring_entry
     elif _maybe_type_name(call.receiver, scope):
         text = call.receiver
     else:
         return False
     if not text:
         return False
-    name, project_types = _resolve_type(text, scope, namespace, type_index)
+    name, project_types = _resolve_type(
+        text, scope, namespace, type_index,
+        enclosing_entry=type_entry, entries_by_id=entries_by_id,
+        include_self_nested=True,
+    )
     return name.rsplit(".", 1)[-1] in type_params or project_types is None or bool(project_types)
 
 
@@ -1397,7 +1663,7 @@ def _emit_calls(
     """Yield the entry's HTTP seam and external placeholder nodes; its CALLS edges go to `call_edges` (one per
     (caller id, target id)) and their call-site lines to `call_lines`, for `resolve` to complete and yield."""
     scope = entry.scope
-    member_types = _member_types(entry, type_index)
+    member_types = _member_types(entry, type_index, entries_by_id=entries_by_id)
     type_type_params = _type_params_in_scope(entry, type_index, entries_by_id)
 
     for method in entry.raw_type.methods:
@@ -1429,12 +1695,14 @@ def _emit_calls(
                         and (not (instance_only and shape.is_static))
                         and _fits(shape, call.arg_count, static_call=shape.is_static)
                         and (shape.accessibility != "private" or c[0] == entry.type_id),
+                        entries_by_id=entries_by_id,
                     )
                     if len(own) > 1:
                         continue
                     target = _pick(own) if own else None
                 elif target is None and _project_or_type_variable_receiver(
-                    call, entry.namespace, type_index, member_types, scope, type_params
+                    call, entry.namespace, type_index, member_types, scope, type_params,
+                    enclosing_entry=entry, entries_by_id=entries_by_id,
                 ):
                     continue  # an unresolved call on a project type / type variable: not HttpClient
                 if target is None:
@@ -1456,7 +1724,8 @@ def _emit_calls(
             # ingest), surface it as a placeholder Method keyed by its cross-repo linkage, reached
             # by an ordinary CALLS edge. A later ingest of the defining repo heals it in place.
             external = _external_callee(
-                call, entry.namespace, type_index, member_types, scope, type_params, extensions
+                call, entry.namespace, type_index, member_types, scope, type_params, extensions,
+                enclosing_entry=entry, entries_by_id=entries_by_id,
             )
             if external is None:
                 continue  # unnameable receiver, or a missing member of a *project* type (dangling)

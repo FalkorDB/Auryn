@@ -218,8 +218,8 @@ class _Defaults:
         """The defaults the nearest declarations of `m` above `owner` have; None when there is none in the
         project, or it overrides one that isn't. Looked up once per type, however many paths lead to it."""
         out: list[bool] | None = None
-        for name in (owner.raw_type.superclass, *owner.raw_type.interfaces):
-            base = _resolve_target(name, self._type_index, owner.package, owner.module)
+        for name, arity in _base_refs(owner.raw_type):
+            base = _resolve_target(name, self._type_index, owner.package, owner.module, arity=arity)
             if base is None or base.type_id == owner.type_id:
                 continue
             matches = _same_signature(m, base.raw_type.methods, base.raw_type.type_parameters)
@@ -532,12 +532,179 @@ def _emit_top_property(scope_id: str, scope_label: str, f) -> Iterator[GraphNode
 
 # -- pass 2: hierarchy, type references, calls ---------------------------------------------
 
-def _resolve_target(name: str | None, type_index: dict[str, list[_Entry]], from_package: str, from_module: str) -> _Entry | None:
+def _mask_noncode(text: str) -> str:
+    """Blank out quoted literals and // or /* */ comments (keeping offsets) so delimiters inside
+    them are ignored."""
+    out = list(text)
+    i = 0
+    while i < len(text):
+        ch = text[i]
+        if ch in ('"', "'"):
+            if text.startswith('"""', i):
+                out[i:i + 3] = "   "
+                i += 3
+                while i < len(text):
+                    if text.startswith('"""', i):
+                        out[i:i + 3] = "   "
+                        i += 3
+                        break
+                    out[i] = " "
+                    i += 1
+                continue
+            quote = ch
+            out[i] = " "
+            i += 1
+            while i < len(text):
+                cur = text[i]
+                out[i] = " "
+                if cur == "\\" and i + 1 < len(text):
+                    out[i + 1] = " "
+                    i += 2
+                    continue
+                i += 1
+                if cur == quote:
+                    break
+        elif text.startswith("//", i):
+            while i < len(text) and text[i] not in "\r\n":
+                out[i] = " "
+                i += 1
+        elif text.startswith("/*", i):
+            depth = 1
+            out[i] = out[i + 1] = " "
+            i += 2
+            while i < len(text) and depth:
+                if text.startswith("/*", i):
+                    depth += 1
+                    out[i] = out[i + 1] = " "
+                    i += 2
+                elif text.startswith("*/", i):
+                    depth -= 1
+                    out[i] = out[i + 1] = " "
+                    i += 2
+                else:
+                    out[i] = " "
+                    i += 1
+        else:
+            i += 1
+    return "".join(out)
+
+
+def _generic_arity(type_text: str | None) -> int | None:
+    """The type-argument count written on a type's LAST segment: `IBar<T>` -> 1, `Outer<T>.Inner`
+    -> 0, `Map<K, List<V>>` -> 2. A type without generic arguments has arity 0; malformed generic
+    text (unbalanced/empty arguments) is None."""
+    text = (type_text or "").strip().rstrip("?").strip()
+    if not text or text.startswith("(") or text.endswith("]"):
+        return None
+    structural = _mask_noncode(text)
+    angle = 0
+    last_dot = -1
+    for i, ch in enumerate(structural):
+        if ch == "<":
+            angle += 1
+        elif ch == ">":
+            angle -= 1
+            if angle < 0:
+                return None
+        elif ch == "." and angle == 0:
+            last_dot = i
+    if angle != 0:
+        return None
+    last = text[last_dot + 1:]
+    last_structural = structural[last_dot + 1:]
+    if "<" not in last_structural:
+        return 0
+    if not last_structural.endswith(">"):
+        return None
+    depth = 0
+    start = -1
+    for i in range(len(last_structural) - 1, -1, -1):
+        ch = last_structural[i]
+        if ch == ">":
+            depth += 1
+        elif ch == "<":
+            depth -= 1
+            if depth == 0:
+                start = i
+                break
+    if start <= 0:
+        return None
+    head = last_structural[:start]
+    if not head or "<" in head or ">" in head:
+        return None
+    content = last[start + 1:-1]
+    content_structural = last_structural[start + 1:-1]
+    args: list[str] = []
+    depth = nested = 0
+    seg_start = 0
+    for i, ch in enumerate(content_structural):
+        if ch == "<":
+            depth += 1
+        elif ch == ">":
+            depth -= 1
+            if depth < 0:
+                return None
+        elif ch in "([":
+            nested += 1
+        elif ch in ")]":
+            nested -= 1
+        elif ch == "," and depth == 0 and nested == 0:
+            args.append(content[seg_start:i])
+            seg_start = i + 1
+    args.append(content[seg_start:])
+    if any(not a.strip() for a in args):
+        return None
+    return len(args)
+
+
+def _type_arity(entry: _Entry) -> int:
+    """A project type's generic arity, read from its declaration or its id suffix."""
+    if entry.raw_type.type_parameters:
+        return len(entry.raw_type.type_parameters)
+    _, sep, suffix = entry.type_id.rsplit(".", 1)[-1].rpartition("`")
+    return int(suffix) if sep and suffix.isdigit() else 0
+
+
+def _base_arity(ref: str | None, name: str | None) -> int | None:
+    """The arity written for a base ref; None when the model only kept a stripped simple name."""
+    text = ref or (name if name and "<" in name else None)
+    return _generic_arity(text) if text else None
+
+
+def _superclass_ref(rt: RawType) -> tuple[str, int | None] | None:
+    if not rt.superclass:
+        return None
+    return rt.superclass, _base_arity(rt.superclass_ref, rt.superclass)
+
+
+def _interface_refs(rt: RawType) -> list[tuple[str, int | None]]:
+    refs = rt.interface_refs or ()
+    return [
+        (name, _base_arity(refs[i] if i < len(refs) else None, name))
+        for i, name in enumerate(rt.interfaces)
+    ]
+
+
+def _base_refs(rt: RawType) -> list[tuple[str, int | None]]:
+    out: list[tuple[str, int | None]] = []
+    sup = _superclass_ref(rt)
+    if sup is not None:
+        out.append(sup)
+    out.extend(_interface_refs(rt))
+    return out
+
+
+def _resolve_target(name: str | None, type_index: dict[str, list[_Entry]], from_package: str, from_module: str,
+                    arity: int | None = None) -> _Entry | None:
     if not name:
         return None
     matches = type_index.get(name)
     if not matches:
         return None
+    if arity is not None:
+        matches = [m for m in matches if _type_arity(m) == arity]
+        if not matches:
+            return None
     # Bias toward the referrer's own module/package: within one build only the caller's module (plus
     # its deps) is on the classpath, so two modules' same-package `Helper` must not cross-bind. Prefer
     # same-module+same-package, then same-package, then same-module, then anywhere (deterministic).
@@ -550,12 +717,14 @@ def _resolve_target(name: str | None, type_index: dict[str, list[_Entry]], from_
 
 def _emit_hierarchy(e: _Entry, type_index: dict[str, list[_Entry]]) -> Iterator[GraphEdge]:
     rt = e.raw_type
-    if rt.superclass:  # class/object -> class
-        target = _resolve_target(rt.superclass, type_index, e.package, e.module)
+    sup = _superclass_ref(rt)
+    if sup is not None:  # class/object -> class
+        name, arity = sup
+        target = _resolve_target(name, type_index, e.package, e.module, arity=arity)
         if target is not None and target.type_id != e.type_id:
             yield GraphEdge("EXTENDS", e.kind, {"id": e.type_id}, target.kind, {"id": target.type_id})
-    for iface in rt.interfaces:
-        target = _resolve_target(iface, type_index, e.package, e.module)
+    for iface, arity in _interface_refs(rt):
+        target = _resolve_target(iface, type_index, e.package, e.module, arity=arity)
         if target is None or target.type_id == e.type_id:
             continue
         # an interface's supertypes are super-interfaces -> EXTENDS; a class/enum/object -> IMPLEMENTS.
@@ -647,16 +816,17 @@ def _call_type(name: str, cal: _Callable, imports: dict[str, str], project: _Pro
     return _imported_type(name, cal, imports, project)
 
 
-def _imported_type(name: str, at: _Callable | _Entry, imports: dict[str, str], project: _Project) -> _Entry | None:
+def _imported_type(name: str, at: _Callable | _Entry, imports: dict[str, str], project: _Project,
+                   arity: int | None = None) -> _Entry | None:
     """The project type `name` means in the file and package of `at`. An imported name (or its alias)
     means the type of that qualified name only -- when the project has none it's a library's, however many
     project types share the simple name."""
     fqcn = imports.get(name)
     if fqcn is None:
-        return _resolve_target(name, project.type_index, at.package, at.module)
+        return _resolve_target(name, project.type_index, at.package, at.module, arity=arity)
     simple = fqcn.rsplit(".", 1)[-1]
     named = [t for t in project.type_index.get(simple, ()) if _qualified_name(t, project.type_by_id) == fqcn]
-    return _resolve_target(simple, {simple: named}, at.package, at.module)
+    return _resolve_target(simple, {simple: named}, at.package, at.module, arity=arity)
 
 
 def _qualified_type(written: str, cal: _Callable, imports: dict[str, str], project: _Project) -> _Entry | None:
@@ -695,9 +865,9 @@ def _types_in_scope(cal: _Callable, imports: dict[str, str], project: _Project) 
         types = [scope]
         for t in types:
             yield t, t is scope, instance or scope.raw_type.is_object
-            for name in filter(None, (t.raw_type.superclass, *t.raw_type.interfaces)):
+            for name, arity in _base_refs(t.raw_type):
                 # only the calling file's imports are at hand: another file's supertype is looked up by name
-                sup = _imported_type(name, t, imports if t.file_id == cal.file_id else {}, project)
+                sup = _imported_type(name, t, imports if t.file_id == cal.file_id else {}, project, arity=arity)
                 if sup is not None and sup.type_id not in seen:
                     seen.add(sup.type_id)
                     types.append(sup)

@@ -205,6 +205,21 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
                 out.append(nm)
         return out
 
+    def interface_refs(super_interfaces_or_extends) -> list[str]:
+        if super_interfaces_or_extends is None:
+            return []
+        type_list = next((c for c in super_interfaces_or_extends.children if c.type == "type_list"), None)
+        if type_list is None:
+            return []
+        return [ref for c in type_list.named_children if (ref := _type_text(c))]
+
+    def superclass_ref(superclass_node) -> str | None:
+        if superclass_node is None:
+            return None
+        type_node = next((c for c in superclass_node.named_children
+                          if c.type not in ("line_comment", "block_comment")), None)
+        return _type_text(type_node) or None
+
     def parameters(formal_parameters_node) -> list[RawParameter]:
         if formal_parameters_node is None:
             return []
@@ -595,13 +610,18 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
         )
 
         if kind == "Class":
-            rt.superclass = first_type_name(field(node, "superclass"))
+            sup = field(node, "superclass")
+            rt.superclass = first_type_name(sup)
+            rt.superclass_ref = superclass_ref(sup)
             rt.interfaces = interface_names(field(node, "interfaces"))
+            rt.interface_refs = interface_refs(field(node, "interfaces"))
         elif kind == "Interface":
             ext = next((c for c in node.children if c.type == "extends_interfaces"), None)
             rt.interfaces = interface_names(ext)
+            rt.interface_refs = interface_refs(ext)
         elif kind in ("Enum", "Record"):
             rt.interfaces = interface_names(field(node, "interfaces"))
+            rt.interface_refs = interface_refs(field(node, "interfaces"))
 
         if kind == "Record":
             rt.record_components = parameters(field(node, "parameters"))
