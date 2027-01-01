@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 
 from auryn.core.embeddings import worker
-from auryn.core.embeddings.documents import MAX_CHARS, MAX_TOKENS, estimate_tokens
+from auryn.core.embeddings.documents import MAX_CHARS, MAX_TOKENS
 
 
 def _docs(specs):
@@ -106,10 +106,9 @@ def test_token_counter_uses_the_embedder_tokenizer():
 
     count = worker._token_counter(_WithTokenizer())
     assert count("one two three") == 3
-    # no tokenizer -> char-based estimate; a None answer (older fastembed) also falls back
+    # no tokenizer, or a None answer (older fastembed) -> no counter: documents keep the char cap
     for emb in (_WithoutTokenizer(), _TokenizerUnavailable()):
-        count = worker._token_counter(emb)
-        assert count("x" * 8_000) == estimate_tokens("x" * 8_000) == MAX_TOKENS
+        assert worker._token_counter(emb) is None
 
 
 def test_embed_batch_halves_on_allocation_failure_and_preserves_order():
@@ -236,3 +235,62 @@ def test_embed_graph_builds_and_batches_documents_by_real_tokens(monkeypatch):
     assert max(embedded_docs) <= MAX_TOKENS + 4
     # The two dense docs each take a full batch alone; the three short docs share one batch.
     assert sorted(len(b) for b in emb.batches) == [1, 1, 3]
+
+
+def test_embedder_without_tokenizer_keeps_the_character_cap(monkeypatch):
+    """An embedder with no local tokenizer (an HTTP API) embeds exactly the char-capped document it
+    did before token budgeting, so its vectors for unchanged content don't change (#882)."""
+    from auryn.core.embeddings import build_document
+    from auryn.core.embeddings import worker as embed_worker
+
+    class _HttpLike:
+        model_id = "http-test"
+        dim = 3
+
+        def __init__(self):
+            self.texts: list[str] = []
+
+        def embed(self, texts):
+            self.texts.extend(texts)
+            return [[1.0, 2.0, 3.0] for _ in texts]
+
+    class _Writer:
+        SHARED_EMBEDDING_LABEL = "Embeddable"
+        EMBEDDING_PROPERTY = "embedding"
+        FULLTEXT_PROPERTIES = ("name", "doc")
+
+        def recorded_embed_models(self):
+            return set()
+
+        def vector_index_dim(self):
+            return None
+
+        def stored_vector_dim(self):
+            return 0
+
+        def stamp_embed_model(self, model_id):
+            pass
+
+        def write_embeddings(self, rows, member_revisions=None):
+            return len(rows)
+
+        def create_vector_index(self, *args):
+            pass
+
+        def create_fulltext_index(self, *args):
+            pass
+
+        def await_indexes(self, *args):
+            return True
+
+    props = {"name": "f", "doc": "d", "source": "x = 1  # pad\n" * 1_000,
+             "_fingerprint": None, "_embedding_member_rev": 0}
+    monkeypatch.setattr(embed_worker, "_scan_pending", lambda writer, labels: [("Function", "f", props)])
+    monkeypatch.setattr(embed_worker, "_scan_pending_containers", lambda writer, labels: [])
+    monkeypatch.setattr(embed_worker, "_gather_type_members", lambda writer, items: {})
+    monkeypatch.setattr(embed_worker, "_gather_container_members", lambda writer, items: {})
+
+    emb = _HttpLike()
+    embed_worker.embed_graph(_Writer(), emb)
+    assert emb.texts == [build_document("Function", props, node_id="f")]
+    assert len(emb.texts[0]) == MAX_CHARS

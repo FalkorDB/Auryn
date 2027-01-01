@@ -93,7 +93,7 @@ def build_document(label: str, properties: dict, *, members: list[str] | None = 
 
 
 def estimate_tokens(text: str) -> int:
-    """Char-based token estimate for an embedder with no local tokenizer (e.g. an HTTP embedding
+    """Char-based token estimate that sizes batches for an embedder with no local tokenizer (an HTTP
     API): the same ~3.6 chars/token the old character cap assumed, scaled so MAX_CHARS maps to
     MAX_TOKENS. Exact counting takes over whenever the embedder can tokenize."""
     return (len(text) * MAX_TOKENS + MAX_CHARS - 1) // MAX_CHARS

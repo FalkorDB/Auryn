@@ -58,15 +58,17 @@ memory via `_memory_aware_batches` below, so this only caps the short-document c
 
 
 def _token_counter(embedder: "Embedder"):
-    """The embedder's exact token count as a `text -> int` callable (#882). FastEmbed exposes its
-    model tokenizer's count; an embedder without one (an HTTP API, old fastembed) falls back to the
-    chars -> tokens estimate so budgeting still works without downloading a tokenizer."""
+    """The embedder's exact token count as a `text -> int` callable (#882), or None when it has no
+    local tokenizer (an HTTP API, a fastembed without a token-count API). With None, documents keep
+    the character cap (`MAX_CHARS`) exactly as before and batches are sized by the chars -> tokens
+    estimate, so a tokenizer-less embedder's documents -- and so its vectors -- are unchanged. The
+    one probe call initializes a local model, which the embedding that follows needs anyway."""
     counter = getattr(embedder, "count_tokens", None)
-    if not callable(counter):
-        return estimate_tokens
+    if not callable(counter) or counter("") is None:
+        return None
+
     def count(text: str) -> int:
-        tokens = counter(text)
-        return estimate_tokens(text) if tokens is None else int(tokens)
+        return int(counter(text))
     return count
 
 
@@ -378,8 +380,11 @@ def embed_graph(
     # Token-exact document and batch budgeting (#882): trim each document to the embedder's own
     # token budget and carry its real token count into the batcher, so attention memory tracks
     # tokens rather than chars (dense CJK text can be ~3x the tokens per char the old char cap
-    # assumed). An embedder without a tokenizer falls back to the chars -> tokens estimate.
-    count_tokens = _token_counter(embedder)
+    # assumed). An embedder without a tokenizer keeps the character cap, and its batches are sized
+    # by the chars -> tokens estimate. Probed only when there is something to embed, so a no-op run
+    # never loads a model.
+    count_tokens = _token_counter(embedder) if (pending or containers) else None
+    measure = count_tokens or estimate_tokens
 
     # (kind_label, node_id, document text, content fingerprint observed at scan time, tokens). The
     # fingerprint rides along so the write can drop a vector whose node changed underneath it.
@@ -389,7 +394,7 @@ def embed_graph(
                                   count_tokens=count_tokens)
         if document:
             documents.append((kind_label, node_id, document, props.get("_fingerprint"),
-                              count_tokens(document)))
+                              measure(document)))
     for kind_label, node_id, props in containers:
         mem = members.get(node_id)
         if not mem and not (props.get("doc") or "").strip():
@@ -397,7 +402,7 @@ def embed_graph(
         document = build_document(kind_label, props, members=mem, count_tokens=count_tokens)
         if document:
             documents.append((kind_label, node_id, document, props.get("_fingerprint"),
-                              count_tokens(document)))
+                              measure(document)))
 
     scanned = len(pending) + len(containers)
     logger.info(
