@@ -294,3 +294,103 @@ def test_embedder_without_tokenizer_keeps_the_character_cap(monkeypatch):
     embed_worker.embed_graph(_Writer(), emb)
     assert emb.texts == [build_document("Function", props, node_id="f")]
     assert len(emb.texts[0]) == MAX_CHARS
+
+
+class _StubEmbeddingWriter:
+    SHARED_EMBEDDING_LABEL = "Embeddable"
+    EMBEDDING_PROPERTY = "embedding"
+    FULLTEXT_PROPERTIES = ("name", "doc")
+
+    def recorded_embed_models(self):
+        return set()
+
+    def vector_index_dim(self):
+        return None
+
+    def stored_vector_dim(self):
+        return 0
+
+    def stamp_embed_model(self, model_id):
+        pass
+
+    def write_embeddings(self, rows, member_revisions=None):
+        return len(rows)
+
+    def create_vector_index(self, *args):
+        pass
+
+    def create_fulltext_index(self, *args):
+        pass
+
+    def await_indexes(self, *args):
+        return True
+
+
+def test_bare_containers_do_not_initialize_the_tokenizer(monkeypatch):
+    """Only bare containers pending (no members, no doc) means there is no embedding work; the run
+    must stay a no-op and never probe the embedder's tokenizer (which would load a local model)."""
+    from auryn.core.embeddings import worker as embed_worker
+
+    class _ExplodingEmbedder:
+        model_id = "bare-container-test"
+        dim = 3
+
+        def count_tokens(self, text):
+            raise ImportError("tokenizer setup should not run")
+
+        def embed(self, texts):
+            raise AssertionError("no documents should be embedded")
+
+    containers = [
+        ("File", "bare", {"name": "empty", "doc": "", "_fingerprint": None, "_embedding_member_rev": 0}),
+        ("File", "blank", {"name": "blank-doc", "doc": "  \n", "_fingerprint": None,
+                           "_embedding_member_rev": 0}),
+    ]
+    monkeypatch.setattr(embed_worker, "_scan_pending", lambda writer, labels: [])
+    monkeypatch.setattr(embed_worker, "_scan_pending_containers", lambda writer, labels: containers)
+    monkeypatch.setattr(embed_worker, "_gather_type_members", lambda writer, items: {})
+    monkeypatch.setattr(embed_worker, "_gather_container_members", lambda writer, items: {})
+
+    stats = embed_worker.embed_graph(_StubEmbeddingWriter(), _ExplodingEmbedder())
+
+    assert stats.scanned == 2
+    assert stats.embedded == 0
+
+
+def test_eligible_containers_still_count_tokens_and_embed(monkeypatch):
+    """Filtering bare containers must keep token counting for containers that do have a doc or
+    member inventory."""
+    from auryn.core.embeddings import worker as embed_worker
+
+    class _CountingEmbedder:
+        model_id = "container-token-test"
+        dim = 3
+
+        def __init__(self):
+            self.token_calls = 0
+            self.texts: list[str] = []
+
+        def count_tokens(self, text):
+            self.token_calls += 1
+            return len(text.split())
+
+        def embed(self, texts):
+            self.texts.extend(texts)
+            return [[1.0, 2.0, 3.0] for _ in texts]
+
+    containers = [
+        ("File", "bare", {"name": "empty", "doc": "", "_fingerprint": None, "_embedding_member_rev": 0}),
+        ("File", "documented", {"name": "documented", "doc": "Has some documentation.",
+                                "_fingerprint": None, "_embedding_member_rev": 0}),
+    ]
+    monkeypatch.setattr(embed_worker, "_scan_pending", lambda writer, labels: [])
+    monkeypatch.setattr(embed_worker, "_scan_pending_containers", lambda writer, labels: containers)
+    monkeypatch.setattr(embed_worker, "_gather_type_members", lambda writer, items: {})
+    monkeypatch.setattr(embed_worker, "_gather_container_members", lambda writer, items: {})
+
+    emb = _CountingEmbedder()
+    stats = embed_worker.embed_graph(_StubEmbeddingWriter(), emb)
+
+    assert stats.embedded == 1
+    assert emb.token_calls > 0
+    assert emb.texts == ["documented\nHas some documentation."]

@@ -376,6 +376,13 @@ def embed_graph(
     })
     members = _gather_type_members(writer, pending)
     members.update(_gather_container_members(writer, containers))
+    # A bare container (no member inventory and no doc) is never embedded; filter it out before
+    # probing the embedder's tokenizer so a run with only bare containers stays a model-free no-op.
+    eligible_containers = [
+        (kind_label, node_id, props)
+        for kind_label, node_id, props in containers
+        if members.get(node_id) or (props.get("doc") or "").strip()
+    ]
 
     # Token-exact document and batch budgeting (#882): trim each document to the embedder's own
     # token budget and carry its real token count into the batcher, so attention memory tracks
@@ -383,7 +390,7 @@ def embed_graph(
     # assumed). An embedder without a tokenizer keeps the character cap, and its batches are sized
     # by the chars -> tokens estimate. Probed only when there is something to embed, so a no-op run
     # never loads a model.
-    count_tokens = _token_counter(embedder) if (pending or containers) else None
+    count_tokens = _token_counter(embedder) if (pending or eligible_containers) else None
     measure = count_tokens or estimate_tokens
 
     # (kind_label, node_id, document text, content fingerprint observed at scan time, tokens). The
@@ -395,10 +402,8 @@ def embed_graph(
         if document:
             documents.append((kind_label, node_id, document, props.get("_fingerprint"),
                               measure(document)))
-    for kind_label, node_id, props in containers:
+    for kind_label, node_id, props in eligible_containers:
         mem = members.get(node_id)
-        if not mem and not (props.get("doc") or "").strip():
-            continue  # bare container (no inventory, no doc) -- nothing worth embedding
         document = build_document(kind_label, props, members=mem, count_tokens=count_tokens)
         if document:
             documents.append((kind_label, node_id, document, props.get("_fingerprint"),

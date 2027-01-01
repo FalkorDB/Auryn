@@ -342,6 +342,29 @@ def test_long_head_is_capped_by_tokens_even_with_a_body():
     assert doc.startswith("f\n")
 
 
+def test_huge_source_is_tokenized_only_through_bounded_prefixes():
+    """#882 review: `_assemble_tokens` must not join and tokenize an entire huge source before the
+    token cap can apply. Both the head+body loop and the headless `_fit_tokens` path hand the
+    tokenizer only bounded prefixes."""
+    from auryn.core.embeddings.documents import MAX_TOKENS, _MAX_TOKENIZE_CHARS
+
+    source = "x" * 200_000
+    for base_props in ({"name": "f", "doc": "d"}, {"name": "", "doc": ""}):
+        seen: list[int] = []
+
+        def counter(text: str) -> int:
+            seen.append(len(text))
+            return (len(text) + 3) // 4  # ~4 chars/token
+
+        doc = build_document(
+            "Function", {**base_props, "source": source}, count_tokens=counter,
+        )
+        assert doc
+        assert max(seen) <= _MAX_TOKENIZE_CHARS
+        assert max(seen) < len(source)
+        assert (len(doc) + 3) // 4 <= MAX_TOKENS
+
+
 def test_estimate_tokens_maps_max_chars_to_max_tokens():
     assert estimate_tokens("") == 0
     assert estimate_tokens("x" * MAX_CHARS) == MAX_TOKENS

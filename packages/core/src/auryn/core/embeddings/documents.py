@@ -115,6 +115,11 @@ _MAX_TRIM_ATTEMPTS = 32
 """Upper bound on measured candidate probes while trimming, so a pathological tokenizer cannot
 turn one document into thousands of tokenizations."""
 
+_MAX_TOKENIZE_CHARS = MAX_CHARS * 2
+"""Hard cap on the characters handed to a tokenizer in any one document probe (~2x the nominal
+8,000-char / 2,200-token document). An oversized source is sliced to a bounded prefix before it is
+joined or measured, so tokenization never runs over the whole source just to enforce the cap."""
+
 _PROPORTIONAL_PROBES = _MAX_TRIM_ATTEMPTS // 2
 """Probes spent on proportional shrinking before the remaining ones halve the prefix length. A run
 of whitespace (or other characters that add no tokens) can make proportional progress tiny; halving
@@ -168,13 +173,35 @@ def _trim_measured(candidate_at: Callable[[int], str], n: int,
     return None
 
 
+def _join_limited(limit: int, *parts: str) -> str:
+    """`_join(*parts).strip()` capped to at most `limit` characters without first copying every
+    oversized part: pieces are sliced as they are appended, so a huge source/doc is never copied in
+    full just to take a bounded prefix."""
+    out: list[str] = []
+    used = 0
+    for part in parts:
+        if not part or used >= limit:
+            continue
+        if out:
+            out.append("\n")
+            used += 1
+            if used >= limit:
+                break
+        take = min(len(part), limit - used)
+        out.append(part[:take])
+        used += take
+    return "".join(out).strip()
+
+
 def _fit_tokens(text: str, count_tokens: Callable[[str], int], max_tokens: int) -> str:
     """A stripped prefix of `text` whose measured token count is <= `max_tokens`, or "" when none
-    is found within the probe bound. Each candidate is stripped BEFORE measuring (stripping can
+    is found within the probe bound. The text is first bounded to `_MAX_TOKENIZE_CHARS` so a huge
+    input is never tokenized in full. Each candidate is stripped BEFORE measuring (stripping can
     break a merged token and raise the count), and re-measured after every shrink: token counts are
     NOT monotonic in character-prefix length (a tokenizer can merge `a` + `b` + `c` into one `abc`
     token), so binary-searching on an over-budget prefix can discard a longer prefix that fits."""
-    return _trim_measured(lambda n: text[:n].strip(), len(text), count_tokens, max_tokens) or ""
+    bounded = text[:_MAX_TOKENIZE_CHARS]
+    return _trim_measured(lambda n: bounded[:n].strip(), len(bounded), count_tokens, max_tokens) or ""
 
 
 def _assemble_tokens(name: str, doc: str, body: str, count_tokens: Callable[[str], int],
@@ -184,13 +211,12 @@ def _assemble_tokens(name: str, doc: str, body: str, count_tokens: Callable[[str
     the embedder's tokenizer. The complete head (`name` + `doc`) is preserved whenever it fits;
     only the body is trimmed. A head that alone exceeds the budget is itself trimmed so no
     document can bypass the per-document attention-memory ceiling. Every returned candidate is
-    measured -- no prefix-monotonicity assumption (see `_trim_measured`)."""
-    full = _join(name, doc, body).strip()
-    if not full or count_tokens(full) <= max_tokens:
-        return full
-    head = _join(name, doc).strip()
+    measured -- no prefix-monotonicity assumption (see `_trim_measured`) -- and is built from a
+    prefix bounded to `_MAX_TOKENIZE_CHARS` so an oversized source is never copied or tokenized
+    whole before the cap applies (#882 review)."""
+    head = _join_limited(_MAX_TOKENIZE_CHARS, name, doc)
     if not head:
-        return _fit_tokens(full, count_tokens, max_tokens)
+        return _fit_tokens(body, count_tokens, max_tokens)
     head_tokens = count_tokens(head)
     if head_tokens > max_tokens:
         return _fit_tokens(head, count_tokens, max_tokens)
@@ -202,8 +228,12 @@ def _assemble_tokens(name: str, doc: str, body: str, count_tokens: Callable[[str
     if max_tokens - head_tokens <= 0:
         return head
     prefix = head + "\n"
+    body_limit = max(0, _MAX_TOKENIZE_CHARS - len(prefix))
+    if not body_limit:
+        return head
+    start_n = min(len(body), body_limit)
     trimmed = _trim_measured(
-        lambda n: (prefix + body[:n]).strip(), len(body), count_tokens, max_tokens,
+        lambda n: (prefix + body[:n]).strip(), start_n, count_tokens, max_tokens,
         fixed_tokens=head_tokens,
     )
     return trimmed if trimmed else head
