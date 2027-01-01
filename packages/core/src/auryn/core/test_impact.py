@@ -730,6 +730,17 @@ def _pytest_fixture_names(tree) -> set[str]:
     # ... or bound to something else, anywhere but in a function: at module level, in a class body (a
     # method's decorator may name the class's), by `global` in a function
     other: set[str] = {n for g in ast.walk(tree) if isinstance(g, (ast.Global, ast.Nonlocal)) for n in g.names}
+
+    def stores(expr) -> None:
+        """The names an expression assigns (`:=`), or whose attribute it does (`pytest.fixture = ...`)."""
+        for e in ast.walk(expr) if expr is not None else ():
+            if isinstance(e, ast.Attribute) and isinstance(e.ctx, ast.Store):
+                while isinstance(e, ast.Attribute):
+                    e = e.value
+                other.update([e.id] if isinstance(e, ast.Name) else [])
+            elif isinstance(e, ast.Name) and isinstance(e.ctx, ast.Store):
+                other.add(e.id)
+
     todo = list(tree.body)
     while todo:
         node = todo.pop()
@@ -752,6 +763,10 @@ def _pytest_fixture_names(tree) -> set[str]:
                     other.add(name)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             other.add(node.name)
+            a = node.args  # its header runs here (`def f(x=(fixture := ...))`), its body doesn't
+            for e in (*node.decorator_list, *a.defaults, *a.kw_defaults, node.returns,
+                      *(p.annotation for p in (*a.posonlyargs, *a.args, *a.kwonlyargs, a.vararg, a.kwarg) if p)):
+                stores(e)
         else:
             other |= {node.name} if isinstance(node, ast.ClassDef) else set()
             for child in ast.iter_child_nodes(node):
@@ -760,16 +775,11 @@ def _pytest_fixture_names(tree) -> set[str]:
                 elif isinstance(child, (ast.excepthandler, ast.match_case)):
                     todo += child.body
                     other |= {child.name} if getattr(child, "name", None) else set()
+                    stores(getattr(child, "type", None) or getattr(child, "guard", None))
                     other |= ({n for e in ast.walk(child.pattern) for n in (getattr(e, "name", None), getattr(e, "rest", None)) if n}
                               if isinstance(child, ast.match_case) else set())
-                else:  # a name assigned, or an attribute of it (`pytest.fixture = ...`)
-                    for e in ast.walk(child):
-                        if isinstance(e, ast.Attribute) and isinstance(e.ctx, ast.Store):
-                            while isinstance(e, ast.Attribute):
-                                e = e.value
-                            other |= {e.id} if isinstance(e, ast.Name) else set()
-                        elif isinstance(e, ast.Name) and isinstance(e.ctx, ast.Store):
-                            other.add(e.id)
+                else:
+                    stores(child)
 
     def resolved(d) -> str | None:
         d = d.func if isinstance(d, ast.Call) else d

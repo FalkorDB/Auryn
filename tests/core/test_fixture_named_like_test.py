@@ -208,7 +208,7 @@ def test_another_librarys_fixture_leaves_a_test_a_test():
             def test_a(): ...
     """) == set()
     # rebound in a class body, by a match pattern, in an except clause, by a function's `global`, by
-    # assigning to it, or maybe by a star import: not surely pytest's
+    # assigning to it (also in a function's header), or maybe by a star import: not surely pytest's
     for source in ["""
         from pytest import fixture
 
@@ -249,6 +249,14 @@ def test_another_librarys_fixture_leaves_a_test_a_test():
         pytest.fixture = lambda f: f
 
         @pytest.fixture
+        def test_a(): ...
+    """, """
+        from pytest import fixture
+
+        def helper(value=(fixture := lambda fn: fn)):
+            pass
+
+        @fixture
         def test_a(): ...
     """, """
         from pytest import fixture
