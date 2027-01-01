@@ -707,6 +707,31 @@ def looks_like_test_file(path: str) -> bool:
     return bool(_JS_TEST_FILE.search(path))
 
 
+
+def _pytest_fixture(decorators) -> bool:
+    """Whether a Python function's decorators make it a pytest fixture (@pytest.fixture,
+    @fixture, @pytest_asyncio.fixture, with or without arguments). pytest never collects a
+    fixture as a test, whatever its name."""
+    for d in decorators or ():
+        head = str(d).split("(", 1)[0].strip().lstrip("@")
+        if head == "fixture" or head.endswith(".fixture"):
+            return True
+    return False
+
+
+def _pytest_fixture_ids(graph, spans: Iterable[Span]) -> set[str]:
+    """Ids of the Python functions among spans that are pytest fixtures."""
+    ids = [s.id for s in spans if s.path.endswith(".py")]
+    out: set[str] = set()
+    for chunk in _chunks(ids):
+        for nid, decs in graph.ro_query(
+                "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.decorators",
+                {"ids": chunk}).result_set:
+            if _pytest_fixture(decs):
+                out.add(nid)
+    return out
+
+
 def looks_like_test(span: Span) -> bool:
     """A test the coverage map has not seen yet: a test-named function in a test file."""
     name = _PY_TEST_NAME if span.path.endswith(".py") else _TEST_NAME
@@ -3529,8 +3554,10 @@ def _tests_in_files(graph, spans: dict[str, list[Span]], files: Iterable[str],
     marked += [r for mid, tids in _rows(graph, "UNWIND $ids AS id MATCH (m:Module) WHERE m.path = id AND m.is_test = true "
                                               "RETURN m.id, m.test_ids", stored)
                if in_project(mid, project) for r in tids or ()] if stored else []
-    out = marked + [rid for f in files for s in spans.get(f, ()) if looks_like_test(s)
-                    for rid in _guessed_test_ids(s, spans[f])]
+    guessed = [s for f in files for s in spans.get(f, ()) if looks_like_test(s)]
+    fixtures = _pytest_fixture_ids(graph, guessed)
+    out = marked + [rid for s in guessed if s.id not in fixtures
+                    for rid in _guessed_test_ids(s, spans[s.path])]
     jvm = [s.id for f in files if f.endswith(CLASS_SOURCES) for s in spans.get(f, ())]
     out += [rid for ids in jvm_test_ids(graph, jvm, project).values() for rid in ids] if jvm else []
     jvm_files = [f for f in files if f.endswith(CLASS_SOURCES)]
@@ -8150,7 +8177,8 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
             select_direct_tests(listed.by_node[modules[path]], "new test file")
         elif looks_like_test_file(path) and (listed is None or not listed.covers(path)):
             select_direct_tests([path], "new test file")
-        elif not (_TEST_FILE_NAME.search(path) and any(looks_like_test(x) for x in spans.get(path, ()))):
+        elif not (_TEST_FILE_NAME.search(path) and any(
+                looks_like_test(x) and x.id not in _pytest_fixture_ids(graph, [x]) for x in spans.get(path, ()))):
             continue
         # (a test module no coverage run has seen, test_x.py: its tests are selected one by one below)
         test_files.add(path)
@@ -8815,7 +8843,9 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
                 continue
         # (a function defined inside a test is code that test runs: as any new code, below)
         # (not C#'s: a test is an attributed method, and `TestBase()` a constructor, below)
-        if guess and looks_like_test(s) and not s.path.endswith(_CLASS_LEVEL) and not _nested(s, spans.get(s.path, ())):
+        if (guess and looks_like_test(s) and not s.path.endswith(_CLASS_LEVEL)
+                and not _nested(s, spans.get(s.path, ()))
+                and not (s.path.endswith(".py") and s.id in _pytest_fixture_ids(graph, [s]))):
             rids = _guessed_test_ids(s, spans.get(s.path, ()))
             if rids:
                 select_direct_tests(rids, "new test")
