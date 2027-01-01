@@ -207,3 +207,47 @@ def test_another_librarys_fixture_leaves_a_test_a_test():
         else:
             def test_a(): ...
     """) == set()
+    # rebound in a class body, by a match pattern, in an except clause, by a function's `global`, or
+    # maybe by a star import: not surely pytest's
+    for source in ["""
+        from pytest import fixture
+
+        class TestK:
+            from app import fixture
+
+            @fixture
+            def test_a(self): ...
+    """, """
+        from pytest import fixture
+
+        match (lambda fn: fn):
+            case fixture:
+                @fixture
+                def test_a(): ...
+    """, """
+        from pytest import fixture
+
+        try:
+            pass
+        except Exception as fixture:
+            pass
+
+        @fixture
+        def test_a(): ...
+    """, """
+        import pytest
+
+        def setup():
+            global pytest
+            pytest = object()
+
+        @pytest.fixture
+        def test_a(): ...
+    """, """
+        from pytest import fixture
+        from app import *
+
+        @fixture
+        def test_a(): ...
+    """]:
+        assert _fixtures(source) == set(), source

@@ -722,12 +722,14 @@ _HEAD_FIXTURES: contextvars.ContextVar[tuple[object, dict[str, set[str] | None]]
 def _pytest_fixture_names(tree) -> set[str]:
     """The qualified names (`f`, `Class.f`) of a module's module- and class-level functions that a
     pytest fixture decorator decorates, its name resolved through the module's imports
-    (`from pytest import fixture`, `import pytest as pt`). A name the module also binds to anything
-    else is not pytest's, nor a function the module also defines undecorated."""
+    (`from pytest import fixture`, `import pytest as pt`). A name also bound to anything else outside
+    a function is not pytest's, nor is a function the module also defines undecorated."""
     import ast
 
-    bound: dict[str, str] = {}  # a module-level name -> the pytest name it is bound to
-    other: set[str] = set()  # ... or bound to something else
+    bound: dict[str, str] = {}  # a name -> the pytest name it is bound to
+    # ... or bound to something else, anywhere but in a function: at module level, in a class body (a
+    # method's decorator may name the class's), by `global` in a function
+    other: set[str] = {n for g in ast.walk(tree) if isinstance(g, (ast.Global, ast.Nonlocal)) for n in g.names}
     todo = list(tree.body)
     while todo:
         node = todo.pop()
@@ -742,18 +744,24 @@ def _pytest_fixture_names(tree) -> set[str]:
         elif isinstance(node, ast.ImportFrom):
             for a in node.names:
                 name = a.asname or a.name
+                if name == "*":  # any name may be rebound
+                    return set()
                 if not node.level and (node.module or "").split(".")[0] in _PYTEST_MODULES:
                     bound[name] = f"{node.module}.{a.name}"
                 else:
                     other.add(name)
-        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
             other.add(node.name)
         else:
+            other |= {node.name} if isinstance(node, ast.ClassDef) else set()
             for child in ast.iter_child_nodes(node):
                 if isinstance(child, ast.stmt):
                     todo.append(child)
                 elif isinstance(child, (ast.excepthandler, ast.match_case)):
                     todo += child.body
+                    other |= {child.name} if getattr(child, "name", None) else set()
+                    other |= ({n for e in ast.walk(child.pattern) for n in (getattr(e, "name", None), getattr(e, "rest", None)) if n}
+                              if isinstance(child, ast.match_case) else set())
                 else:
                     other |= {e.id for e in ast.walk(child) if isinstance(e, ast.Name) and isinstance(e.ctx, ast.Store)}
 
