@@ -197,3 +197,13 @@ def test_another_librarys_fixture_leaves_a_test_a_test():
         @fixture
         def test_a(): ...
     """) == set()
+    # defined twice, a fixture on one branch only: a test on the other
+    assert _fixtures("""
+        import pytest
+
+        if SLOW:
+            @pytest.fixture
+            def test_a(): ...
+        else:
+            def test_a(): ...
+    """) == set()

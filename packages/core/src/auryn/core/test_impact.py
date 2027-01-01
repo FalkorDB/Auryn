@@ -723,7 +723,7 @@ def _pytest_fixture_names(tree) -> set[str]:
     """The qualified names (`f`, `Class.f`) of a module's module- and class-level functions that a
     pytest fixture decorator decorates, its name resolved through the module's imports
     (`from pytest import fixture`, `import pytest as pt`). A name the module also binds to anything
-    else is not pytest's."""
+    else is not pytest's, nor a function the module also defines undecorated."""
     import ast
 
     bound: dict[str, str] = {}  # a module-level name -> the pytest name it is bound to
@@ -767,8 +767,10 @@ def _pytest_fixture_names(tree) -> set[str]:
             return None
         return ".".join([bound[d.id], *reversed(parts)])
 
-    return {q for q, fn in _import_time_functions(tree, qualified=True)
-            if any(resolved(d) in _PYTEST_FIXTURES for d in fn.decorator_list)}
+    fixture, plain = set(), set()  # (two branches of an `if` may define one name, one a fixture: a test)
+    for q, fn in _import_time_functions(tree, qualified=True):
+        (fixture if any(resolved(d) in _PYTEST_FIXTURES for d in fn.decorator_list) else plain).add(q)
+    return fixture - plain
 
 
 def _head_fixtures(root, cache: dict[str, set[str] | None], path: str) -> set[str] | None:
