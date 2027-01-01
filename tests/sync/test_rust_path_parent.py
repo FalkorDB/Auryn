@@ -90,3 +90,26 @@ def test_rust_path_parent_alias_gains_the_missing_method(tmp_path, falkordb_conn
 
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, added, first],
                     project="path-parent-alias", label="Rust path parent alias", check_hop=check)
+
+
+def test_path_loaded_impl_resync_moves_method_to_declaring_parent(tmp_path, falkordb_connection):
+    repo = GitRepo.init(tmp_path / "repo")
+    owner = "pub struct T; impl T { fn read(&self) {} }\n"
+    load = '#[path = "wire.rs"] mod child;\n'
+    child = "use super::*; impl T { fn audit(&self) { self.read(); } }\n"
+    first = repo.write({
+        "src/lib.rs": "mod a; mod z;", "src/a.rs": owner, "src/z.rs": owner + load, "src/wire.rs": child,
+    }).commit("z loads the impl")
+    edit = repo.write({"src/wire.rs": child + "\n"}).commit("only the impl changes")
+    moved = repo.write({"src/a.rs": owner + load, "src/z.rs": owner}).commit("a loads the impl")
+
+    def check(graph, ref):
+        prefix = "a" if ref == moved else "z"
+        rows = graph.ro_query(
+            "MATCH (src:Method {name:'audit'})-[:CALLS]->(dst:Method {name:'read'}) RETURN src.id, dst.id"
+        ).result_set
+        assert len(rows) == 1
+        assert all(f"/module/{prefix}.struct.t.method." in item for item in rows[0])
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, edit, moved, first],
+                    project="impl-parent", label="Rust impl parent", check_hop=check)

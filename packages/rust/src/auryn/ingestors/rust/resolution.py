@@ -316,6 +316,7 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
         type_index[e.name].append(e)
     project_modules = {segment for _mid, segment, _dotted, _decl in c.module_nodes}
 
+    _, path_parents = _index_path_modules(raw_files, project_id, type_index)
     out: list[CallableLocation] = []
 
     def add(node_id: str, label: str, file_id: str, raw) -> None:
@@ -332,14 +333,8 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
             continue
         for m in e.raw.trait_methods:
             add(ids.method_id(e.type_id, m.name, [p.type for p in m.parameters]), "Method", e.file_id, m)
-    # An `impl` on an alias of a project type (`impl Default for CowBTree` with `type CowBTree = PageTree<..>`)
-    # binds to the aliased type. The foreign-path check ignores aliases, so an alias of a FOREIGN type
-    # (`type Map = HashMap<..>`) still lands its impl methods on a foreign-type stub, as before aliases.
-    no_alias_index = _without_aliases(type_index)
-    for impl_file_id, impl_scope_id, impl, impl_uses in c.impls:
-        qualified, explicit = _foreign_type_qualified(impl, impl_uses, no_alias_index, project_modules)
-        owner, walk = (None, _AliasWalk()) if explicit else _bind_type(
-            _resolve_impl_owner(impl, impl_scope_id, impl_uses, type_index), type_index, project_modules)
+    for (impl_file_id, _, impl, _), owner, walk, qualified in _bound_impls(
+            c, type_index, project_modules, path_parents):
         if owner is None:
             # Foreign-type impl (#861): key the methods under the SAME per-crate stub id the full
             # pass authors, so deep-pass CALLS edges land on the real nodes (byte-identical ids).
@@ -472,17 +467,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             type_by_id[e.type_id] = e
             if e.kind == "Struct":
                 type_fields.setdefault(e.type_id, {f.name: f.type for f in e.raw.fields if f.type})
-    # A `#[path = "actual.rs"] mod logical;` module's items are keyed by their file's path (`actual`), but
-    # code names them through `logical`: index them under the declared module too.
-    module_aliases = [pair for rf in raw_files for pair in path_module_aliases(rf, project_id)]
-    if seed is not None:
-        module_aliases += seed.path_modules
-    path_parents: dict[str, set[str]] = defaultdict(set)
-    for declared, loaded in module_aliases:
-        parent = _module_scope_of(["super"], declared)
-        if parent:
-            path_parents[loaded].add(parent)
-    _alias_scopes(type_index, module_aliases, lambda e, scope: replace(e, scope_id=scope), lambda e: e.scope_id)
+    module_aliases, path_parents = _index_path_modules(raw_files, project_id, type_index, seed)
 
     callables: list[_Callable] = []
     # name -> (owner_id, mid, owner_name, param_count, takes_self, reach) -- param_count excludes `self`,
@@ -512,17 +497,8 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     impl_methods: list[tuple] = []  # (owner, RawImpl, impl_file_id, impl scope id, impl uses) for IMPLEMENTS pass
     foreign_stubs: dict[str, tuple[_TypeEntry, str, str]] = {}  # stub id -> (entry, qualified, origin)
     foreign_defs: set[tuple[str, str]] = set()  # (file_id, stub_id): File-DEFINES provenance (ADR 0005)
-    # An `impl` on an alias of a project type (`impl Default for CowBTree` with `type CowBTree = PageTree<..>`)
-    # binds to the aliased type. The foreign-path check ignores aliases, so an alias of a FOREIGN type
-    # (`type Map = HashMap<..>`) still lands its impl methods on a foreign-type stub, as before aliases.
-    no_alias_index = _without_aliases(type_index)
-    for impl_file_id, impl_scope_id, impl, impl_uses in c.impls:
-        qualified, explicit = _foreign_type_qualified(impl, impl_uses, no_alias_index, project_modules)
-        # A project type wins ONLY for a non-explicit (bare, non-use-bound) name -- an ordinary
-        # inherent/trait impl on a local type. An explicitly qualified/`use`-bound foreign target
-        # skips the project lookup so a same-named project type can't capture its methods (#886).
-        owner, walk = (None, _AliasWalk()) if explicit else _bind_type(
-            _resolve_impl_owner(impl, impl_scope_id, impl_uses, type_index), type_index, project_modules)
+    for (impl_file_id, impl_scope_id, impl, impl_uses), owner, walk, qualified in _bound_impls(
+            c, type_index, project_modules, path_parents):
         if owner is None:
             if qualified is None or not impl.methods:
                 continue  # blanket/primitive/project-dangling impl, or nothing to land -- as before
@@ -744,6 +720,22 @@ def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
             if target_dotted and target_scope != declared:
                 out.append((declared, target_scope))
     return out
+
+
+def _index_path_modules(raw_files, project_id, type_index, seed=None):
+    """Both the node writer and the SCIP join must see the same names for path-loaded types."""
+    # A `#[path = "actual.rs"] mod logical;` module's items are keyed by their file's path (`actual`), but
+    # code names them through `logical`: index them under the declared module too.
+    module_aliases = [pair for rf in raw_files for pair in path_module_aliases(rf, project_id)]
+    if seed is not None:
+        module_aliases += seed.path_modules
+    path_parents: dict[str, set[str]] = defaultdict(set)
+    for declared, loaded in module_aliases:
+        parent = _module_scope_of(["super"], declared)
+        if parent:
+            path_parents[loaded].add(parent)
+    _alias_scopes(type_index, module_aliases, lambda e, scope: replace(e, scope_id=scope), lambda e: e.scope_id)
+    return module_aliases, path_parents
 
 
 def _alias_scopes(index: dict, aliases, renamed, scope_of) -> None:
@@ -1017,7 +1009,8 @@ def _direct_parents(scope_id: str, prefix: list[str], path_parents: dict[str, se
     return parents
 
 
-def _type_binding(name, path, scope_id, uses, type_index, path_parents) -> tuple[_TypeEntry | None, bool, str]:
+def _type_binding(name, path, scope_id, uses, type_index, path_parents, *,
+                  impl_owner=False) -> tuple[_TypeEntry | None, bool, str]:
     """(Target, bound by the declaring parent, the name bound) for a type or path qualifier. A
     file loaded with #[path] keeps its physical id, but `super::T` (also `super::m::T`, or `m::T`
     under `use super::m`) reads the declaring module, as `crate::<declaring>::T` would. An
@@ -1040,6 +1033,10 @@ def _type_binding(name, path, scope_id, uses, type_index, path_parents) -> tuple
                 return None, True, name
             matches = {e.type_id: e for e in type_index.get(leaf, ()) if e.scope_id in parents}
             if not matches:
+                # A reimport through an intermediate loader can hide an enclosing
+                # type. Preserve an impl's lexical lookup before a global name guess.
+                if impl_owner:
+                    break
                 return _resolve_target(leaf, type_index, next(iter(parents))), False, leaf
             return (next(iter(matches.values())) if len(matches) == 1 else None), True, leaf
     return _resolve_target(name, type_index, scope_id, path, uses), False, name
@@ -1054,10 +1051,31 @@ def _std_rooted(path: str, uses) -> bool:
     return bool(bound) and bound.split("::", 1)[0] in _STDLIB_ROOTS
 
 
-def _resolve_impl_owner(impl, scope_id: str, uses, type_index) -> _TypeEntry | None:
-    """The project type an `impl` block's `Self` names, read from the block's own lexical scope:
-    `impl crate::a::Cfg` in `b` is `a`'s Cfg, a bare `impl Cfg` is the one `b` defines or imports."""
-    return _resolve_target(impl.type_name, type_index, scope_id, impl.type_path, uses)
+def _bound_impls(collected, type_index, project_modules, path_parents):
+    """Share impl owner selection between the fast pass and deep callable locations."""
+    # An impl on a project alias binds to the aliased type. An alias of a foreign
+    # type still gets a stub, so the foreign-path check ignores aliases.
+    no_alias_index = _without_aliases(type_index)
+    for entry in collected.impls:
+        _, scope_id, impl, uses = entry
+        qualified, explicit = _foreign_type_qualified(impl, uses, no_alias_index, project_modules)
+        if explicit:  # a qualified foreign target beats a same-named project type (#886)
+            yield entry, None, _AliasWalk(), qualified
+            continue
+        name, path = impl.type_name, impl.type_path
+        # A bare impl in a #[path] child can import its owner's type from the
+        # declaring module through a glob. Local items and explicit imports win.
+        if (scope_id in path_parents and not path and "super::*" in uses
+                and not _use_path_for(name, uses)
+                and not any(e.scope_id == scope_id for e in type_index.get(name, ()))
+                and any(e.scope_id in path_parents[scope_id] for e in type_index.get(name, ()))):
+            path = f"super::{name}"
+        target, parent_bound, _ = _type_binding(name, path, scope_id, uses, type_index, path_parents,
+                                                impl_owner=True)
+        if parent_bound and target is None:
+            continue  # competing parents or imports cannot justify even a foreign stub
+        owner, walk = _bind_type(target, type_index, project_modules, path_parents)
+        yield entry, owner, walk, qualified
 
 
 def _module_scope_of(segs, scope_id: str, *, rooted: bool = False) -> str | None:

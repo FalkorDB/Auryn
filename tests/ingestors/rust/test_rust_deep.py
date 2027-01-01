@@ -432,3 +432,75 @@ def test_deep_inline_resolves_calls_end_to_end(graph, tmp_path):
     # deep resolution zeroes the fast pass's incompleteness count
     r = graph.ro_query("MATCH (f:Function {name:'via_generic'}) RETURN f.unresolved_calls").result_set
     assert r and r[0][0] == 0
+
+
+@pytest.mark.parametrize("imports,owner", [
+    ("use super::*;", "Repair"),
+    ("use super::Repair;", "Repair"),
+    ("", "super::Repair"),
+])
+def test_path_loaded_impl_uses_same_owner_for_locations_and_calls(imports, owner):
+    # The logical path delivery::pattern and the physical file wire.rs name the same
+    # type. The impl in check.rs also reads its parent through a path attribute.
+    files = {
+        "src/lib.rs": "mod a { pub struct Repair; } mod delivery;",
+        "src/delivery.rs": """
+            #[path = "wire.rs"] mod pattern;
+            impl pattern::Repair { fn read(&self) { self.interpret(); } }
+            fn report(r: &pattern::Repair) { r.read(); }
+        """,
+        "src/wire.rs": """
+            pub(super) struct Repair;
+            impl Repair { pub(super) fn interpret(&self) {} }
+            #[path = "check.rs"] mod check;
+        """,
+        "src/check.rs": f"{imports} impl {owner} {{ fn audit(&self) {{ self.read(); }} }}",
+    }
+    raws = [parse_source(source.encode(), path) for path, source in files.items()]
+    proj = project_id("paths")
+    items = list(resolution.resolve(raws, proj))
+    methods = {item.properties["name"]: item.key["id"] for item in items
+               if getattr(item, "label", None) == "Method"}
+    locs = {loc.name: loc for loc in resolution.callable_locations(raws, proj)}
+    for name, path in (("read", "src/delivery.rs"), ("interpret", "src/wire.rs"), ("audit", "src/check.rs")):
+        assert methods[name].endswith(f"/module/wire.struct.repair.method.{name}()")
+        assert locs[name].id == methods[name]
+        assert locs[name].rel_path == path
+    assert {(e.from_key["id"], e.to_key["id"]) for e in items if getattr(e, "rel_type", None) == "CALLS"} == {
+        (locs[src].id, locs[dst].id) for src, dst in (("report", "read"), ("read", "interpret"), ("audit", "read"))
+    }
+
+
+def test_path_loaded_impl_respects_shadowing_and_ambiguous_loaders():
+    files = {
+        "src/lib.rs": "mod a; mod z;",
+        "src/a.rs": 'pub struct T; #[path = "wire.rs"] mod child;',
+        "src/z.rs": 'pub struct T; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": "use super::*; impl T { fn ambiguous(&self) {} }",
+    }
+    proj = project_id("paths")
+    for local in ("", "struct T;"):
+        raw = [parse_source((source + (local if path == "src/wire.rs" else "")).encode(), path)
+               for path, source in files.items()]
+        ids = [loc.id for loc in resolution.callable_locations(raw, proj)]
+        assert ids == [n.key["id"] for n in resolution.resolve(raw, proj) if getattr(n, "label", None) == "Method"]
+        if local:
+            assert len(ids) == 1 and ids[0].endswith("wire.struct.t.method.ambiguous()")
+        else:
+            assert not ids
+
+
+def test_path_loaded_impl_keeps_enclosing_owner_through_reimport():
+    # middle imports Session from its parent instead of defining another type.
+    # Searching the entire project by name here used to let a::Session win.
+    files = {
+        "src/lib.rs": "mod a { pub struct Session; } mod z;",
+        "src/z.rs": "pub struct Session; mod middle;",
+        "src/z/middle.rs": 'use super::Session; #[path = "extra.rs"] mod child;',
+        "src/z/extra.rs": "use super::Session; impl Session { fn observe(&self) {} }",
+    }
+    raws = [parse_source(source.encode(), path) for path, source in files.items()]
+    proj = project_id("paths")
+    (loc,) = resolution.callable_locations(raws, proj)
+    assert loc.id.endswith("/module/z.struct.session.method.observe()")
+    assert [n.key["id"] for n in resolution.resolve(raws, proj) if getattr(n, "label", None) == "Method"] == [loc.id]
