@@ -44,9 +44,9 @@ this folder or when started by hand. For one project
 (it works in `tia-work/`, which it deletes first; `--work` names another folder):
 
 ```bash
-rm -rf results && mkdir -p results/httpx   # an older result would be judged as this run's
-uv run python benchmarks/tia_projects/replay.py httpx --auryn "$PWD/.venv/bin/auryn" --out results/httpx/result.json &&
-uv run python benchmarks/tia_projects/gate.py results   # a project with no result counts as failed
+out="$(mktemp -d)" && mkdir "$out/httpx" &&
+uv run python benchmarks/tia_projects/replay.py httpx --auryn "$PWD/.venv/bin/auryn" --out "$out/httpx/result.json" &&
+uv run python benchmarks/tia_projects/gate.py "$out"   # a project with no result counts as failed
 ```
 
 After a release, its numbers go into `history.json` (the line the run's `gate` job prints), and the next
