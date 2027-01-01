@@ -295,8 +295,8 @@ class _FakeResult:
 
 
 class _FakeEndpointGraphWriter:
-    """Minimal GraphWriter double for _prune_stale_endpoint_edges that evaluates both the old
-    raw `STARTS WITH $p` query shape and the `_owned_ids` (`$own` / `$sub` / `$dot`) shape."""
+    """Minimal GraphWriter double for _prune_stale_endpoint_edges that evaluates the
+    `_owned_ids` (`$own` / `$sub` / `$dot`) filter shape."""
 
     def __init__(
         self,
@@ -312,13 +312,11 @@ class _FakeEndpointGraphWriter:
 
     @staticmethod
     def _matches(node_id: str, params: dict) -> bool:
-        if "sub" in params and "dot" in params:
-            return (
-                node_id == params.get("own")
-                or node_id.startswith(params["sub"])
-                or node_id.startswith(params["dot"])
-            )
-        return node_id.startswith(params["p"])
+        return (
+            node_id == params["own"]
+            or node_id.startswith(params["sub"])
+            or node_id.startswith(params["dot"])
+        )
 
     def ro_query(self, q: str, params: dict | None = None) -> _FakeResult:
         params = params or {}
@@ -417,8 +415,9 @@ def test_prune_stale_endpoint_edges_fileless_cleanup_preserves_nested_project():
 
 
 def test_resync_parent_project_preserves_nested_project_endpoint_edges(origin_repo, graph, tmp_path):
-    """End-to-end FalkorDB regression test for #1289: resyncing parent `csharp://app` must
-    leave nested `csharp://app/lib`'s EXPOSES_ENDPOINT and RETURNS edges intact."""
+    """End-to-end FalkorDB regression test for #1289: resyncing parent `csharp://app` backward
+    must prune `csharp://app`'s own stale endpoint edges while leaving nested `csharp://app/lib`'s
+    EXPOSES_ENDPOINT and RETURNS edges intact."""
     origin_path, first_commit, second_commit = origin_repo
     writer = GraphWriter(graph)
     cache_root = tmp_path / "cache"
@@ -430,10 +429,16 @@ def test_resync_parent_project_preserves_nested_project_endpoint_edges(origin_re
         repo_uri=str(origin_path), project_name="app", workers=1
     )
 
-    # Ingest nested `csharp://app/lib` with its WidgetsController endpoint, then parent `csharp://app`
+    # Ingest nested `csharp://app/lib` and parent `csharp://app` with endpoints, then resync parent
+    # backward to `first_commit` (no controller/endpoints).
     sync(writer, nested_cfg, ref=second_commit, cache_root=cache_root, engine="treesitter")
+    sync(writer, parent_cfg, ref=second_commit, cache_root=cache_root, engine="treesitter")
     sync(writer, parent_cfg, ref=first_commit, cache_root=cache_root, engine="treesitter")
 
+    assert graph.query(
+        "MATCH (m:Method)-[:EXPOSES_ENDPOINT]->(e:APIEndpoint) "
+        "WHERE m.id STARTS WITH 'csharp://app/ns/' RETURN count(e)"
+    ).result_set == [[0]]
     assert graph.query(
         "MATCH (m:Method)-[:EXPOSES_ENDPOINT]->(e:APIEndpoint) "
         "WHERE m.id STARTS WITH 'csharp://app/lib/' RETURN count(e)"
