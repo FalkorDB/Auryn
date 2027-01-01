@@ -5,6 +5,13 @@ so only the vector-shaping/plumbing logic is exercised.
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+from auryn.core import plugins
 from auryn.core.embeddings import build_document, get_embedder, known_dim
 from auryn.core.embeddings import embedder as embedder_mod
 from auryn.core.embeddings.documents import MAX_CHARS, is_embeddable
@@ -52,8 +59,6 @@ def test_model_size_lookup_ignores_case_as_fastembed_does(monkeypatch):
     class _FakeFastembed:
         TextEmbedding = _FakeTextEmbedding
 
-    import auryn.core.plugins as plugins
-
     monkeypatch.setattr(plugins, "ensure_importable", lambda *a, **k: _FakeFastembed)
     assert known_dim("baai/bge-large-en-v1.5") == known_dim("BAAI/bge-large-en-v1.5") == 1024
 
@@ -91,6 +96,38 @@ def test_fastembed_embed_query_falls_back_to_embed(monkeypatch):
     fake = _FakeModel()  # no query_embed attribute -> symmetric fallback
     monkeypatch.setattr(emb, "_ensure_model", lambda: fake)
     assert emb.embed_query("hello") == [0.0, 1.0, 2.0]
+
+
+def test_the_model_is_kept_in_auryns_cache_folder(monkeypatch, tmp_path):
+    """Regression: the model went to the system's temp folder, fastembed's default. macOS deletes a file
+    there after 3 days without use, so the model was downloaded again and again. The user's own
+    FASTEMBED_CACHE_PATH still wins."""
+    folders = []
+
+    class _FakeFastembed:
+        @staticmethod
+        def TextEmbedding(model_name, cache_dir=None):
+            if cache_dir is None:  # as fastembed picks it (define_cache_dir)
+                cache_dir = os.environ.get("FASTEMBED_CACHE_PATH", Path(tempfile.gettempdir()) / "fastembed_cache")
+            folders.append(Path(cache_dir))
+            return _FakeModel()
+
+    monkeypatch.setattr(plugins, "ensure_importable", lambda *a, **k: _FakeFastembed)
+    monkeypatch.setenv("AURYN_CACHE_HOME", str(tmp_path / "cache"))
+    monkeypatch.delenv("FASTEMBED_CACHE_PATH", raising=False)
+    FastEmbedEmbedder().embed(["a"])
+    monkeypatch.setenv("FASTEMBED_CACHE_PATH", str(tmp_path / "mine"))
+    FastEmbedEmbedder().embed(["a"])
+    assert folders == [tmp_path / "cache" / "models", tmp_path / "mine"]
+
+
+def test_loading_the_model_does_not_need_git():
+    """`auryn embed` works on a machine without git, where GitPython doesn't import."""
+    code = ("import sys, types; from auryn.core.embeddings.embedder import FastEmbedEmbedder;"
+            "sys.modules['fastembed'] = types.SimpleNamespace(TextEmbedding=lambda **kwargs: None);"
+            "FastEmbedEmbedder()._ensure_model(); assert 'git' not in sys.modules")
+    out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert out.returncode == 0, out.stderr
 
 
 # -- document assembler ----------------------------------------------------------------------

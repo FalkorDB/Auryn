@@ -130,6 +130,33 @@ def test_hybrid_degrades_to_lexical_without_embedder(writer):
     assert "connect" in [h["id"] for h in hits]
 
 
+def test_hybrid_leaves_the_model_alone_until_there_are_vectors(writer):
+    """Regression: the query was embedded before anything looked for vectors, so a search of a graph
+    without any loaded the model (the first time: installed and downloaded it) and found nothing with it."""
+    asked = []
+
+    class Watched(FakeEmbedder):
+        def embed_query(self, text):
+            asked.append(text)
+            return super().embed_query(text)
+
+    def search():
+        notes = []
+        hits = hybrid_search(writer, Watched(), "database connection", k=4, notes=notes)
+        return {h["id"] for h in hits}, notes
+
+    _seed(writer)
+    build_lexical_index(writer)
+    found, notes = search()
+    assert asked == [] and found == {"connect", "Connection"}
+    assert len(notes) == 1 and "no embeddings yet" in notes[0]  # why these are keyword matches only
+
+    embed_graph(writer, FakeEmbedder())
+    found, notes = search()
+    assert asked == ["database connection"] and notes == []
+    assert found > {"connect", "Connection"}  # the vector ranker adds its neighbours
+
+
 def test_hybrid_degrades_to_vector_without_fulltext_index(writer):
     # Build only the vector index (no full-text) -> hybrid must still work off the vector ranker.
     _seed(writer)

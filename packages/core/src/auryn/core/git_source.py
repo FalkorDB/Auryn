@@ -36,6 +36,7 @@ from pathlib import Path
 import git
 from auryn.core import generated, remote_guard
 from auryn.core.dep_policy import effective_excluded_dirs
+from auryn.core.home import cache_home
 from auryn.core.local_source import log_skipped_generated
 from auryn.core.source_filter import (
     SourceFilter,
@@ -48,20 +49,11 @@ logger = logging.getLogger(__name__)
 _FETCH_REFSPEC = "+refs/heads/*:refs/heads/*"
 
 DEFAULT_CACHE_ROOT = Path.home() / ".cache" / "auryn"
+"""`cache_home()` when `$AURYN_CACHE_HOME` isn't set. The C# ingestor re-exports it."""
 
 
 class UnknownRefError(ValueError):
     """A ref (branch, tag, sha) that matches nothing in the repository: the caller's input, not a fault."""
-
-
-def cache_home() -> Path:
-    """Root for all on-disk caches -- git clones (`repos/`) and the per-language parse caches. An
-    explicit `cache_root` always wins; otherwise `$AURYN_CACHE_HOME`, else `~/.cache/auryn`. Resolved
-    at CALL time (not import), so a parallel test worker -- or a daemon running concurrent ingests --
-    can point its cache at an isolated directory via the env var with no import-order race, instead of
-    several processes writing the one shared `~/.cache/auryn`."""
-    env = os.environ.get("AURYN_CACHE_HOME")
-    return Path(env) if env else DEFAULT_CACHE_ROOT
 
 
 @functools.cache

@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import sqlalchemy as sa
 
+from auryn.core.embeddings import FastEmbedEmbedder
+from auryn.core.embeddings.worker import build_lexical_index
 from auryn.core.graph_client import GraphWriter
 from auryn.ingestors.sql.config import SQLSourceConfig
 from auryn.ingestors.sql.ingestor import SQLIngestor
@@ -325,6 +327,16 @@ def test_a_public_viewer_serves_graph_reads_only(tmp_path, graph, falkordb_conne
     monkeypatch.setattr("auryn.core.embeddings.get_embedder", lambda *a: (_ for _ in ()).throw(AssertionError("model loaded")))
     hits = client.get(f"{g}/search-semantic?q=books").get_json()
     assert [h["name"] for h in hits] == ["books"]  # no index here: found by name
+
+
+def test_semantic_search_loads_no_model_for_a_graph_without_vectors(graph, falkordb_connection, monkeypatch):
+    loaded = []
+    monkeypatch.setattr(FastEmbedEmbedder, "_ensure_model", lambda self: loaded.append(self.model_id))
+    graph.query("CREATE (:Function {id: 'f', name: 'connect', doc: 'Open a connection.'})")
+    build_lexical_index(GraphWriter(graph))
+    client = create_app(falkordb_connection).test_client()
+    hits = client.get(f"/api/graphs/{graph.name}/search-semantic?q=connection").get_json()
+    assert [h["id"] for h in hits] == ["f"] and loaded == []
 
 
 def test_a_private_viewer_keeps_its_git_endpoints(tmp_path, graph, falkordb_connection):

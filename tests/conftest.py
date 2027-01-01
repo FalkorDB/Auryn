@@ -89,7 +89,7 @@ def _isolate_cache_home(tmp_path, monkeypatch):
     at a per-test directory instead of the shared `~/.cache/auryn`. A test that doesn't pass an
     explicit `cache_root` (e.g. the python git_sync tests) would otherwise write the user's home cache,
     which under the parallel default (`-n auto`) means several workers writing the same parse-cache
-    pickles non-atomically. `git_source.cache_home()` reads `$AURYN_CACHE_HOME` at call time, so this
+    pickles non-atomically. `home.cache_home()` reads `$AURYN_CACHE_HOME` at call time, so this
     holds no matter which module imported the cache root or when."""
     monkeypatch.setenv("AURYN_CACHE_HOME", str(tmp_path / "auryn_cache"))
 

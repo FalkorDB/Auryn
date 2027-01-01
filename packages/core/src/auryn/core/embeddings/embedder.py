@@ -24,6 +24,8 @@ import logging
 import os
 from typing import Protocol, runtime_checkable
 
+from auryn.core.home import cache_home
+
 logger = logging.getLogger(__name__)
 
 DEFAULT_LOCAL_MODEL = "jinaai/jina-embeddings-v2-base-code"
@@ -193,6 +195,14 @@ def known_dim(model_id: str, *, auto_install: bool | None = None) -> int:
     raise ValueError(f"Unknown embedding model {model_id!r}: not in the static table or fastembed's registry.")
 
 
+def _model_folder() -> str | None:
+    """Where fastembed keeps the model: `models/` in Auryn's cache folder. fastembed's own default is the
+    system's temp folder, but macOS deletes a file there after 3 days without use, and many Linux systems
+    empty it at boot. The model would then be downloaded again, maybe while an agent waits for a search.
+    None when the user set FASTEMBED_CACHE_PATH, which fastembed reads itself."""
+    return None if os.environ.get("FASTEMBED_CACHE_PATH") else str(cache_home() / "models")
+
+
 class FastEmbedEmbedder:
     """Local embedder over fastembed's ONNX runtime (no torch). The model is loaded lazily on the
     first `embed`, so constructing one is cheap and import-safe; the (possibly large) model
@@ -230,7 +240,7 @@ class FastEmbedEmbedder:
             _optout_third_party_telemetry()  # before fastembed/onnxruntime import (co-located; #864)
             fastembed = ensure_importable("fastembed", "fastembed>=0.4", auto_install=self._auto_install)
             _disable_onnxruntime_telemetry_events()  # Windows TraceLogging path, before the session (#864)
-            self._model = fastembed.TextEmbedding(model_name=self.model_id)
+            self._model = fastembed.TextEmbedding(model_name=self.model_id, cache_dir=_model_folder())
         return self._model
 
     def embed(self, texts: list[str]) -> list[list[float]]:

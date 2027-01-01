@@ -347,7 +347,9 @@ Build vector + full-text indexes for a graph's callables/types/files — what po
 `search_code` (hybrid: lexical + semantic) tool. Idempotent (only un-embedded nodes are
 processed). `--model` overrides the local embedding model; `--reembed` rebuilds everything (after
 a model change); `--graph-name` + connection options. The local model auto-installs on first use
-(opt-out; `AURYN_AUTO_INSTALL=0`). Without `--model` it uses `AURYN_EMBED_MODEL`, then the
+(opt-out; `AURYN_AUTO_INSTALL=0`). Its files (about 640 MB) are downloaded once, into
+`~/.cache/auryn/models`, which `auryn uninstall` leaves in place; set `FASTEMBED_CACHE_PATH` to keep
+them somewhere else. Without `--model` it uses `AURYN_EMBED_MODEL`, then the
 embedding API from `auryn embedder set`, then the built-in model. It refuses to add vectors to a
 graph that another model embedded (each graph records its model); `--reembed` rebuilds it with the
 new one. A graph embedded before graphs recorded their model is checked by its vector size only, so

@@ -2,7 +2,8 @@
 
 One central folder holds everything Auryn creates on a machine -- durable state at the
 top (``config.toml``, the ``store.db`` RDB) and ephemeral runtime state under ``run/`` -- so a
-full uninstall is "remove one directory", and nothing is ever written into a user's repo.
+full uninstall is "remove one directory", and nothing is ever written into a user's repo. The
+caches, which can always be made again, have a folder of their own (`cache_home`).
 
 The root is overridable with ``AURYN_HOME`` (tests and non-default installs). See
 docs/adr/0001-onboarding-and-server-lifecycle.md.
@@ -21,6 +22,16 @@ def home_dir() -> Path:
     default. Not created here -- callers that write create the specific subdir they need."""
     override = os.environ.get(_ENV_HOME)
     return Path(override).expanduser() if override else Path.home() / ".auryn"
+
+
+def cache_home() -> Path:
+    """Root for all on-disk caches -- git clones (`repos/`), the per-language parse caches and the local
+    search model (`models/`). An explicit `cache_root` always wins; otherwise `$AURYN_CACHE_HOME`, else
+    `~/.cache/auryn`. Resolved at CALL time (not import), so a parallel test worker -- or a daemon
+    running concurrent ingests -- can point its cache at an isolated directory via the env var with no
+    import-order race, instead of several processes writing the one shared `~/.cache/auryn`."""
+    env = os.environ.get("AURYN_CACHE_HOME")
+    return Path(env) if env else Path.home() / ".cache" / "auryn"
 
 
 def config_path() -> Path:
