@@ -491,3 +491,79 @@ def test_httpclient_call_materializes_route_keyed_endpoint():
     assert len(calls_api) == 1 and calls_api[0].to_key["id"] == "extern://http/GET:/api/widgets/5"
     # no spurious CALLS to a GetAsync placeholder for the HTTP call
     assert not _edges(items, "CALLS")
+
+
+def test_generic_base_interface_does_not_match_non_generic_interface():
+    """Issue #1339: `class Foo<T> : IBar<T>` must not link IMPLEMENTS to a non-generic `IBar`."""
+    from auryn.ingestors.csharp.file_parser import parse_source
+
+    src = b"""
+    namespace Acme
+    {
+        public interface IBar { }
+        public class Foo<T> : IBar<T> { }
+    }
+    """
+    items = _resolve([parse_source(src, "Foo.cs")])
+
+    assert _edges(items, "IMPLEMENTS") == []
+    assert _edges(items, "EXTENDS") == []
+
+
+def test_base_type_resolution_matches_generic_arity_for_interfaces_and_classes():
+    """Issue #1339: when `IBar`, `IBar<T>`, and `IBar<K, V>` coexist, each base-list entry
+    resolves to the type matching its type-argument count (arity)."""
+    from auryn.ingestors.csharp.file_parser import parse_source
+
+    src = b"""
+    namespace Acme
+    {
+        public interface IBar { }
+        public interface IBar<T> { }
+        public interface IBar<K, V> { }
+        public class Base { }
+        public class Base<T> { }
+
+        public class PlainImpl : Base, IBar { }
+        public class GenericImpl<T> : Base<T>, IBar<T> { }
+        public class PairImpl : IBar<string, int> { }
+        public interface ISub<T> : IBar<T> { }
+    }
+    """
+    items = _resolve([parse_source(src, "Types.cs")])
+
+    implements = {(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "IMPLEMENTS")}
+    extends = {(e.from_key["id"], e.to_key["id"]) for e in _edges(items, "EXTENDS")}
+
+    assert ("csharp://demo/ns/acme.class.plainimpl", "csharp://demo/ns/acme.interface.ibar") in implements
+    assert ("csharp://demo/ns/acme.class.genericimpl`1", "csharp://demo/ns/acme.interface.ibar`1") in implements
+    assert ("csharp://demo/ns/acme.class.pairimpl", "csharp://demo/ns/acme.interface.ibar`2") in implements
+    assert ("csharp://demo/ns/acme.class.plainimpl", "csharp://demo/ns/acme.class.base") in extends
+    assert ("csharp://demo/ns/acme.class.genericimpl`1", "csharp://demo/ns/acme.class.base`1") in extends
+    assert ("csharp://demo/ns/acme.interface.isub`1", "csharp://demo/ns/acme.interface.ibar`1") in extends
+    # No cross-arity links:
+    assert ("csharp://demo/ns/acme.class.genericimpl`1", "csharp://demo/ns/acme.interface.ibar") not in implements
+    assert ("csharp://demo/ns/acme.class.genericimpl`1", "csharp://demo/ns/acme.class.base") not in extends
+
+
+def test_controller_like_inheritance_respects_generic_arity():
+    """`_compute_controller_like` must not treat `class Helper : MyBase<int>` as inheriting from
+    a non-generic `MyBase : ControllerBase`."""
+    from auryn.ingestors.csharp.file_parser import parse_source
+
+    src = b"""
+    using Microsoft.AspNetCore.Mvc;
+    namespace Acme
+    {
+        public class MyBase : ControllerBase { }
+        public class MyBase<T> { }
+        public class NotAController : MyBase<int>
+        {
+            [HttpGet("api/nope")]
+            public void Nope() { }
+        }
+    }
+    """
+    items = _resolve([parse_source(src, "Ctrl.cs")])
+
+    assert _edges(items, "EXPOSES_ENDPOINT") == []
