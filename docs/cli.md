@@ -707,7 +707,9 @@ file untested; a test that failed doesn't stop it, its report counted (it runs o
 last run") (pytest's coverage tells its own: the files of its `source` that no test ran a
 line of); a file no report has at all (not built with coverage) still widens to the folders above it.
 A file renamed or moved without an edit runs every test, as no changed line shows what it breaks; moved
-documentation runs none.
+documentation runs none. When every changed file is documentation (`.md`, `.rst` or `.adoc`, outside test and
+test-data folders), nothing is selected, not even the tests that run on every change: only those that
+`always` or `tests` in `.auryn/tests.toml` names. A project that tests its documents' examples names those tests there.
 The coverage is that of the build and platform it was recorded on: code only another feature set or
 architecture runs looks untested there, as code they alone run in a measured file looks unrun. Record
 each in a shard of its own and `--merge` them, and only what every shard saw unrun counts; a CI

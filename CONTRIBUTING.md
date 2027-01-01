@@ -125,6 +125,9 @@ These must pass before a pull request can merge:
 | `bench / bench` | The [benchmark gate](benchmarks/ci/README.md): work counts and test selection against the base commit. It measures only the stages your change reaches, and none for a docs- or CI-only change, so a skipped or partial bench is expected. A change to `benchmarks/`, `bench.yml`, `uv.lock` or a `pyproject.toml` measures every stage. |
 | `ruff`, `zizmor` | Lint for Python mistakes, and workflow security. |
 
+A release has one more check: [test impact on real projects](benchmarks/tia_projects/README.md). Nothing is
+published if Auryn misses a failing test on one of them, or saves fewer tests than the last release did.
+
 The project doesn't accept performance regressions: a failing `bench / bench` means fix the
 regression, not label it away. Codecov's coverage statuses are informational.
 

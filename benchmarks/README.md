@@ -1,8 +1,9 @@
 # Auryn benchmarks
 
 > **Looking for the CI gate?** The per-PR performance check (deterministic work counts, fails on a
-> regression over 10%) lives in [`ci/`](ci/README.md). This page covers the larger, wall-clock benchmarks
-> you run by hand.
+> regression over 10%) lives in [`ci/`](ci/README.md). The check every release must pass
+> (tests saved and none missed, on real projects) lives in [`tia_projects/`](tia_projects/README.md). This page
+> covers the larger, wall-clock benchmarks you run by hand.
 
 A baseline for "is this ingestor fast, and is it getting faster or slower over
 time" -- something none of `tests/`, `demo/`, or the ingestors' own
