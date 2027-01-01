@@ -103,18 +103,97 @@ def test_new_fixture_named_like_a_test_is_not_selected(project):
     assert "tests/test_fixture_named.py::test_uses_added" in selected, selected
     assert "tests/test_fixture_named.py::test_added_data" not in selected, selected
 
-@pytest.mark.parametrize(("decorators", "fixture"), [
-    (["pytest.fixture"], True),
-    (["pytest.fixture(scope='module')"], True),
-    (["fixture"], True),
-    (["pytest_asyncio.fixture"], True),
-    (["pytest.mark.slow", "pytest.fixture()"], True),
-    # another library's `fixture` may leave a test a test: it must still be selected
-    (["app.fixture"], False),
-    (["pytest.mark.usefixtures('db')"], False),
-    (["pytest.mark.parametrize('x', [1])"], False),
-    ([], False),
-    (None, False),
-])
-def test_only_pytest_fixture_decorators_count(decorators, fixture):
-    assert test_impact._pytest_fixture(decorators) is fixture
+
+def test_a_fixture_made_a_test_is_selected_before_the_graph_syncs(project):
+    """The graph still has the decorator the change removed: the new side's source says it's a test."""
+    root, repo, base, graph = project
+    f = root / "tests/test_fixture_named.py"
+    f.write_text(f.read_text().replace("@pytest.fixture()\ndef test_data():\n    return 2",
+                                       "def test_data():\n    assert mod.helper() == 1"))
+    head = _commit(repo, "change")  # (not ingested: the graph holds the old side)
+    res = CliRunner().invoke(cli.cli, ["tests-for", "--path", str(root), "--base", base, "--head", head, "--json"])
+    assert res.exit_code == 0, res.output
+    selected = set(json.loads(res.stdout)["tests"])
+    assert "tests/test_fixture_named.py::test_data" in selected, selected
+
+
+def _fixtures(source):
+    import ast
+    return test_impact._pytest_fixture_names(ast.parse(textwrap.dedent(source)))
+
+
+def test_only_pytest_fixture_decorators_count():
+    assert _fixtures("""
+        import pytest
+        import pytest as pt
+        import pytest_asyncio
+        import _pytest.fixtures
+
+        @pytest.fixture
+        def test_a(): ...
+
+        @pytest.fixture(scope="module")
+        def test_b(): ...
+
+        @pt.fixture
+        def test_c(): ...
+
+        @pytest_asyncio.fixture
+        async def test_d(): ...
+
+        @_pytest.fixtures.fixture
+        def test_e(): ...
+
+        @pytest.mark.slow
+        @pytest.fixture()
+        def test_f(): ...
+
+        class TestK:
+            @pytest.fixture
+            def test_g(self): ...
+
+            def test_real(self): ...
+
+        @pytest.mark.usefixtures("db")
+        def test_h(): ...
+
+        @pytest.mark.parametrize("x", [1])
+        def test_i(x): ...
+    """) == {"test_a", "test_b", "test_c", "test_d", "test_e", "test_f", "TestK.test_g"}
+    # pytest's `fixture` imported by name, under its own name or another
+    assert _fixtures("""
+        from pytest import fixture
+        from pytest import fixture as fx
+        from pytest_asyncio import fixture as afx
+
+        @fixture
+        def test_a(): ...
+
+        @fx()
+        def test_b(): ...
+
+        @afx
+        def test_c(): ...
+    """) == {"test_a", "test_b", "test_c"}
+
+
+def test_another_librarys_fixture_leaves_a_test_a_test():
+    assert _fixtures("""
+        from app import fixture
+        import app
+
+        @fixture
+        def test_a(): ...
+
+        @app.fixture
+        def test_b(): ...
+    """) == set()
+    # a name the module binds to pytest's and to something else: not surely pytest's
+    assert _fixtures("""
+        from pytest import fixture
+
+        fixture = lambda f: f
+
+        @fixture
+        def test_a(): ...
+    """) == set()

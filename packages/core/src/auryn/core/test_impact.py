@@ -39,6 +39,7 @@ It also reports `uncovered`: changed functions no test runs, for a missing-tests
 from __future__ import annotations
 
 import bisect
+import contextvars
 import itertools
 import json
 import ntpath
@@ -707,27 +708,103 @@ def looks_like_test_file(path: str) -> bool:
     return bool(_JS_TEST_FILE.search(path))
 
 
-# pytest's own fixture decorators, as written (`from pytest import fixture` gives the bare name).
-# Only these: another library's `x.fixture` may be a decorator that leaves a test a test
-_PYTEST_FIXTURES = frozenset({"fixture", "pytest.fixture", "pytest.yield_fixture", "pytest_asyncio.fixture",
+# pytest's own fixture decorators, by their full names: pytest never collects a function one of them
+# decorates as a test, whatever its name (#1444). Another library's `fixture` may leave a test a test
+_PYTEST_FIXTURES = frozenset({"pytest.fixture", "pytest.yield_fixture", "pytest_asyncio.fixture",
                               "_pytest.fixtures.fixture"})
+_PYTEST_MODULES = ("pytest", "pytest_asyncio", "_pytest")
+# the diff's new side while select_tests runs (see _read), and the fixtures found in each of its
+# files: the graph may not hold the new side yet (a decorator added or removed since its sync)
+_HEAD_FIXTURES: contextvars.ContextVar[tuple[object, dict[str, set[str] | None]] | None] = \
+    contextvars.ContextVar("_HEAD_FIXTURES", default=None)
 
 
-def _pytest_fixture(decorators) -> bool:
-    """Whether a Python function's decorators make it a pytest fixture (@pytest.fixture,
-    @fixture, @pytest_asyncio.fixture, with or without arguments). pytest never collects a
-    fixture as a test, whatever its name (#1444)."""
-    return any(str(d).split("(", 1)[0].strip().lstrip("@").replace(" ", "") in _PYTEST_FIXTURES
-               for d in decorators or ())
+def _pytest_fixture_names(tree) -> set[str]:
+    """The qualified names (`f`, `Class.f`) of a module's module- and class-level functions that a
+    pytest fixture decorator decorates, its name resolved through the module's imports
+    (`from pytest import fixture`, `import pytest as pt`). A name the module also binds to anything
+    else is not pytest's."""
+    import ast
+
+    bound: dict[str, str] = {}  # a module-level name -> the pytest name it is bound to
+    other: set[str] = set()  # ... or bound to something else
+    todo = list(tree.body)
+    while todo:
+        node = todo.pop()
+        if isinstance(node, ast.Import):
+            for a in node.names:
+                top = a.name.split(".")[0]
+                name, target = (a.asname, a.name) if a.asname else (top, top)
+                if top in _PYTEST_MODULES:
+                    bound[name] = target
+                else:
+                    other.add(name)
+        elif isinstance(node, ast.ImportFrom):
+            for a in node.names:
+                name = a.asname or a.name
+                if not node.level and (node.module or "").split(".")[0] in _PYTEST_MODULES:
+                    bound[name] = f"{node.module}.{a.name}"
+                else:
+                    other.add(name)
+        elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            other.add(node.name)
+        else:
+            for child in ast.iter_child_nodes(node):
+                if isinstance(child, ast.stmt):
+                    todo.append(child)
+                elif isinstance(child, (ast.excepthandler, ast.match_case)):
+                    todo += child.body
+                else:
+                    other |= {e.id for e in ast.walk(child) if isinstance(e, ast.Name) and isinstance(e.ctx, ast.Store)}
+
+    def resolved(d) -> str | None:
+        d = d.func if isinstance(d, ast.Call) else d
+        parts = []
+        while isinstance(d, ast.Attribute):
+            parts.append(d.attr)
+            d = d.value
+        if not isinstance(d, ast.Name) or d.id not in bound or d.id in other:
+            return None
+        return ".".join([bound[d.id], *reversed(parts)])
+
+    return {q for q, fn in _import_time_functions(tree, qualified=True)
+            if any(resolved(d) in _PYTEST_FIXTURES for d in fn.decorator_list)}
+
+
+def _head_fixtures(root, cache: dict[str, set[str] | None], path: str) -> set[str] | None:
+    """The pytest fixtures of a file of the new side, by qualified name; None when it can't be read."""
+    if path not in cache:
+        import ast
+
+        text = _read(root, path)
+        try:
+            cache[path] = None if text is None else _pytest_fixture_names(ast.parse(text))
+        except (SyntaxError, ValueError):
+            cache[path] = None
+    return cache[path]
 
 
 def _pytest_fixture_ids(graph, spans: Iterable[Span]) -> set[str]:
-    """Ids of the Python functions among spans that are pytest fixtures."""
-    ids = list(dict.fromkeys(s.id for s in spans if s.path.endswith(".py")))
-    if not ids:
+    """Ids of the Python functions among spans that are pytest fixtures. While select_tests runs,
+    from the new side's files (the graph may not have synced them); a function whose file can't be
+    read, or whose runner id is unclear, is none: selected as a test, as before. Without the new
+    side, from the graph's decorators, by pytest's full names only (`@fixture` may be another
+    library's)."""
+    spans = [s for s in spans if s.path.endswith(".py")]
+    if not spans:
         return set()
+    head = _HEAD_FIXTURES.get()
+    if head is not None and head[0] is not None:
+        root, cache = head
+        out = set()
+        for s in spans:
+            rid, names = runner_id_for(s), _head_fixtures(root, cache, s.path)
+            if rid and names and rid.split("::", 1)[1].replace("::", ".") in names:
+                out.add(s.id)
+        return out
+    ids = list(dict.fromkeys(s.id for s in spans))
     return {nid for nid, decs in _rows(graph, "UNWIND $ids AS id MATCH (n:Entity {id: id}) RETURN n.id, n.decorators", ids)
-            if _pytest_fixture(decs)}
+            if any(str(d).split("(", 1)[0].replace(" ", "") in _PYTEST_FIXTURES for d in decs or ())}
 
 
 def looks_like_test(span: Span) -> bool:
@@ -5083,6 +5160,7 @@ def _new_test_definitions(path: str, source_root, old_root) -> _NewDefinitions |
         return True
 
     out = _NewDefinitions()
+    fixtures = _pytest_fixture_names(new_tree)
     helpers: list[tuple[bool, set[int]]] = []  # (header evaluates only literals, its lines)
     for qualname, fn in _import_time_functions(new_tree, qualified=True):
         owner, _, name = qualname.rpartition(".")
@@ -5090,10 +5168,7 @@ def _new_test_definitions(path: str, source_root, old_root) -> _NewDefinitions |
             continue
         first = min([fn.lineno] + [d.lineno for d in fn.decorator_list])
         lines = set(range(first, (fn.end_lineno or fn.lineno) + 1))
-        # a pytest fixture named like a test is no test: pytest never collects it (#1444)
-        test = bool(_PY_TEST_NAME.match(name)) and not (
-            _pytest_fixture([ast.unparse(d) for d in fn.decorator_list])
-            or any(dotted(d.func if isinstance(d, ast.Call) else d) in _PYTEST_FIXTURES for d in fn.decorator_list))
+        test = bool(_PY_TEST_NAME.match(name)) and qualname not in fixtures  # a fixture is no test (#1444)
         a = fn.args
         header = [*fn.decorator_list, *(e for e in (*a.defaults, *a.kw_defaults) if e is not None)]
         if not lazy:
@@ -6527,6 +6602,20 @@ def select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: 
     `gone_in`: only the code removed from these files since the coverage (`_gone_ran`) selects the
     tests that ran it -- the change's own files, when the base's changes since were tested where they
     landed (`tests-for --own-changes`). None: from any file."""
+    head = _HEAD_FIXTURES.set((source_root, {}))
+    try:
+        return _select_tests(graph, changed, source_root, test_list, project, old_root, declared_tests, test_patterns,
+                             cases, repo, sides, gone_in)
+    finally:
+        _HEAD_FIXTURES.reset(head)
+
+
+def _select_tests(graph, changed: dict[str, list[tuple[int, int]]], source_root: str | None = None,
+                  test_list: Iterable[str] | None = None, project: str | None = None, old_root=None,
+                  declared_tests: Iterable[str] = (), test_patterns: Iterable[str] = (),
+                  cases: bool = False, repo: str | None = None, sides=None,
+                  gone_in: set[str] | None = None) -> Selection:
+    """select_tests, the fixtures of the new side read from its files (_HEAD_FIXTURES)."""
     import fnmatch
 
     sel = Selection()
