@@ -2294,10 +2294,15 @@ def _clean(root) -> bool:
 def _graph_at(graph, project, head: str | None) -> bool:
     """Whether the graph's code is HEAD's: the commit its last sync recorded (`ingest repo`), when it
     recorded one (a directory ingest records a content hash, which says nothing either way)."""
-    from auryn.core import test_impact
+    from auryn.core import impact, test_impact
 
-    shas = {sha for pid, sha in graph.ro_query("MATCH (p:Project) RETURN p.id, p.commit_sha").result_set
-            if test_impact.in_project(pid, project) and sha and re.fullmatch(r"[0-9a-f]{40}", sha)}
+    shas = {
+        sha
+        for pid, sha, kind in graph.ro_query(
+            "MATCH (p:Project) RETURN p.id, p.commit_sha, p._commit_kind"
+        ).result_set
+        if test_impact.in_project(pid, project) and impact.is_commit_sha(sha, kind)
+    }
     return not shas or shas == {head}
 
 

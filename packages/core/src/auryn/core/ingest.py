@@ -654,6 +654,18 @@ def _ingest_from_source_inner(
         fast[lang.language] = _run_phase(writer, source, target_sha, lang, lang.sync, "fast", *ctx,
                                          reparsed=reparsed)
 
+    # Record whether `commit_sha` holds a real git commit id or a directory content hash so
+    # 64-character SHA-256 commit ids can be distinguished from SHA-256 tree hashes.
+    commit_kind = "commit" if isinstance(source, GitRepoCache) else "tree"
+    synced_pids = [
+        _project_id(lang.language, project_name, solution_name)
+        for lang, _ in present
+        if lang.language not in cleaned and fast[lang.language][1] is None
+    ]
+    from auryn.core.parser_version import record_commit_kind
+
+    record_commit_kind(writer, synced_pids, target_sha, commit_kind)
+
     # PHASE 2 (deep): upgrade two-phase languages whose fast pass succeeded, per `deep`. A language with no
     # files left has nothing to analyze.
     to_deepen = [lang for lang, _ in present if lang.is_two_phase() and fast[lang.language][1] is None

@@ -190,6 +190,32 @@ def no_delta(stats) -> bool:
         "edges_removed"))
 
 
+COMMIT_KIND = "_commit_kind"
+
+
+def record_commit_kind(
+    writer,
+    project_ids: list[str],
+    commit_sha: str | None,
+    commit_kind: str,
+) -> None:
+    """Record on the Projects whether their 64-character `commit_sha` is a SHA-256 git commit id
+    ("commit") or a folder's SHA-256 content hash ("tree"): hidden bookkeeping (`_commit_kind`). A
+    40-character value is always a SHA-1 commit, so a SHA-1 repository's sync writes nothing here.
+    Read first, so a sync that changes nothing writes nothing."""
+    if not project_ids or not commit_sha or len(commit_sha) != 64:
+        return
+    params = {"ids": project_ids, "sha": commit_sha, "kind": commit_kind}
+    match = (f"UNWIND $ids AS id MATCH (p:Project {{id: id}}) "
+             f"WHERE p.commit_sha = $sha AND coalesce(p.{COMMIT_KIND}, '') <> $kind ")
+    try:
+        stale = [pid for (pid,) in writer.ro_query(match + "RETURN p.id", params).result_set]
+        if stale:
+            writer.query(match + f"SET p.{COMMIT_KIND} = $kind", {**params, "ids": stale})
+    except Exception:  # noqa: BLE001 -- bookkeeping must not fail an otherwise successful sync
+        log.warning("Failed to record %s for %s", COMMIT_KIND, project_ids, exc_info=True)
+
+
 def standalone(writer, language: str, project_id: str, run: Callable[[], object], deep_runs: bool = True):
     """The same check and stamps around a language's own sync entry point, which core ingest doesn't
     wrap (`auryn git-sync csharp`, the viewer's sync): returns `run()`'s stats. A graph only this entry
@@ -211,6 +237,7 @@ def standalone(writer, language: str, project_id: str, run: Callable[[], object]
     fast_v = lang.parser_version() if lang.parser_version else None
     deep_v = lang.deep_parser_version() if lang.deep_parser_version else None
     stats = run()
+    record_commit_kind(writer, [project_id], getattr(stats, "commit_sha", None), "commit")
     if reparsed or not no_delta(stats):
         if fast_v is not None:
             stamp(writer, project_id, PARSE_VERSION, fast_v)

@@ -1600,3 +1600,83 @@ def test_a_brace_delimited_function_ends_at_its_closing_brace(tmp_path, old, new
     hunks = next(iter(impact_mod._hunks(diff).values()))
     lo = 1 if path.endswith(".js") else 2
     assert impact_mod._Side(new.split("\n"), hunks, path, {lo}).place(lo, lo) == at
+
+
+def test_projects_distinguishes_sha256_commit_from_directory_hash(tmp_path):
+    sha64 = "a" * 64
+    tree64 = "b" * 64
+    g = _seeded(
+        tmp_path,
+        f"CREATE (:Project {{id:'python://git256', name:'git256', commit_sha:'{sha64}', _commit_kind:'commit', base_commit:'old'}})"
+        f" CREATE (:Project {{id:'python://dir256', name:'dir256', commit_sha:'{tree64}', _commit_kind:'tree', base_commit:'base1', dirty_paths:'[\"a.py\"]'}})"
+        f" CREATE (:Project {{id:'python://legacy', name:'legacy', commit_sha:'{tree64}', base_commit:'base2'}})",
+    )
+    projects = impact_mod._projects(g)
+    assert projects["python://git256"].commit == sha64
+    assert projects["python://git256"].dirty == frozenset()
+    assert projects["python://dir256"].commit == "base1"
+    assert projects["python://dir256"].dirty == frozenset({"a.py"})
+    assert projects["python://legacy"].commit == "base2"
+
+
+def test_ingest_stamps_commit_kind_for_sha256_repo_and_directory(tmp_path):
+    from auryn.cli import _graph_at
+    from auryn.core import ingest
+    from auryn.core.graph_client import GraphWriter
+
+    repo_dir = tmp_path / "sha256_app"
+    repo_dir.mkdir()
+    subprocess.run(["git", "init", "--object-format=sha256", "-b", "main"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "Ada"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "config", "user.email", "ada@example.org"], cwd=repo_dir, check=True)
+    (repo_dir / "app.py").write_text("def run():\n    return 1\n")
+    subprocess.run(["git", "add", "app.py"], cwd=repo_dir, check=True)
+    subprocess.run(["git", "commit", "-m", "init"], cwd=repo_dir, check=True, capture_output=True)
+    sha1 = subprocess.run(["git", "rev-parse", "HEAD"], cwd=repo_dir, check=True, capture_output=True, text=True).stdout.strip()
+    assert len(sha1) == 64
+
+    git_db = tmp_path / "git"
+    git_db.mkdir()
+    g_git = _seeded(git_db, "RETURN 1")
+    ingest.ingest_repository(GraphWriter(g_git), str(repo_dir), project_name="sha256_app", cache_root=tmp_path / "cache", deep="off", embed="off")
+    assert g_git.ro_query("MATCH (p:Project) RETURN p._commit_kind").result_set == [["commit"]]
+    assert next(iter(impact_mod._projects(g_git).values())).commit == sha1
+    assert _graph_at(g_git, "sha256_app", sha1)
+    assert not _graph_at(g_git, "sha256_app", "0" * 64)
+
+    # A resync that changes nothing writes no `_commit_kind` (it reads first).
+    writer = GraphWriter(g_git)
+    writes = []
+    real_query = writer.query
+    writer.query = lambda cypher, params=None: (writes.append(cypher), real_query(cypher, params))[1]
+    ingest.ingest_repository(writer, str(repo_dir), project_name="sha256_app", cache_root=tmp_path / "cache", deep="off", embed="off")
+    assert not [w for w in writes if "_commit_kind" in w]
+
+    plain_dir = tmp_path / "plain_app"
+    plain_dir.mkdir()
+    (plain_dir / "app.py").write_text("def run():\n    return 2\n")
+    dir_db = tmp_path / "dir"
+    dir_db.mkdir()
+    g_dir = _seeded(dir_db, "RETURN 1")
+    ingest.ingest_directory(GraphWriter(g_dir), str(plain_dir), project_name="plain_app", cache_root=tmp_path / "cache2", deep="off", embed="off")
+    assert g_dir.ro_query("MATCH (p:Project) RETURN p._commit_kind").result_set == [["tree"]]
+    assert next(iter(impact_mod._projects(g_dir).values())).commit is None
+    assert _graph_at(g_dir, "plain_app", "0" * 64)
+
+
+def test_a_sha1_commit_records_no_commit_kind():
+    """A 40-character id is a SHA-1 commit by its length alone: nothing is read or written for it."""
+    from auryn.core.parser_version import record_commit_kind
+
+    calls = []
+
+    class Writer:
+        def ro_query(self, *a):
+            calls.append(a)
+
+        query = ro_query
+
+    record_commit_kind(Writer(), ["python://x"], "a" * 40, "commit")
+    assert calls == []  # (asserted here: record_commit_kind swallows its writer's errors)
+    assert impact_mod.is_commit_sha("a" * 40, None) and not impact_mod.is_commit_sha("a" * 64, None)
+    assert impact_mod.is_commit_sha("a" * 64, "commit") and not impact_mod.is_commit_sha("a" * 64, "tree")

@@ -894,6 +894,25 @@ def test_the_coverage_commit_moves_only_with_coverage_of_it(graph, tmp_path):
     assert test_impact.coverage_commit(graph) is None
 
 
+def test_graph_at_handles_sha256_commits_without_confusing_tree_hashes(graph):
+    from auryn.cli import _graph_at
+
+    sha1_old, sha1_new = "1" * 40, "2" * 40
+    sha256_old, sha256_new = "a" * 64, "b" * 64
+    graph.query("CREATE (:Project {id:'python://p', name:'p', commit_sha:$s})", {"s": sha1_old})
+    assert not _graph_at(graph, "p", sha1_new)
+    assert _graph_at(graph, "p", sha1_old)
+
+    graph.query("MATCH (p:Project) SET p.commit_sha=$s, p._commit_kind='commit'", {"s": sha256_old})
+    assert not _graph_at(graph, "p", sha256_new)
+    assert _graph_at(graph, "p", sha256_old)
+
+    graph.query("MATCH (p:Project) SET p.commit_sha=$s, p._commit_kind='tree'", {"s": sha256_old})
+    assert _graph_at(graph, "p", sha256_new)
+    graph.query("MATCH (p:Project) SET p.commit_sha=$s REMOVE p._commit_kind", {"s": sha256_old})
+    assert _graph_at(graph, "p", sha256_new)
+
+
 def test_copy_checks_expire_first_and_sets_it_before_publishing(monkeypatch, falkordb_connection):
     """A bad --expire fails before anything is copied; a failure setting a good one leaves TARGET
     as it was (the expiry is set on the staging copy, before the rename)."""
