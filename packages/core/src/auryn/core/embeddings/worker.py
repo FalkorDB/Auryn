@@ -35,9 +35,11 @@ from auryn.core.embeddings.documents import (
     CALLABLE_LABELS,
     CONTAINER_LABELS,
     MAX_CHARS,
+    MAX_TOKENS,
     TYPE_LABELS,
     TYPE_MEMBER_RELATIONS,
     build_document,
+    estimate_tokens,
 )
 from auryn.core.embeddings.embedder import Embedder, get_embedder
 from auryn.core.graph_client import GraphWriter
@@ -55,43 +57,78 @@ _DEFAULT_BATCH = 128
 memory via `_memory_aware_batches` below, so this only caps the short-document case."""
 
 
-def _batch_char_budget() -> int:
-    """Ceiling on `len(batch) * longest_doc_chars**2` per model call. fastembed pads a batch to its
-    longest encoding and transformer attention is quadratic in length, so one long document in a large
-    batch can allocate hundreds of GB (issue #835: a 217 GB fused-MatMul alloc). Bounding batch*chars^2
-    caps that quadratic term.
+def _token_counter(embedder: "Embedder"):
+    """The embedder's exact token count as a `text -> int` callable (#882), or None when it has no
+    local tokenizer (an HTTP API, a fastembed without a token-count API). With None, documents keep
+    the character cap (`MAX_CHARS`) exactly as before and batches are sized by the chars -> tokens
+    estimate, so a tokenizer-less embedder's documents -- and so its vectors -- are unchanged. The
+    one probe call initializes a local model, which the embedding that follows needs anyway."""
+    counter = getattr(embedder, "count_tokens", None)
+    if not callable(counter) or counter("") is None:
+        return None
 
-    The real cost is ~25 bytes * chars^2 (~300 bytes/token^2 measured for jina-v2-base-code via
-    fastembed, #855 -- ~6x the one-score-matrix estimate the old 5e8 default assumed, which actually
-    allowed ~12-13 GB). The DEFAULT is now MAX_CHARS**2, so a whole batch never costs more memory than a
-    single longest document (~2.9 GB = ~1.3 GB baseline + ~1.6 GB attention at MAX_CHARS=8,000) -- short
-    documents still batch together up to that same ceiling. Override with AURYN_EMBED_BATCH_BUDGET to
-    trade memory for throughput on a bigger machine; an override below one document's window is clamped
-    up (a single longest document is a batch's unavoidable minimum)."""
+    def count(text: str) -> int:
+        return int(counter(text))
+    return count
+
+
+def _env_budget(name: str) -> int:
     try:
-        override = int(os.environ.get("AURYN_EMBED_BATCH_BUDGET", "") or 0)
+        return max(0, int(os.environ.get(name, "") or 0))
     except ValueError:
-        override = 0
-    # Default == floor == MAX_CHARS**2: one longest document is the minimum window, and the default
-    # keeps a batch no costlier than that so peak memory tracks a single document, not the batch size.
-    return max(override, MAX_CHARS * MAX_CHARS)
+        return 0
 
 
-def _memory_aware_batches(documents: list, char_budget: int, max_count: int):
-    """Yield batches of `documents` (each `(kind, id, doc, fp)`) so every batch keeps
-    `len(batch) * longest_doc_chars**2 <= char_budget` and `len(batch) <= max_count`. Documents are
-    sorted by length first, so long ones batch TOGETHER instead of padding many short docs up to a
-    single long one's length (which is what makes `batch * longest^2` explode). A document on its own
-    always fits (the budget is >= MAX_CHARS**2)."""
-    ordered = sorted(documents, key=lambda d: len(d[2]))
+def _batch_token_budget() -> int:
+    """Ceiling on `len(batch) * longest_doc_tokens**2` per model call. fastembed pads a batch to its
+    longest encoding and transformer attention is quadratic in the padded length, so one token-dense
+    document in a large batch can allocate tens or hundreds of GB (issue #835: a 217 GB fused-MatMul
+    alloc). Bounding batch*tokens^2 caps that quadratic term by the real cost driver, not chars.
+
+    The measured cost is ~300 bytes/token^2 for jina-v2-base-code via fastembed (#855). The DEFAULT is
+    MAX_TOKENS**2, so a whole batch never costs more memory than a single longest document (~2.8 GB =
+    ~1.3 GB baseline + ~1.5 GB attention at MAX_TOKENS=2,200) -- short documents still batch together
+    up to that same ceiling. Overrides:
+    - AURYN_EMBED_BATCH_BUDGET keeps its historical chars^2 units (clamped up to >= MAX_CHARS**2) and
+      is converted to token^2 at the MAX_CHARS -> MAX_TOKENS ratio, so existing configured values
+      retain their prior batch ceiling.
+    - AURYN_EMBED_BATCH_TOKEN_BUDGET sets token^2 directly (clamped up to >= MAX_TOKENS**2); it wins
+      when both are set."""
+    floor = MAX_TOKENS * MAX_TOKENS
+    token_override = _env_budget("AURYN_EMBED_BATCH_TOKEN_BUDGET")
+    if token_override:
+        return max(token_override, floor)
+    legacy = _env_budget("AURYN_EMBED_BATCH_BUDGET")
+    if legacy:
+        # Legacy override was chars^2 with a MAX_CHARS**2 floor; translate at the same scale so a
+        # value tuned for the character budget keeps its batch shape under the token budget.
+        legacy_floor = MAX_CHARS * MAX_CHARS
+        return max(legacy, legacy_floor) * floor // legacy_floor
+    return floor
+
+
+def _doc_tokens(item: tuple) -> int:
+    """Tokens of a document tuple: the exact/estimated count carried as its fifth field, falling
+    back to the text length for the legacy 4-tuple shape."""
+    return item[4] if len(item) > 4 else len(item[2])
+
+
+def _memory_aware_batches(documents: list, token_budget: int, max_count: int):
+    """Yield batches of `documents` (each `(kind, id, doc, fp, tokens)`) so every batch keeps
+    `len(batch) * longest_doc_tokens**2 <= token_budget` and `len(batch) <= max_count`. Documents are
+    sorted by token length first, so long ones batch TOGETHER instead of padding many short docs up to
+    a single long one's length (which is what makes `batch * longest^2` explode). A document on its
+    own always fits (the budget is >= MAX_TOKENS**2 and every document is built within MAX_TOKENS)."""
+    ordered = sorted(documents, key=_doc_tokens)
     batch: list = []
     longest = 0
     for item in ordered:
-        candidate_longest = max(longest, len(item[2]))
-        if batch and ((len(batch) + 1) * candidate_longest * candidate_longest > char_budget
+        tokens = _doc_tokens(item)
+        candidate_longest = max(longest, tokens)
+        if batch and ((len(batch) + 1) * candidate_longest * candidate_longest > token_budget
                       or len(batch) >= max_count):
             yield batch
-            batch, longest, candidate_longest = [], 0, len(item[2])
+            batch, longest, candidate_longest = [], 0, tokens
         batch.append(item)
         longest = candidate_longest
     if batch:
@@ -119,7 +156,7 @@ def _embed_batch(embedder: "Embedder", docs: list) -> list:
     still references -- is released before the smaller retry; the point is to reduce memory pressure,
     not keep the over-allocation alive underneath it."""
     try:
-        return embedder.embed([doc for _, _, doc, _ in docs])
+        return embedder.embed([doc for _, _, doc, *_ in docs])
     except Exception as exc:  # noqa: BLE001 -- allocation failures aren't a single fixed exception type
         if len(docs) <= 1 or not _is_allocation_error(exc):
             raise
@@ -316,6 +353,15 @@ def embed_graph(
     """Embed every pending callable/type/container node and (re)ensure the vector index.
     Idempotent: a second run with no new/changed content embeds nothing. Returns EmbedStats."""
     embedder = embedder or get_embedder()
+    # Never mix two models' vectors in one index: check before the first write. A known-dimension
+    # embedder is checked up front, before token counting may initialize its model/tokenizer; an
+    # embedder that learns its size from the first answer (an API without a configured dim) is
+    # checked once it has. A run with nothing to embed is checked too, so `auryn embed` under
+    # another model says the graph's vectors don't match instead of reporting a clean no-op.
+    checked = False
+    if embedder.dim:
+        check_compatible(writer, embedder)
+        checked = True
     pending = _scan_pending(writer, _SOURCE_BEARING_LABELS)
     containers = _scan_pending_containers(writer, _CONTAINER_SCAN_LABELS)
 
@@ -330,21 +376,38 @@ def embed_graph(
     })
     members = _gather_type_members(writer, pending)
     members.update(_gather_container_members(writer, containers))
+    # A bare container (no member inventory and no doc) is never embedded; filter it out before
+    # probing the embedder's tokenizer so a run with only bare containers stays a model-free no-op.
+    eligible_containers = [
+        (kind_label, node_id, props)
+        for kind_label, node_id, props in containers
+        if members.get(node_id) or (props.get("doc") or "").strip()
+    ]
 
-    # (kind_label, node_id, document text, content fingerprint observed at scan time). The
+    # Token-exact document and batch budgeting (#882): trim each document to the embedder's own
+    # token budget and carry its real token count into the batcher, so attention memory tracks
+    # tokens rather than chars (dense CJK text can be ~3x the tokens per char the old char cap
+    # assumed). An embedder without a tokenizer keeps the character cap, and its batches are sized
+    # by the chars -> tokens estimate. Probed only when there is something to embed, so a no-op run
+    # never loads a model.
+    count_tokens = _token_counter(embedder) if (pending or eligible_containers) else None
+    measure = count_tokens or estimate_tokens
+
+    # (kind_label, node_id, document text, content fingerprint observed at scan time, tokens). The
     # fingerprint rides along so the write can drop a vector whose node changed underneath it.
-    documents: list[tuple[str, str, str, str | None]] = []
+    documents: list[tuple[str, str, str, str | None, int]] = []
     for kind_label, node_id, props in pending:
-        document = build_document(kind_label, props, members=members.get(node_id), node_id=node_id)
+        document = build_document(kind_label, props, members=members.get(node_id), node_id=node_id,
+                                  count_tokens=count_tokens)
         if document:
-            documents.append((kind_label, node_id, document, props.get("_fingerprint")))
-    for kind_label, node_id, props in containers:
+            documents.append((kind_label, node_id, document, props.get("_fingerprint"),
+                              measure(document)))
+    for kind_label, node_id, props in eligible_containers:
         mem = members.get(node_id)
-        if not mem and not (props.get("doc") or "").strip():
-            continue  # bare container (no inventory, no doc) -- nothing worth embedding
-        document = build_document(kind_label, props, members=mem)
+        document = build_document(kind_label, props, members=mem, count_tokens=count_tokens)
         if document:
-            documents.append((kind_label, node_id, document, props.get("_fingerprint")))
+            documents.append((kind_label, node_id, document, props.get("_fingerprint"),
+                              measure(document)))
 
     scanned = len(pending) + len(containers)
     logger.info(
@@ -352,18 +415,13 @@ def embed_graph(
         len(documents), scanned, embedder.model_id, embedder.dim,
     )
 
-    # Never mix two models' vectors in one index: check before the first write. An embedder that
-    # learns its size from the first answer (an API without a configured dim) is checked once it has.
-    # A run with nothing to embed is checked too, so `auryn embed` under another model says the
-    # graph's vectors don't match instead of reporting a clean no-op.
-    checked = False
-    if embedder.dim or not documents:
+    if not checked and not documents:
         check_compatible(writer, embedder)
         checked = True
 
     embedded = 0
     stamped = False
-    for chunk in _memory_aware_batches(documents, _batch_char_budget(), batch_size):
+    for chunk in _memory_aware_batches(documents, _batch_token_budget(), batch_size):
         vectors = _embed_batch(embedder, chunk)
         if not checked:
             check_compatible(writer, embedder)  # the first answer has set embedder.dim
@@ -376,7 +434,7 @@ def embed_graph(
             stamped = True
         embedded += writer.write_embeddings(
             [(kind_label, node_id, vec, fp)
-             for (kind_label, node_id, _, fp), vec in zip(chunk, vectors)],
+             for (kind_label, node_id, _, fp, _), vec in zip(chunk, vectors)],
             member_revisions=member_revisions,
         )
         logger.debug("Embedded %d/%d", embedded, len(documents))

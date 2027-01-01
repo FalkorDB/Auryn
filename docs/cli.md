@@ -707,7 +707,10 @@ file untested; a test that failed doesn't stop it, its report counted (it runs o
 last run") (pytest's coverage tells its own: the files of its `source` that no test ran a
 line of); a file no report has at all (not built with coverage) still widens to the folders above it.
 A file renamed or moved without an edit runs every test, as no changed line shows what it breaks; moved
-documentation runs none.
+documentation runs none. When every changed file is documentation (`.md`, `.rst` or `.adoc`, outside test and
+test-data folders), nothing is selected, not even the tests that run on every change: only those
+`always` in `.auryn/tests.toml` names, and a changed file `tests` names as a test itself. A project whose tests read
+its documents lists those tests under `always`.
 The coverage is that of the build and platform it was recorded on: code only another feature set or
 architecture runs looks untested there, as code they alone run in a measured file looks unrun. Record
 each in a shard of its own and `--merge` them, and only what every shard saw unrun counts; a CI
@@ -720,7 +723,7 @@ the code they run, name it, even beside code the tests run, such as `.github/scr
 and has no function a test runs (dataclasses, constants) the tests importing it and the tests running
 the code of the files that import it or use what it defines (every test when no file does), and every
 test for a change to once-per-process code (see `coverage ingest --order-check`), and every test of
-its package for a changed Go build directive (`//go:build`, `// +build`), and for a JavaScript lockfile (`yarn.lock` from Yarn 2+, `package-lock.json` from npm 7+, `pnpm-lock.yaml`) the tests of the workspaces whose dependencies now resolve differently, plus the tests that run their code (when the change reaches the lockfile's root workspace, or the lockfile can't be read: every test, or for a lockfile in a subfolder every test under it); docs (`*.md`, `*.rst`,
+its package for a changed Go build directive (`//go:build`, `// +build`), and for a JavaScript lockfile (`yarn.lock` from Yarn 2+, `package-lock.json` from npm 7+, `pnpm-lock.yaml`) the tests of the workspaces whose dependencies now resolve differently, plus the tests that run their code (when the change reaches the lockfile's root workspace, or the lockfile can't be read: every test, or for a lockfile in a subfolder every test under it); docs (`*.md`, `*.rst`, `*.adoc`,
 `README*`, `CHANGELOG*`, `docs/` -- but never a file under a tests or test-data folder, and never a
 `.txt` by its suffix alone), licence files, `.gitignore`/`.gitattributes` and lint/format configs (`.golangci.yml`,
 `.pre-commit-config.yaml`, `.flake8`, `ruff.toml`, `.eslintrc*`, ...) select nothing; a `pyproject.toml` whose change is only descriptive metadata (`[project]`'s `description`, `readme`, `keywords`, `classifiers`, `authors`, `maintainers`, `license`, `license-files`, `urls`, and Poetry's equivalents under `[tool.poetry]`), told by parsing both sides (values compared with their types), selects only what may read its metadata (the tests whose files name it, those running code that names it, and those whose files or code name its distribution beside `importlib.metadata` or `pkg_resources`), unless it is under a tests or test-data folder; any other change to it (a version, a dependency, an entry point, `requires-python`, `[build-system]`, any other `[tool.*]` table), or a side that doesn't parse, selects as any build file does. Prints one
