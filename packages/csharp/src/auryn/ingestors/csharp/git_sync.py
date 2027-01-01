@@ -23,7 +23,7 @@ from pathlib import Path
 from auryn.core import progress
 from auryn.core.git_source import DEFAULT_CACHE_ROOT, GitRepoCache, cache_home, parser_tag, repos_cache_dir
 from auryn.core.parallel import make_process_pool, resolve_workers
-from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, write_chunked
+from auryn.core.graph_client import SHARED_NODE_LABEL, GraphWriter, _owned_by, _owned_ids, write_chunked
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.graph_sync import stream_apply
 from auryn.core.registry import LanguageIngestResult
@@ -263,12 +263,28 @@ def _prune_stale_endpoint_edges(writer: GraphWriter, proj_id: str, target_items:
     keep_dto = {(e.rel_type, str(e.from_key["id"]), str(e.to_key["id"]))
                 for e in target_items if isinstance(e, GraphEdge)
                 and e.rel_type in ("ACCEPTS", "RETURNS") and str(e.from_key["id"]).startswith("extern://http/")}
-    stale_exposes = [[m, e] for m, e in {(str(m), str(e)) for m, e in writer.ro_query(
+    owned = _owned_ids(proj_id)
+    exposes_rows = {(str(m), str(e)) for m, e in writer.ro_query(
         "MATCH (m)-[r:EXPOSES_ENDPOINT]->(e:APIEndpoint) "
-        "WHERE m.id STARTS WITH $p AND e.id STARTS WITH 'extern://http/' "
+        "WHERE (m.id = $own OR m.id STARTS WITH $sub OR m.id STARTS WITH $dot) "
+        "AND e.id STARTS WITH 'extern://http/' "
         "AND coalesce(r.provenance, '') <> 'http-stitch' RETURN m.id, e.id",
-        {"p": proj_id},
-    ).result_set} if (m, e) not in keep_exposes]
+        owned,
+    ).result_set}
+    dto_rows = {(str(t), str(e), str(d)) for t, e, d in writer.ro_query(
+        "MATCH (e:APIEndpoint)-[r:ACCEPTS|RETURNS]->(d) "
+        "WHERE e.id STARTS WITH 'extern://http/' "
+        "AND (d.id = $own OR d.id STARTS WITH $sub OR d.id STARTS WITH $dot) "
+        "RETURN type(r), e.id, d.id",
+        owned,
+    ).result_set}
+    # Look up nested projects after the reads, matching GraphWriter.read_fingerprints() so a nested
+    # project created concurrently is excluded rather than having its endpoint edges pruned away.
+    nested = writer._nested_projects(proj_id)
+    stale_exposes = [
+        [m, e] for m, e in exposes_rows
+        if (m, e) not in keep_exposes and not _owned_by(m, nested)
+    ]
     write_chunked(
         writer,
         f"UNWIND $pairs AS k MATCH (m:{SHARED_NODE_LABEL} {{id: k[0]}})"
@@ -276,11 +292,10 @@ def _prune_stale_endpoint_edges(writer: GraphWriter, proj_id: str, target_items:
         "WHERE coalesce(r.provenance, '') <> 'http-stitch' DELETE r",
         {"pairs": stale_exposes}, "pairs",
     )
-    stale_dto = [list(k) for k in {(str(t), str(e), str(d)) for t, e, d in writer.ro_query(
-        "MATCH (e:APIEndpoint)-[r:ACCEPTS|RETURNS]->(d) "
-        "WHERE e.id STARTS WITH 'extern://http/' AND d.id STARTS WITH $p RETURN type(r), e.id, d.id",
-        {"p": proj_id},
-    ).result_set} if k not in keep_dto]
+    stale_dto = [
+        list(k) for k in dto_rows
+        if k not in keep_dto and not _owned_by(k[2], nested)
+    ]
     write_chunked(
         writer,
         "UNWIND $keys AS k MATCH (e:APIEndpoint {id: k[1]})"

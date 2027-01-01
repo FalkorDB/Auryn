@@ -14,9 +14,9 @@ import git
 import pytest
 
 from auryn.core.graph_client import GraphWriter
-from auryn.core.graph_model import GraphNode
+from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.core.registry import discover_git_languages
-from auryn.ingestors.csharp.git_sync import GitCSharpProjectConfig, sync
+from auryn.ingestors.csharp.git_sync import GitCSharpProjectConfig, _prune_stale_endpoint_edges, sync
 
 _WIDGET_CS = """
 namespace Acme
@@ -287,3 +287,163 @@ class TestTwoPhaseDepth:
         assert redone.files_parsed + redone.files_cached > 0
         assert graph.query("MATCH (n:Class) RETURN count(n)").result_set[0][0] > 0
         assert graph.query("MATCH (p:Project {id:'csharp://Widgets'}) RETURN p._parse_version").result_set[0][0] != "7"
+
+
+class _FakeResult:
+    def __init__(self, rows: list):
+        self.result_set = rows
+
+
+class _FakeEndpointGraphWriter:
+    """Minimal GraphWriter double for _prune_stale_endpoint_edges that evaluates the
+    `_owned_ids` (`$own` / `$sub` / `$dot`) filter shape."""
+
+    def __init__(
+        self,
+        projects: list[str],
+        exposes: list[tuple[str, str]],
+        dtos: list[tuple[str, str, str]],
+    ) -> None:
+        self._projects = projects
+        self._exposes = exposes
+        self._dtos = dtos
+        self.deleted_exposes: list[list[str]] = []
+        self.deleted_dto: list[list[str]] = []
+
+    @staticmethod
+    def _matches(node_id: str, params: dict) -> bool:
+        return (
+            node_id == params["own"]
+            or node_id.startswith(params["sub"])
+            or node_id.startswith(params["dot"])
+        )
+
+    def ro_query(self, q: str, params: dict | None = None) -> _FakeResult:
+        params = params or {}
+        if "EXPOSES_ENDPOINT" in q:
+            return _FakeResult([[m, e] for m, e in self._exposes if self._matches(m, params)])
+        if "ACCEPTS|RETURNS" in q:
+            return _FakeResult([[t, e, d] for t, e, d in self._dtos if self._matches(d, params)])
+        raise AssertionError(f"Unexpected ro_query: {q}")
+
+    def query(self, q: str, params: dict | None = None) -> _FakeResult:
+        params = params or {}
+        if "pairs" in params:
+            self.deleted_exposes.extend(params["pairs"])
+        if "keys" in params:
+            self.deleted_dto.extend(params["keys"])
+        return _FakeResult([])
+
+    def _nested_projects(self, id_prefix: str) -> tuple[str, ...]:
+        return tuple(p for p in self._projects if p.startswith((id_prefix + "/", id_prefix + ".")))
+
+
+def test_prune_stale_endpoint_edges_leaves_nested_and_sibling_projects_intact():
+    """Issue #1289: resyncing `csharp://app` must prune only `csharp://app`'s own stale
+    EXPOSES_ENDPOINT / ACCEPTS / RETURNS edges -- never those owned by nested projects
+    (`csharp://app/lib`, `csharp://app.Tests`) or same-prefix siblings (`csharp://app2`)."""
+    writer = _FakeEndpointGraphWriter(
+        projects=["csharp://app", "csharp://app/lib", "csharp://app.Tests", "csharp://app2"],
+        exposes=[
+            ("csharp://app/ns/app.class.ctrl.method.keep()", "extern://http/GET:/api/v2"),
+            ("csharp://app/ns/app.class.ctrl.method.keep()", "extern://http/GET:/api/v1"),
+            ("csharp://app/lib/ns/lib.class.ctrl.method.get()", "extern://http/GET:/api/lib"),
+            ("csharp://app.Tests/ns/t.class.ctrl.method.get()", "extern://http/GET:/api/test"),
+            ("csharp://app2/ns/app2.class.ctrl.method.get()", "extern://http/GET:/api/app2"),
+        ],
+        dtos=[
+            ("RETURNS", "extern://http/GET:/api/v2", "csharp://app/ns/app.dto.v2"),
+            ("RETURNS", "extern://http/GET:/api/v1", "csharp://app/ns/app.dto.v1"),
+            ("ACCEPTS", "extern://http/GET:/api/v1", "csharp://app/ns/app.dto.v1req"),
+            ("RETURNS", "extern://http/GET:/api/lib", "csharp://app/lib/ns/lib.dto.res"),
+            ("ACCEPTS", "extern://http/GET:/api/lib", "csharp://app/lib/ns/lib.dto.req"),
+            ("RETURNS", "extern://http/GET:/api/test", "csharp://app.Tests/ns/t.dto.res"),
+            ("RETURNS", "extern://http/GET:/api/app2", "csharp://app2/ns/app2.dto.res"),
+        ],
+    )
+    target_items = [
+        GraphEdge(
+            "EXPOSES_ENDPOINT",
+            "Method",
+            {"id": "csharp://app/ns/app.class.ctrl.method.keep()"},
+            "APIEndpoint",
+            {"id": "extern://http/GET:/api/v2"},
+        ),
+        GraphEdge(
+            "RETURNS",
+            "APIEndpoint",
+            {"id": "extern://http/GET:/api/v2"},
+            "DTO",
+            {"id": "csharp://app/ns/app.dto.v2"},
+        ),
+    ]
+
+    _prune_stale_endpoint_edges(writer, "csharp://app", target_items)
+
+    assert writer.deleted_exposes == [
+        ["csharp://app/ns/app.class.ctrl.method.keep()", "extern://http/GET:/api/v1"]
+    ]
+    assert sorted(writer.deleted_dto) == [
+        ["ACCEPTS", "extern://http/GET:/api/v1", "csharp://app/ns/app.dto.v1req"],
+        ["RETURNS", "extern://http/GET:/api/v1", "csharp://app/ns/app.dto.v1"],
+    ]
+
+
+def test_prune_stale_endpoint_edges_fileless_cleanup_preserves_nested_project():
+    """Issue #1289 / #1270: a fileless cleanup sync of `csharp://app` (empty target_items)
+    must prune `csharp://app`'s own edges without deleting `csharp://app/lib`'s edges."""
+    writer = _FakeEndpointGraphWriter(
+        projects=["csharp://app", "csharp://app/lib"],
+        exposes=[
+            ("csharp://app/ns/app.class.ctrl.method.get()", "extern://http/GET:/api/app"),
+            ("csharp://app/lib/ns/lib.class.ctrl.method.get()", "extern://http/GET:/api/lib"),
+        ],
+        dtos=[
+            ("RETURNS", "extern://http/GET:/api/app", "csharp://app/ns/app.dto.res"),
+            ("RETURNS", "extern://http/GET:/api/lib", "csharp://app/lib/ns/lib.dto.res"),
+        ],
+    )
+
+    _prune_stale_endpoint_edges(writer, "csharp://app", [])
+
+    assert writer.deleted_exposes == [
+        ["csharp://app/ns/app.class.ctrl.method.get()", "extern://http/GET:/api/app"]
+    ]
+    assert writer.deleted_dto == [
+        ["RETURNS", "extern://http/GET:/api/app", "csharp://app/ns/app.dto.res"]
+    ]
+
+
+def test_resync_parent_project_preserves_nested_project_endpoint_edges(origin_repo, graph, tmp_path):
+    """End-to-end FalkorDB regression test for #1289: resyncing parent `csharp://app` backward
+    must prune `csharp://app`'s own stale endpoint edges while leaving nested `csharp://app/lib`'s
+    EXPOSES_ENDPOINT and RETURNS edges intact."""
+    origin_path, first_commit, second_commit = origin_repo
+    writer = GraphWriter(graph)
+    cache_root = tmp_path / "cache"
+
+    nested_cfg = GitCSharpProjectConfig(
+        repo_uri=str(origin_path), project_name="lib", solution_name="app", workers=1
+    )
+    parent_cfg = GitCSharpProjectConfig(
+        repo_uri=str(origin_path), project_name="app", workers=1
+    )
+
+    # Ingest nested `csharp://app/lib` and parent `csharp://app` with endpoints, then resync parent
+    # backward to `first_commit` (no controller/endpoints).
+    sync(writer, nested_cfg, ref=second_commit, cache_root=cache_root, engine="treesitter")
+    sync(writer, parent_cfg, ref=second_commit, cache_root=cache_root, engine="treesitter")
+    sync(writer, parent_cfg, ref=first_commit, cache_root=cache_root, engine="treesitter")
+
+    assert graph.query(
+        "MATCH (m:Method)-[:EXPOSES_ENDPOINT]->(e:APIEndpoint) "
+        "WHERE m.id STARTS WITH 'csharp://app/ns/' RETURN count(e)"
+    ).result_set == [[0]]
+    assert graph.query(
+        "MATCH (m:Method)-[:EXPOSES_ENDPOINT]->(e:APIEndpoint) "
+        "WHERE m.id STARTS WITH 'csharp://app/lib/' RETURN count(e)"
+    ).result_set == [[1]]
+    assert graph.query(
+        "MATCH (e:APIEndpoint)-[:RETURNS]->(d:DTO) "
+        "WHERE d.id STARTS WITH 'csharp://app/lib/' RETURN count(d)"
+    ).result_set == [[1]]
