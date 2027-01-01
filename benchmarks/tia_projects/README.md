@@ -44,8 +44,8 @@ this folder or when started by hand. For one project
 (it works in `tia-work/`, which it deletes first; `--work` names another folder):
 
 ```bash
-mkdir -p results/httpx
-uv run python benchmarks/tia_projects/replay.py httpx --auryn "$PWD/.venv/bin/auryn" --out results/httpx/result.json
+rm -rf results && mkdir -p results/httpx   # an older result would be judged as this run's
+uv run python benchmarks/tia_projects/replay.py httpx --auryn "$PWD/.venv/bin/auryn" --out results/httpx/result.json &&
 uv run python benchmarks/tia_projects/gate.py results   # a project with no result counts as failed
 ```
 
