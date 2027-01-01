@@ -741,6 +741,10 @@ def _pytest_fixture_names(tree) -> set[str]:
             elif isinstance(e, ast.Name) and isinstance(e.ctx, ast.Store):
                 other.add(e.id)
 
+    def bind(name: str, target: str) -> None:
+        if bound.setdefault(name, target) != target:  # two of pytest's: which one depends on the order
+            other.add(name)
+
     todo = list(tree.body)
     while todo:
         node = todo.pop()
@@ -749,7 +753,7 @@ def _pytest_fixture_names(tree) -> set[str]:
                 top = a.name.split(".")[0]
                 name, target = (a.asname, a.name) if a.asname else (top, top)
                 if top in _PYTEST_MODULES:
-                    bound[name] = target
+                    bind(name, target)
                 else:
                     other.add(name)
         elif isinstance(node, ast.ImportFrom):
@@ -758,7 +762,7 @@ def _pytest_fixture_names(tree) -> set[str]:
                 if name == "*":  # any name may be rebound
                     return set()
                 if not node.level and (node.module or "").split(".")[0] in _PYTEST_MODULES:
-                    bound[name] = f"{node.module}.{a.name}"
+                    bind(name, f"{node.module}.{a.name}")
                 else:
                     other.add(name)
         elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
