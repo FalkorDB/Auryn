@@ -12,6 +12,7 @@ import hashlib
 import http.client
 import json
 import logging
+import os
 import re
 import shutil
 import subprocess
@@ -20,6 +21,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -202,7 +204,157 @@ def _clean_git_env() -> dict:
     return clean_git_env()
 
 
-def _batch_commit_file_changes(repo: git.Repo, commits: list[git.Commit]) -> dict[str, list[dict]]:
+@dataclass(frozen=True)
+class _CommitRecord:
+    hexsha: str
+    parents: tuple[str, ...]
+    authored_at: str
+    committed_at: str
+    author_name: str
+    author_email: str
+    committer_name: str
+    committer_email: str
+    summary: str
+    message: str
+
+
+def _git_dir_for_repo(repo: git.Repo) -> str:
+    return repo.working_tree_dir or repo.git_dir
+
+
+def _list_refs(repo_dir: str) -> list[tuple[str, str]]:
+    """Return `(refname, target_commit_sha)` for all refs via git plumbing (SHA-1 and SHA-256).
+
+    `target_commit_sha` is empty when a ref or annotated tag does not resolve to a commit.
+    """
+    proc = subprocess.run(
+        ["git", "-C", repo_dir, "for-each-ref",
+         "--format=%(refname)%00%(objecttype)%00%(objectname)%00%(*objecttype)%00%(*objectname)"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, env=_clean_git_env(),
+    )
+    refs: list[tuple[str, str]] = []
+    for raw in proc.stdout.decode("utf-8", "replace").split("\n"):
+        if not raw:
+            continue
+        parts = raw.split("\0")
+        if len(parts) != 5:
+            continue
+        refname, objtype, objname, peeled_type, peeled_name = parts
+        if objtype == "tag" and peeled_type == "commit":
+            target = peeled_name
+        elif objtype == "tag" and peeled_type == "tag":
+            peeled = subprocess.run(
+                ["git", "-C", repo_dir, "rev-parse", "--verify", "--quiet", f"{objname}^{{commit}}"],
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_clean_git_env(),
+            )
+            target = peeled.stdout.decode("utf-8", "replace").strip() if peeled.returncode == 0 else ""
+        elif objtype == "commit":
+            target = objname
+        else:
+            target = ""
+        refs.append((refname, target))
+    return refs
+
+
+def _is_ancestor(repo_dir: str, ancestor: str, descendant: str) -> bool:
+    from auryn.core.git_source import refuse_option_like
+
+    refuse_option_like(ancestor)
+    refuse_option_like(descendant)
+    return subprocess.run(
+        ["git", "-C", repo_dir, "merge-base", "--is-ancestor", ancestor, descendant],
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env=_clean_git_env(),
+    ).returncode == 0
+
+
+def _iso_date(value: str) -> str:
+    """`%aI`/`%cI` as GitPython's `isoformat()` wrote it: git writes UTC as `Z`, Python as `+00:00`.
+    One form, so commits synced before and after this reader compare and sort alike."""
+    value = value.strip()
+    return value[:-1] + "+00:00" if value.endswith("Z") else value
+
+
+def _first_summary_line(message: str) -> str:
+    for line in message.split("\n"):
+        if line.strip():
+            return line.rstrip("\r")
+    return ""
+
+
+def _load_shallow_commits(repo_dir: str) -> set[str]:
+    proc = subprocess.run(
+        ["git", "-C", repo_dir, "rev-parse", "--git-path", "shallow"],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_clean_git_env(),
+    )
+    if proc.returncode != 0:
+        return set()
+    shallow_path = proc.stdout.decode("utf-8", "replace").strip()
+    if not shallow_path:
+        return set()
+    if not os.path.isabs(shallow_path):
+        shallow_path = os.path.join(repo_dir, shallow_path)
+    try:
+        with open(shallow_path, encoding="utf-8") as fh:
+            return {line.strip() for line in fh if line.strip()}
+    except OSError:
+        return set()
+
+
+def _raw_commit_parents(repo_dir: str, sha: str) -> tuple[str, ...]:
+    proc = subprocess.run(
+        ["git", "-C", repo_dir, "cat-file", "commit", sha],
+        stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=_clean_git_env(),
+    )
+    if proc.returncode != 0:
+        return ()
+    parents: list[str] = []
+    for raw_line in proc.stdout.split(b"\n"):
+        if not raw_line:
+            break
+        if raw_line.startswith(b"parent "):
+            parents.append(raw_line[7:].decode("ascii", "replace").strip())
+    return tuple(parents)
+
+
+def _iter_commits(repo_dir: str, revspec: str) -> list[_CommitRecord]:
+    """Read commits for `revspec` via NUL-delimited `git log -z` (supports SHA-1 and SHA-256)."""
+    from auryn.core.git_source import refuse_option_like
+
+    if revspec != "--all":
+        refuse_option_like(revspec)
+    proc = subprocess.run(
+        ["git", "-C", repo_dir, "log", "--no-show-signature", "--encoding=UTF-8", "-z",
+         "--format=%H%x00%P%x00%aI%x00%cI%x00%an%x00%ae%x00%cn%x00%ce%x00%B",
+         revspec],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True, env=_clean_git_env(),
+    )
+    shallow_shas = _load_shallow_commits(repo_dir)
+    tokens = proc.stdout.decode("utf-8", "replace").split("\0")
+    records: list[_CommitRecord] = []
+    # Each commit emits exactly 9 NUL-separated fields, terminated by one trailing empty token.
+    for i in range(0, len(tokens) - 8, 9):
+        sha, parents, authored_at, committed_at, a_name, a_email, c_name, c_email, raw_msg = tokens[i:i + 9]
+        hexsha = sha.strip()
+        parsed_parents = tuple(p for p in parents.split() if p)
+        if not parsed_parents and hexsha in shallow_shas:
+            parsed_parents = _raw_commit_parents(repo_dir, hexsha)
+        message = raw_msg.strip()
+        records.append(_CommitRecord(
+            hexsha=hexsha,
+            parents=parsed_parents,
+            authored_at=_iso_date(authored_at),
+            committed_at=_iso_date(committed_at),
+            author_name=a_name,
+            author_email=a_email,
+            committer_name=c_name,
+            committer_email=c_email,
+            summary=_first_summary_line(raw_msg),
+            message=message,
+        ))
+    return records
+
+
+def _batch_commit_file_changes(repo: git.Repo, commits: list[_CommitRecord]) -> dict[str, list[dict]]:
     """Read per-commit A/M/D statuses with a small number of `git log` processes.
 
     Starting a `git diff-tree` process for every commit dominated the first FalkorDB benchmark.
@@ -215,7 +367,8 @@ def _batch_commit_file_changes(repo: git.Repo, commits: list[git.Commit]) -> dic
     for start in range(0, len(commits), chunk_size):
         batch = commits[start:start + chunk_size]
         output = subprocess.run(
-            ["git", "-C", repo.working_tree_dir or repo.git_dir, "log", "--no-walk=unsorted",
+            ["git", "-C", repo.working_tree_dir or repo.git_dir, "log", "--no-show-signature",
+             "--no-walk=unsorted",
              "--root", "--diff-merges=first-parent", "--no-renames",
              "--format=%x1e%H%x00%P", "--name-status", "-z",
              *(commit.hexsha for commit in batch)],
@@ -579,7 +732,7 @@ def _github_metadata(owner: str, name: str, repo_id: str,
     return nodes, edges
 
 
-_HEX_SHA = re.compile(r"\A[0-9a-fA-F]{7,40}\Z")
+_HEX_SHA = re.compile(r"\A[0-9a-fA-F]{7,64}\Z")
 
 # A commit's check suites + their runs + the publishing app. `first:` caps a pathological commit
 # (>20 suites, or a CI matrix >100 runs in one suite); normal commits have one suite and a handful of runs.
@@ -859,18 +1012,14 @@ def sync_git_info(
     # Otherwise fetched remote-tracking or tag-only commits that didn't move a local branch head are
     # never collected on a later sync. (Keys changed from branch name to ref path; the first sync
     # after this ships re-walks each ref once, which is idempotent.)
-    current_tips: dict[str, str] = {}
-    for ref in repo.refs:
-        try:
-            current_tips[ref.path] = ref.commit.hexsha
-        except (ValueError, TypeError, git.GitCommandError):
-            continue
+    repo_dir = _git_dir_for_repo(repo)
+    all_refs = _list_refs(repo_dir)
+    current_tips: dict[str, str] = {refname: sha for refname, sha in all_refs if sha}
 
     def commits_to_add():
         seen: set[str] = set()
         if not previous_tips:
-            candidates = repo.iter_commits("--all")
-            for commit in candidates:
+            for commit in _iter_commits(repo_dir, "--all"):
                 if commit.hexsha not in seen:
                     seen.add(commit.hexsha)
                     yield commit
@@ -880,9 +1029,10 @@ def sync_git_info(
             if old_tip == tip:
                 continue
             try:
-                walk = repo.iter_commits(f"{old_tip}..{tip}") if old_tip and repo.is_ancestor(old_tip, tip) else repo.iter_commits(tip)
-            except (git.BadName, git.GitCommandError):
-                walk = repo.iter_commits(tip)
+                revspec = f"{old_tip}..{tip}" if old_tip and _is_ancestor(repo_dir, old_tip, tip) else tip
+                walk = _iter_commits(repo_dir, revspec)
+            except (subprocess.CalledProcessError, git.GitCommandError):
+                walk = _iter_commits(repo_dir, tip)
             for commit in walk:
                 if commit.hexsha not in seen:
                     seen.add(commit.hexsha)
@@ -901,13 +1051,13 @@ def sync_git_info(
     for commit in commits:
         cid = f"{repo_id}/commit/{commit.hexsha}"
         changes = file_changes_by_sha.get(commit.hexsha, [])
-        node_batch.append(_node("GitCommit", cid, sha=commit.hexsha, message=commit.message.strip(),
-                                authored_at=commit.authored_datetime.isoformat(),
-                                committed_at=commit.committed_datetime.isoformat(),
-                                summary=commit.summary, parents=[p.hexsha for p in commit.parents],
+        node_batch.append(_node("GitCommit", cid, sha=commit.hexsha, message=commit.message,
+                                authored_at=commit.authored_at,
+                                committed_at=commit.committed_at,
+                                summary=commit.summary, parents=list(commit.parents),
                                 changed_files=json.dumps(changes, separators=(",", ":"))))
-        for role, git_email, git_name in (("author", commit.author.email, commit.author.name),
-                                          ("committer", commit.committer.email, commit.committer.name)):
+        for role, git_email, git_name in (("author", commit.author_email, commit.author_name),
+                                          ("committer", commit.committer_email, commit.committer_name)):
             identity, display, source = _commit_user(commit_logins, commit.hexsha, role, git_email, git_name)
             if not identity:
                 continue
@@ -927,17 +1077,17 @@ def sync_git_info(
         cid = f"{repo_id}/commit/{commit.hexsha}"
         edge_batch.append(_edge("HAS_COMMIT", "GitRepository", repo_id, "GitCommit", cid))
         for rel, role, git_email, git_name in (
-            ("AUTHORED", "author", commit.author.email, commit.author.name),
-            ("COMMITTED", "committer", commit.committer.email, commit.committer.name),
+            ("AUTHORED", "author", commit.author_email, commit.author_name),
+            ("COMMITTED", "committer", commit.committer_email, commit.committer_name),
         ):
             identity, _display, _source = _commit_user(commit_logins, commit.hexsha, role, git_email, git_name)
             if not identity:
                 continue
             user_id = f"{repo_id}/user/{urllib.parse.quote(identity, safe='')}"
             edge_batch.append(_edge(rel, "GitCommit", cid, "GitUser", user_id))
-        for parent in commit.parents:
+        for parent_sha in commit.parents:
             edge_batch.append(_edge("PARENT_COMMIT", "GitCommit", cid, "GitCommit",
-                                    f"{repo_id}/commit/{parent.hexsha}"))
+                                    f"{repo_id}/commit/{parent_sha}"))
         for change in file_changes_by_sha[commit.hexsha]:
             properties = {
                 "change_type": change["change_type"],
@@ -949,38 +1099,38 @@ def sync_git_info(
             writer.merge_edges(edge_batch)
             edge_batch.clear()
 
-    local_tags = list(repo.tags)
+    local_tags = [(refname.removeprefix("refs/tags/"), sha)
+                  for refname, sha in all_refs if refname.startswith("refs/tags/")]
+    local_heads = [(refname.removeprefix("refs/heads/"), sha)
+                   for refname, sha in all_refs if refname.startswith("refs/heads/") and sha]
     ref_nodes, ref_edges = [], []
     # A ref can move (A->B); merge_edges only ADDS B's edge, leaving the stale edge to A behind, which
     # accumulates on every resync of a moved ref. Delete the current refs' prior target edges before
     # re-adding, so each ends with exactly one target. Local tags: delete just these tags' TAGS_COMMIT
     # (leaves github-only tags' edges intact when a local tag counterpart is re-added here anyway).
-    local_tag_ids = [f"{repo_id}/tag/{urllib.parse.quote(t.name, safe='')}" for t in local_tags]
+    local_tag_ids = [f"{repo_id}/tag/{urllib.parse.quote(name, safe='')}" for name, _ in local_tags]
     # Serial 2000-id slices: a repo's tag list is repo-sized, and a list-membership test costs ~ list
     # size per row on newer FalkorDB engines (#975).
     write_chunked(writer, "MATCH (t:GitTag)-[e:TAGS_COMMIT]->() WHERE t.id IN $ids DELETE e",
                   {"ids": local_tag_ids}, "ids")
-    # Branches are fully re-enumerated from repo.heads below, so drop all of this repo's branch target
+    # Branches are fully re-enumerated from local_heads below, so drop all of this repo's branch target
     # edges up front and re-add the current set.
     writer.query(
         "MATCH (:GitRepository {id: $repo})-[:HAS_BRANCH]->(:GitBranch)-[e:POINTS_TO_COMMIT]->() DELETE e",
         {"repo": repo_id},
     )
-    for tag in local_tags:
-        try:
-            target = tag.commit.hexsha
-        except (ValueError, TypeError, git.GitCommandError):
+    for tag_name, target in local_tags:
+        if not target:
             continue  # a tag pointing at a tree/blob (not a commit) -- no TAGS_COMMIT edge, don't abort
-        tag_id = f"{repo_id}/tag/{urllib.parse.quote(tag.name, safe='')}"
-        ref_nodes.append(_node("GitTag", tag_id, name=tag.name, target_sha=target, source="git"))
+        tag_id = f"{repo_id}/tag/{urllib.parse.quote(tag_name, safe='')}"
+        ref_nodes.append(_node("GitTag", tag_id, name=tag_name, target_sha=target, source="git"))
         ref_edges.extend((
             _edge("HAS_TAG", "GitRepository", repo_id, "GitTag", tag_id),
             _edge("TAGS_COMMIT", "GitTag", tag_id, "GitCommit", f"{repo_id}/commit/{target}"),
         ))
-    for branch in repo.heads:
-        branch_id = f"{repo_id}/branch/{urllib.parse.quote(branch.name, safe='')}"
-        target = branch.commit.hexsha
-        ref_nodes.append(_node("GitBranch", branch_id, name=branch.name, target_sha=target))
+    for branch_name, target in local_heads:
+        branch_id = f"{repo_id}/branch/{urllib.parse.quote(branch_name, safe='')}"
+        ref_nodes.append(_node("GitBranch", branch_id, name=branch_name, target_sha=target))
         ref_edges.extend((
             _edge("HAS_BRANCH", "GitRepository", repo_id, "GitBranch", branch_id),
             _edge("POINTS_TO_COMMIT", "GitBranch", branch_id, "GitCommit", f"{repo_id}/commit/{target}"),
