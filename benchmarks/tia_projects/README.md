@@ -23,15 +23,16 @@ Every release's numbers are in [`history.json`](history.json).
   request would be. The selected tests are not run: the size of the selection is what counts, not time.
 - **Changes counted:** commits that touch code. One that also touches a build, dependency or CI file is left
   out, as it runs every test on purpose. So is one that only touches documentation, as it runs none.
-- **Safety:** functions in the files those changes touch are made to fail, one at a time. Every test that fails
-  then must have been selected.
+- **Safety:** a sample of the functions in the files those changes touch (up to eight per project) are made to
+  fail, one at a time. Every test that fails then must have been selected. It is a sample: passing doesn't prove
+  that no test can ever be missed.
 
 ## What stops a release
 
 On any project:
 
 - a failing test that was not selected;
-- fewer tests saved than by the last release (one point of allowance);
+- fewer tests saved than by the last release (by more than one percentage point);
 - under 50% of the tests saved. black and scrapy are known to be under, with the reason in
   [`projects.json`](projects.json) (`under_floor`); they still may not get worse;
 - no result.
@@ -39,7 +40,8 @@ On any project:
 ## Run it
 
 [`tia-savings.yml`](../../.github/workflows/tia-savings.yml) runs every project, on a pull request that changes
-this folder or when started by hand. For one project:
+this folder or when started by hand. For one project
+(it works in `tia-work/`, which it deletes first; `--work` names another folder):
 
 ```bash
 mkdir -p results/httpx

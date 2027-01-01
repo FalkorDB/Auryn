@@ -126,7 +126,8 @@ These must pass before a pull request can merge:
 | `ruff`, `zizmor` | Lint for Python mistakes, and workflow security. |
 
 A release has one more check: [test impact on real projects](benchmarks/tia_projects/README.md). Nothing is
-published if Auryn misses a failing test on one of them, or saves fewer tests than the last release did.
+published if Auryn misses a failing test on one of them, or saves fewer tests than the last
+release did (by more than one percentage point).
 
 The project doesn't accept performance regressions: a failing `bench / bench` means fix the
 regression, not label it away. Codecov's coverage statuses are informational.
