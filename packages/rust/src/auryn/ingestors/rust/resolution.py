@@ -215,6 +215,8 @@ class RustGraphIndex:
     # `(declared module scope id, loaded file's scope id)` of the surviving files' `#[path]` modules
     # (`path_module_aliases`), read back from their File nodes' hidden `_path_modules`.
     path_modules: list = field(default_factory=list)
+    # Explicit imports in declaring scopes, so shared #[path] loaders can agree on a type.
+    path_imports: list = field(default_factory=list)
 
 
 def make_type_stub(type_id: str, kind: str, name: str, fields: list, type_parameters=(),
@@ -316,7 +318,7 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
         type_index[e.name].append(e)
     project_modules = {segment for _mid, segment, _dotted, _decl in c.module_nodes}
 
-    _, path_parents = _index_path_modules(raw_files, project_id, type_index)
+    _, path_parents, path_imports = _index_path_modules(raw_files, project_id, type_index)
     out: list[CallableLocation] = []
 
     def add(node_id: str, label: str, file_id: str, raw) -> None:
@@ -334,7 +336,7 @@ def callable_locations(raw_files, project_id: str) -> list[CallableLocation]:
         for m in e.raw.trait_methods:
             add(ids.method_id(e.type_id, m.name, [p.type for p in m.parameters]), "Method", e.file_id, m)
     for (impl_file_id, _, impl, _), owner, walk, qualified in _bound_impls(
-            c, type_index, project_modules, path_parents):
+            c, type_index, project_modules, path_parents, path_imports):
         if owner is None:
             # Foreign-type impl (#861): key the methods under the SAME per-crate stub id the full
             # pass authors, so deep-pass CALLS edges land on the real nodes (byte-identical ids).
@@ -374,8 +376,12 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
         file_ids[rf.path] = fid
         # `_path_modules`: the file's `#[path]` module declarations, for a resync's seed (hidden; None when
         # there are none, so a resync clears a stale list).
-        yield GraphNode("File", {"id": fid}, {"name": _basename(rf.path), "path": _norm(rf.path), "_path_modules": [
-            f"{declared}\t{target}" for declared, target in path_module_aliases(rf, project_id)] or None})
+        pairs = path_module_aliases(rf, project_id)
+        yield GraphNode("File", {"id": fid}, {
+            "name": _basename(rf.path), "path": _norm(rf.path),
+            "_path_modules": [f"{declared}\t{target}" for declared, target in pairs] or None,
+            "_path_imports": _loader_imports(rf, project_id, pairs) or None,
+        })
         yield GraphEdge("HAS_FILE", "Project", {"id": project_id}, "File", {"id": fid})
 
         ct = cargo.crate_target_for_path(rf.path)
@@ -467,7 +473,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
             type_by_id[e.type_id] = e
             if e.kind == "Struct":
                 type_fields.setdefault(e.type_id, {f.name: f.type for f in e.raw.fields if f.type})
-    module_aliases, path_parents = _index_path_modules(raw_files, project_id, type_index, seed)
+    module_aliases, path_parents, path_imports = _index_path_modules(raw_files, project_id, type_index, seed)
 
     callables: list[_Callable] = []
     # name -> (owner_id, mid, owner_name, param_count, takes_self, reach) -- param_count excludes `self`,
@@ -498,7 +504,7 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     foreign_stubs: dict[str, tuple[_TypeEntry, str, str]] = {}  # stub id -> (entry, qualified, origin)
     foreign_defs: set[tuple[str, str]] = set()  # (file_id, stub_id): File-DEFINES provenance (ADR 0005)
     for (impl_file_id, impl_scope_id, impl, impl_uses), owner, walk, qualified in _bound_impls(
-            c, type_index, project_modules, path_parents):
+            c, type_index, project_modules, path_parents, path_imports):
         if owner is None:
             if qualified is None or not impl.methods:
                 continue  # blanket/primitive/project-dangling impl, or nothing to land -- as before
@@ -722,20 +728,41 @@ def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
     return out
 
 
+def _loader_imports(raw, project_id, pairs):
+    """Explicit imports in scopes declaring path modules, also stored for incremental seeds."""
+    if not pairs:
+        return []
+    parents = {_module_scope_of(["super"], declared) for declared, _ in pairs}
+    ct = cargo.crate_target_for_path(raw.path)
+    cid = ids.crate_id(project_id, ct.package_dir, ct.kind, ct.name)
+    return sorted({f"{sid}\t{u}" for scope, sid, _ in iter_scopes(raw, cid) if sid in parents
+                   for u in scope.uses if not u.endswith("::*")})
+
+
 def _index_path_modules(raw_files, project_id, type_index, seed=None):
     """Both the node writer and the SCIP join must see the same names for path-loaded types."""
     # A `#[path = "actual.rs"] mod logical;` module's items are keyed by their file's path (`actual`), but
     # code names them through `logical`: index them under the declared module too.
-    module_aliases = [pair for rf in raw_files for pair in path_module_aliases(rf, project_id)]
+    module_aliases, imports = [], []
+    for rf in raw_files:
+        pairs = path_module_aliases(rf, project_id)
+        module_aliases.extend(pairs)
+        imports.extend(_loader_imports(rf, project_id, pairs))
     if seed is not None:
-        module_aliases += seed.path_modules
+        module_aliases.extend(seed.path_modules)
+        imports.extend(seed.path_imports)
+    path_imports = defaultdict(set)
+    for entry in imports:
+        parent, _, use = entry.partition("\t")
+        path, _, alias = use.partition(" as ")
+        path_imports[parent, alias or path.rsplit("::", 1)[-1]].add(path)
     path_parents: dict[str, set[str]] = defaultdict(set)
     for declared, loaded in module_aliases:
         parent = _module_scope_of(["super"], declared)
         if parent:
             path_parents[loaded].add(parent)
     _alias_scopes(type_index, module_aliases, lambda e, scope: replace(e, scope_id=scope), lambda e: e.scope_id)
-    return module_aliases, path_parents
+    return module_aliases, path_parents, path_imports
 
 
 def _alias_scopes(index: dict, aliases, renamed, scope_of) -> None:
@@ -1009,8 +1036,24 @@ def _direct_parents(scope_id: str, prefix: list[str], path_parents: dict[str, se
     return parents
 
 
+def _shared_impl_target(leaf, parents, imports, type_index):
+    """All loaders must explicitly name the same project type. A global name match is insufficient."""
+    owner = None
+    for parent in parents:
+        paths = imports.get((parent, leaf))
+        if not paths or len(paths) != 1 or any(e.scope_id == parent for e in type_index.get(leaf, ())):
+            return None
+        *prefix, name = next(iter(paths)).removeprefix("::").split("::")
+        scope = _module_scope_of(prefix, parent, rooted=prefix[:1] not in (["self"], ["super"]))
+        matches = {e.type_id: e for e in type_index.get(name, ()) if e.scope_id == scope}
+        if len(matches) != 1 or (owner and owner.type_id not in matches):
+            return None
+        owner = next(iter(matches.values()))
+    return owner
+
+
 def _type_binding(name, path, scope_id, uses, type_index, path_parents, *,
-                  impl_owner=False) -> tuple[_TypeEntry | None, bool, str]:
+                  impl_imports=None) -> tuple[_TypeEntry | None, bool, str]:
     """(Target, bound by the declaring parent, the name bound) for a type or path qualifier. A
     file loaded with #[path] keeps its physical id, but `super::T` (also `super::m::T`, or `m::T`
     under `use super::m`) reads the declaring module, as `crate::<declaring>::T` would. An
@@ -1029,13 +1072,17 @@ def _type_binding(name, path, scope_id, uses, type_index, path_parents, *,
             parents = _direct_parents(scope_id, prefix, path_parents)
             if not parents:
                 continue
-            if len(paths) != 1 or len(parents) != 1:
+            if len(paths) != 1:
+                return None, True, name
+            if len(parents) != 1:
+                if impl_imports is not None:
+                    return _shared_impl_target(leaf, parents, impl_imports, type_index), True, leaf
                 return None, True, name
             matches = {e.type_id: e for e in type_index.get(leaf, ()) if e.scope_id in parents}
             if not matches:
                 # A reimport through an intermediate loader can hide an enclosing
                 # type. Preserve an impl's lexical lookup before a global name guess.
-                if impl_owner:
+                if impl_imports is not None:
                     break
                 return _resolve_target(leaf, type_index, next(iter(parents))), False, leaf
             return (next(iter(matches.values())) if len(matches) == 1 else None), True, leaf
@@ -1051,7 +1098,7 @@ def _std_rooted(path: str, uses) -> bool:
     return bool(bound) and bound.split("::", 1)[0] in _STDLIB_ROOTS
 
 
-def _bound_impls(collected, type_index, project_modules, path_parents):
+def _bound_impls(collected, type_index, project_modules, path_parents, path_imports):
     """Share impl owner selection between the fast pass and deep callable locations."""
     # An impl on a project alias binds to the aliased type. An alias of a foreign
     # type still gets a stub, so the foreign-path check ignores aliases.
@@ -1065,13 +1112,21 @@ def _bound_impls(collected, type_index, project_modules, path_parents):
         name, path = impl.type_name, impl.type_path
         # A bare impl in a #[path] child can import its owner's type from the
         # declaring module through a glob. Local items and explicit imports win.
-        if (scope_id in path_parents and not path and "super::*" in uses
-                and not _use_path_for(name, uses)
-                and not any(e.scope_id == scope_id for e in type_index.get(name, ()))
-                and any(e.scope_id in path_parents[scope_id] for e in type_index.get(name, ()))):
-            path = f"super::{name}"
+        if scope_id in path_parents and not path:
+            # The parser retains both cfg arms. Do not move a local impl to
+            # the parent just because another arm imports a same-named type.
+            if any(e.scope_id == scope_id for e in type_index.get(name, ())):
+                uses = ()
+            elif not _use_path_for(name, uses):
+                # A single-segment use in Rust 2015 is rooted at the crate.
+                root = _root_import_for(name, uses) or (name if name in uses or f"::{name}" in uses else None)
+                if root:
+                    name, path = root, f"crate::{root}"
+                elif ("super::*" in uses
+                      and any(e.scope_id in path_parents[scope_id] for e in type_index.get(name, ()))):
+                    path = f"super::{name}"
         target, parent_bound, _ = _type_binding(name, path, scope_id, uses, type_index, path_parents,
-                                                impl_owner=True)
+                                                impl_imports=path_imports)
         if parent_bound and target is None:
             continue  # competing parents or imports cannot justify even a foreign stub
         owner, walk = _bind_type(target, type_index, project_modules, path_parents)

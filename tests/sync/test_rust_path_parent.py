@@ -113,3 +113,25 @@ def test_path_loaded_impl_resync_moves_method_to_declaring_parent(tmp_path, falk
 
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, edit, moved, first],
                     project="impl-parent", label="Rust impl parent", check_hop=check)
+
+
+def test_path_loaded_impl_rechecks_a_shared_loaders_import(tmp_path, falkordb_connection):
+    repo = GitRepo.init(tmp_path / "repo")
+    loader = 'use crate::t::T; #[path = "wire.rs"] mod child;'
+    wire = "use super::T; impl T { fn read(&self) {} }"
+    first = repo.write({
+        "src/lib.rs": "mod t { pub struct T; } mod u { pub struct T; } #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;",
+        "src/a.rs": loader, "src/z.rs": loader, "src/wire.rs": wire,
+    }).commit("same import")
+    edit = repo.write({"src/wire.rs": wire + "\n"}).commit("both loaders seeded")
+    split = repo.write({"src/z.rs": loader.replace("::t::", "::u::")}).commit("change only one import")
+
+    def check(graph, ref):
+        rows = graph.ro_query("MATCH (m:Method {name:'read'}) RETURN m.id").result_set
+        if ref == split:
+            assert not rows
+        else:
+            assert len(rows) == 1 and rows[0][0].endswith("/module/t.struct.t.method.read()")
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, edit, split, edit, first],
+                    project="impl-shared", label="Rust shared loader imports", check_hop=check)

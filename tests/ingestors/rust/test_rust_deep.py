@@ -504,3 +504,73 @@ def test_path_loaded_impl_keeps_enclosing_owner_through_reimport():
     (loc,) = resolution.callable_locations(raws, proj)
     assert loc.id.endswith("/module/z.struct.session.method.observe()")
     assert [n.key["id"] for n in resolution.resolve(raws, proj) if getattr(n, "label", None) == "Method"] == [loc.id]
+
+
+@pytest.mark.parametrize("loader", ["use T;", "use ::T;", "use T as Alias;"])
+def test_path_loaded_impl_prefers_explicit_root_import_to_parent_glob(loader):
+    name = "Alias" if " as " in loader else "T"
+    files = {
+        "src/lib.rs": "struct T; mod z;",
+        "src/z.rs": 'struct T; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": f"{loader} use super::*; impl {name} {{ fn read(&self) {{}} }}",
+    }
+    raws = [parse_source(src.encode(), path) for path, src in files.items()]
+    proj = project_id("paths")
+    (loc,) = resolution.callable_locations(raws, proj)
+    assert loc.id.endswith("/crate/lib.crate.struct.t.method.read()")
+    assert [n.key["id"] for n in resolution.resolve(raws, proj) if getattr(n, "label", None) == "Method"] == [loc.id]
+
+
+def test_path_loaded_impl_does_not_pick_an_inactive_parent_import_over_a_local_type():
+    files = {
+        "src/lib.rs": "mod z;",
+        "src/z.rs": 'struct T; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": """
+            #[cfg(unix)] struct T;
+            #[cfg(not(unix))] use super::T;
+            impl T { fn read(&self) {} }
+            #[cfg(unix)] fn check(t: &self::T) { t.read(); }
+        """,
+    }
+    raws = [parse_source(src.encode(), path) for path, src in files.items()]
+    proj = project_id("paths")
+    locs = {l.name: l.id for l in resolution.callable_locations(raws, proj)}
+    assert locs["read"].endswith("/module/wire.struct.t.method.read()")
+    assert any(e.from_key["id"] == locs["check"] and e.to_key["id"] == locs["read"]
+               for e in resolution.resolve(raws, proj) if getattr(e, "rel_type", None) == "CALLS")
+
+
+@pytest.mark.parametrize("owner", ["use super::T; impl T", "impl super::T"])
+@pytest.mark.parametrize("other", ["crate::t::T", "crate::u::T", "absent::T"])
+def test_path_loaded_impl_requires_shared_loaders_to_agree(owner, other):
+    # Both cfg alternatives are parsed. A global name fallback could pick the wrong T.
+    files = {
+        "src/lib.rs": "mod t { pub struct T; } mod u { pub struct T; } #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;",
+        "src/a.rs": 'use crate::t::T; #[path = "wire.rs"] mod child;',
+        "src/z.rs": f'use {other}; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": owner + " { fn read(&self) {} }",
+    }
+    raws = [parse_source(src.encode(), path) for path, src in files.items()]
+    proj = project_id("paths")
+    locs = [l.id for l in resolution.callable_locations(raws, proj)]
+    assert locs == [n.key["id"] for n in resolution.resolve(raws, proj) if getattr(n, "label", None) == "Method"]
+    if other == "crate::t::T":
+        assert len(locs) == 1 and locs[0].endswith("/module/t.struct.t.method.read()")
+    else:
+        assert not locs
+
+
+def test_path_loaded_impl_missing_parent_type_keeps_foreign_stub_on_resync():
+    # A surviving file can supply the loader. An unusable declaration without
+    # a parent must not manufacture a second loading scope.
+    proj = project_id("paths")
+    parent = parse_source(b'#[path = "wire.rs"] mod child;', "src/z.rs")
+    child = parse_source(b"use super::*; impl LocalTrait for External { fn visit(&self) {} }", "src/wire.rs")
+    (loc,) = resolution.callable_locations([parent, child], proj)
+    assert ".externtype." in loc.id
+    seed = resolution.RustGraphIndex()
+    seed.path_modules = resolution.path_module_aliases(parent, proj)
+    seed.path_modules.append((proj, seed.path_modules[0][1]))
+    methods = [n.key["id"] for n in resolution.resolve_incremental([child], proj, seed)
+               if getattr(n, "label", None) == "Method"]
+    assert methods == [loc.id]

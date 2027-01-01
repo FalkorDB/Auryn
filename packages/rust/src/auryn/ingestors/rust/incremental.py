@@ -512,16 +512,24 @@ def _path_module_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
     touched file adds, drops or retargets such a declaration, no id the reference reached need go away:
     pull the callers whose resolution refs name the module, and every referrer of an item in the module
     the declaration loaded before or loads now. The graph is still the pre-edit one here."""
-    before = {(str(declared), str(target)) for _fid, pairs in ro_rows_chunked(
-        writer, "MATCH (f:File) WHERE f.id IN $fids AND f._path_modules IS NOT NULL RETURN f.id, f._path_modules",
-        {"fids": list(touched_fids)}, "fids") for declared, target in (str(p).split("\t", 1) for p in pairs)}
-    after = {pair for raw in emit_raws for pair in resolution.path_module_aliases(raw, proj_id)}
+    before, after, old_uses, new_uses = set(), set(), set(), set()
+    for pairs, imports in ro_rows_chunked(
+            writer, "MATCH (f:File) WHERE f.id IN $fids AND f._path_modules IS NOT NULL "
+            "RETURN f._path_modules, f._path_imports", {"fids": list(touched_fids)}, "fids"):
+        before.update(tuple(str(p).split("\t", 1)) for p in pairs)
+        old_uses.update(imports or ())
+    for raw in emit_raws:
+        pairs = resolution.path_module_aliases(raw, proj_id)
+        after.update(pairs)
+        new_uses.update(resolution._loader_imports(raw, proj_id, pairs))
     changed = before ^ after
-    if not changed and not types_changed:
+    # A loader's imports can change a shared child's impl owner even if
+    # the declaration and every type id stayed put. Body-only edits cannot.
+    if not changed and not types_changed and old_uses == new_uses:
         return set()
     # A missing or ambiguous super::T leaves no edge to follow. Adding a type or
     # removing a competing candidate can bind T even when the declaration is unchanged.
-    loaded = sorted({target for _, target in (before | after if types_changed else changed)})
+    loaded = sorted({target for _, target in (before | after if types_changed or old_uses != new_uses else changed)})
     out = {str(f) for (f,) in ro_rows_chunked(
         writer, "MATCH (f:File)-[:DEFINES]->(m:Module) WHERE m.id IN $loaded RETURN DISTINCT f.id",
         {"loaded": loaded}, "loaded")}
@@ -807,12 +815,13 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     # The surviving files' `#[path]` module declarations, so an emit file's `logical::f()` reads the
     # file the declaration loads as in a full ingest (resolution `path_module_aliases`).
     seeded = set(seed_file_ids)
-    for fid, pairs in writer.ro_query(
+    for fid, pairs, imports in writer.ro_query(
         "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi AND f._path_modules IS NOT NULL "
-        "RETURN f.id, f._path_modules", {"lo": lo, "hi": hi},
+        "RETURN f.id, f._path_modules, f._path_imports", {"lo": lo, "hi": hi},
     ).result_set:
         if str(fid) in seeded:
             idx.path_modules.extend(tuple(str(p).split("\t", 1)) for p in pairs)
+            idx.path_imports.extend(imports or ())
     return idx
 
 
