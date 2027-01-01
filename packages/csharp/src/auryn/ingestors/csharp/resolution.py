@@ -404,7 +404,10 @@ def _compute_controller_like(entries: list[_TypeEntry], type_index: dict[str, li
     controller_like: set[str] = set()
     for entry in entries:
         has_attribute = any(a.name == "ApiController" for a in entry.raw_type.attributes)
-        has_base_name = any(b in _CONTROLLER_BASE_NAMES for b in entry.raw_type.base_list)
+        has_base_name = any(
+            b in _CONTROLLER_BASE_NAMES and arity in (None, 0)
+            for b, arity in _base_entries(entry.raw_type)
+        )
         if has_attribute or has_base_name:
             controller_like.add(entry.type_id)
 

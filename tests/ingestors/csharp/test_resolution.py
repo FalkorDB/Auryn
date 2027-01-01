@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from auryn.core.graph_model import GraphEdge, GraphNode
 from auryn.ingestors.csharp import resolution
+from auryn.ingestors.csharp.file_parser import parse_source
 from auryn.ingestors.csharp.raw_model import (
     RawAttribute,
     RawCall,
@@ -495,8 +496,6 @@ def test_httpclient_call_materializes_route_keyed_endpoint():
 
 def test_generic_base_interface_does_not_match_non_generic_interface():
     """Issue #1339: `class Foo<T> : IBar<T>` must not link IMPLEMENTS to a non-generic `IBar`."""
-    from auryn.ingestors.csharp.file_parser import parse_source
-
     src = b"""
     namespace Acme
     {
@@ -513,8 +512,6 @@ def test_generic_base_interface_does_not_match_non_generic_interface():
 def test_base_type_resolution_matches_generic_arity_for_interfaces_and_classes():
     """Issue #1339: when `IBar`, `IBar<T>`, and `IBar<K, V>` coexist, each base-list entry
     resolves to the type matching its type-argument count (arity)."""
-    from auryn.ingestors.csharp.file_parser import parse_source
-
     src = b"""
     namespace Acme
     {
@@ -547,10 +544,8 @@ def test_base_type_resolution_matches_generic_arity_for_interfaces_and_classes()
 
 
 def test_controller_like_inheritance_respects_generic_arity():
-    """`_compute_controller_like` must not treat `class Helper : MyBase<int>` as inheriting from
-    a non-generic `MyBase : ControllerBase`."""
-    from auryn.ingestors.csharp.file_parser import parse_source
-
+    """`_compute_controller_like` must not treat `class NotAController : MyBase<int>` as inheriting
+    from a non-generic `MyBase : ControllerBase`."""
     src = b"""
     using Microsoft.AspNetCore.Mvc;
     namespace Acme
