@@ -540,7 +540,7 @@ def test_path_loaded_impl_does_not_pick_an_inactive_parent_import_over_a_local_t
                for e in resolution.resolve(raws, proj) if getattr(e, "rel_type", None) == "CALLS")
 
 
-@pytest.mark.parametrize("owner", ["use super::T; impl T", "impl super::T"])
+@pytest.mark.parametrize("owner", ["use super::T; impl T", "impl super::T", "use super::*; impl T"])
 @pytest.mark.parametrize("other", ["crate::t::T", "crate::u::T", "absent::T"])
 def test_path_loaded_impl_requires_shared_loaders_to_agree(owner, other):
     # Both cfg alternatives are parsed. A global name fallback could pick the wrong T.
@@ -560,12 +560,13 @@ def test_path_loaded_impl_requires_shared_loaders_to_agree(owner, other):
         assert not locs
 
 
-def test_path_loaded_impl_missing_parent_type_keeps_foreign_stub_on_resync():
+@pytest.mark.parametrize("imports", ["use super::*;", ""])
+def test_path_loaded_impl_missing_parent_type_keeps_foreign_stub_on_resync(imports):
     # A surviving file can supply the loader. An unusable declaration without
     # a parent must not manufacture a second loading scope.
     proj = project_id("paths")
     parent = parse_source(b'#[path = "wire.rs"] mod child;', "src/z.rs")
-    child = parse_source(b"use super::*; impl LocalTrait for External { fn visit(&self) {} }", "src/wire.rs")
+    child = parse_source(imports.encode() + b" impl LocalTrait for External { fn visit(&self) {} }", "src/wire.rs")
     (loc,) = resolution.callable_locations([parent, child], proj)
     assert ".externtype." in loc.id
     seed = resolution.RustGraphIndex()
@@ -574,3 +575,49 @@ def test_path_loaded_impl_missing_parent_type_keeps_foreign_stub_on_resync():
     methods = [n.key["id"] for n in resolution.resolve_incremental([child], proj, seed)
                if getattr(n, "label", None) == "Method"]
     assert methods == [loc.id]
+
+
+@pytest.mark.parametrize(("left", "right", "expected"), [
+    ("pub struct T;", "use crate::a::T;", "a"),
+    ('#[path = "shared.rs"] mod m; use m::T;', '#[path = "shared.rs"] mod m; use m::T;', "shared"),
+    ("use crate::t as m; use m::T;", "use crate::t as m; use m::T;", "t"),
+    ("use crate::t as m; use m::T;", "use crate::u as m; use m::T;", None),
+    ("use crate::t as m; use crate::u as m; use m::T;", "use m::T;", None),
+    ("use n::m; use m::n; use m::T;", "use m::T;", None),
+    ("pub struct T; use crate::t::T;", "use crate::a::T;", None),
+    ("use m::T;", "use ::m::T;", "m"),
+])
+def test_shared_impl_compares_actual_types_in_each_loader(left, right, expected):
+    load = '#[path = "wire.rs"] mod child;'
+    files = {
+        "src/lib.rs": """
+            mod m { pub struct T; } mod t { pub struct T; } mod u { pub struct T; }
+            #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;
+        """,
+        "src/a.rs": left + load,
+        "src/z.rs": right + load,
+        "src/shared.rs": "pub struct T;",
+        "src/wire.rs": "impl super::T { fn read(&self) {} }",
+    }
+    raws = [parse_source(src.encode(), path) for path, src in files.items()]
+    proj = project_id("paths")
+    locs = [l.id for l in resolution.callable_locations(raws, proj)]
+    assert locs == [n.key["id"] for n in resolution.resolve(raws, proj) if getattr(n, "label", None) == "Method"]
+    if expected:
+        assert len(locs) == 1 and locs[0].endswith(f"/module/{expected}.struct.t.method.read()")
+    else:
+        assert not locs
+
+
+@pytest.mark.parametrize("ordinary", ["mod wire;", '#[path = "wire.rs"] mod wire;'])
+def test_shared_impl_also_checks_the_ordinary_parent(ordinary):
+    files = {
+        "src/lib.rs": "struct T; #[cfg(unix)] " + ordinary + " #[cfg(not(unix))] mod z;",
+        "src/z.rs": 'struct T; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": "use super::T; impl T { fn read(&self) {} }",
+    }
+    raws = [parse_source(src.encode(), path) for path, src in files.items()]
+    proj = project_id("paths")
+    assert not resolution.path_module_aliases(raws[0], proj)  # never alias a module back to itself
+    assert not list(resolution.callable_locations(raws, proj))
+    assert not [n for n in resolution.resolve(raws, proj) if getattr(n, "label", None) == "Method"]

@@ -519,20 +519,29 @@ def _path_module_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
         before.update(tuple(str(p).split("\t", 1)) for p in pairs)
         old_uses.update(imports or ())
     for raw in emit_raws:
-        pairs = resolution.path_module_aliases(raw, proj_id)
+        pairs = resolution.path_module_aliases(raw, proj_id, include_identity=True)
         after.update(pairs)
         new_uses.update(resolution._loader_imports(raw, proj_id, pairs))
-    changed = before ^ after
+    delta = before ^ after
     # A loader's imports can change a shared child's impl owner even if
     # the declaration and every type id stayed put. Body-only edits cannot.
-    if not changed and not types_changed and old_uses == new_uses:
+    if not delta and not types_changed and old_uses == new_uses:
         return set()
-    # A missing or ambiguous super::T leaves no edge to follow. Adding a type or
-    # removing a competing candidate can bind T even when the declaration is unchanged.
-    loaded = sorted({target for _, target in (before | after if types_changed or old_uses != new_uses else changed)})
+    changed = {(d, t) for d, t in delta if d != t}
+    # An ambiguous impl has no edge to follow. Its parents can agree again
+    # after an edit to the imported type or a retargeted module in its path.
+    # Include ordinary declarations only where another loader aliases the file.
+    prefix = proj_id + "/file/"
+    pairs = {tuple(str(p).split("\t", 1)) for (row,) in writer.ro_query(
+        "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi AND f._path_modules IS NOT NULL "
+        "RETURN f._path_modules", {"lo": prefix, "hi": prefix + chr(0xFFFF)}).result_set for p in row}
+    parents = resolution._path_parents(pairs | after)
+    loaded = {t for _, t in before | after if t in parents}
+    if types_changed or delta:
+        loaded.update(t for t, scopes in parents.items() if len(scopes) > 1)
     out = {str(f) for (f,) in ro_rows_chunked(
         writer, "MATCH (f:File)-[:DEFINES]->(m:Module) WHERE m.id IN $loaded RETURN DISTINCT f.id",
-        {"loaded": loaded}, "loaded")}
+        {"loaded": sorted(loaded)}, "loaded")}
     if not changed:
         return out
     # A path call records the module it leads with (`logical::f()`) and the function it names (also for

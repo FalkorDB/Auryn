@@ -135,3 +135,50 @@ def test_path_loaded_impl_rechecks_a_shared_loaders_import(tmp_path, falkordb_co
 
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, edit, split, edit, first],
                     project="impl-shared", label="Rust shared loader imports", check_hop=check)
+
+
+def test_shared_impl_restored_when_only_the_imported_module_changes(tmp_path, falkordb_connection):
+    repo = GitRepo.init(tmp_path / "repo")
+    load = 'use crate::t::T; #[path = "wire.rs"] mod child;'
+    first = repo.write({
+        "src/lib.rs": "mod t; #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;",
+        "src/t.rs": "#[cfg(unix)] pub struct T; #[cfg(not(unix))] pub enum T {}",
+        "src/a.rs": load, "src/z.rs": load,
+        "src/wire.rs": "impl super::T { fn read(&self) {} }",
+    }).commit("ambiguous type")
+    unique = repo.write({"src/t.rs": "pub struct T;"}).commit("only the struct remains")
+
+    def check(graph, ref):
+        rows = graph.ro_query("MATCH (m:Method {name:'read'}) RETURN m.id").result_set
+        if ref == first:
+            assert not rows
+        else:
+            assert len(rows) == 1 and rows[0][0].endswith("/module/t.struct.t.method.read()")
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, unique, first],
+                    project="impl-recover", label="Rust shared imported type", check_hop=check)
+
+
+def test_shared_impl_rechecks_ordinary_and_retargeted_loaders(tmp_path, falkordb_connection):
+    repo = GitRepo.init(tmp_path / "repo")
+    root = "struct T; mod m { pub struct T; } mod a; mod z;"
+    load = '#[path = "types.rs"] mod m; use m::T; #[path = "wire.rs"] mod child;'
+    wire = "use super::*; impl T { fn read(&self) {} }"
+    first = repo.write({
+        "src/lib.rs": root, "src/a.rs": load, "src/z.rs": load,
+        "src/types.rs": "pub struct T;", "src/other.rs": "pub struct T;", "src/wire.rs": wire,
+    }).commit("two paths to the same type")
+    split = repo.write({"src/z.rs": load.replace("types.rs", "other.rs")}).commit("retarget only m")
+    ordinary = repo.write({"src/z.rs": load, "src/lib.rs": root + "mod wire;"}).commit("add ordinary loader")
+    edit = repo.write({"src/wire.rs": wire + "\n"}).commit("seed all three declarations")
+
+    def check(graph, ref):
+        rows = graph.ro_query("MATCH (m:Method {name:'read'}) RETURN m.id").result_set
+        if ref == first:
+            assert len(rows) == 1 and rows[0][0].endswith("/module/types.struct.t.method.read()")
+        else:
+            assert not rows
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache",
+                    [first, split, first, ordinary, edit, ordinary, first],
+                    project="impl-retarget", label="Rust shared loader declarations", check_hop=check)

@@ -374,9 +374,9 @@ def _resolve(raw_files, project_id: str, seed: "RustGraphIndex | None") -> Itera
     for rf in raw_files:
         fid = ids.file_id(project_id, rf.path)
         file_ids[rf.path] = fid
-        # `_path_modules`: the file's `#[path]` module declarations, for a resync's seed (hidden; None when
+        # `_path_modules`: the file's out-of-line module declarations, for a resync's seed (hidden; None when
         # there are none, so a resync clears a stale list).
-        pairs = path_module_aliases(rf, project_id)
+        pairs = path_module_aliases(rf, project_id, include_identity=True)
         yield GraphNode("File", {"id": fid}, {
             "name": _basename(rf.path), "path": _norm(rf.path),
             "_path_modules": [f"{declared}\t{target}" for declared, target in pairs] or None,
@@ -685,7 +685,7 @@ def file_scope(path: str, crate_id: str) -> tuple[str, str]:
     return (ids.module_id(crate_id, dotted) if dotted else crate_id), dotted
 
 
-def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
+def path_module_aliases(raw, project_id: str, *, include_identity: bool = False) -> list[tuple[str, str]]:
     """`(declared module scope id, scope id of the file it loads)` for each `#[path = "x.rs"] mod m;` the
     file declares, at its top level or in an inline module (#860). Item ids stay path-derived (the loaded
     file's own module), so a full ingest, a resync and the SCIP join key them alike; resolution reads the
@@ -693,7 +693,8 @@ def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
     `mod a { mod b { .. } }` to `a/b` below it, or below `x/` when the file is an `x.rs` that is neither a
     crate root nor a `mod.rs`. An ordinary `mod m;` counts too where a `#[path]` on an enclosing inline module
     moved its directory (`#[path = "physical"] mod tree { mod wire; }` loads `physical/wire.rs`). A file whose path names no module (a crate root, an unconventional location)
-    gets no pair: aliasing a crate root would put every crate-root item under `m`."""
+    gets no pair: aliasing a crate root would put every crate-root item under `m`. With include_identity
+    keep ordinary declarations too: a second loader can name the same file via `#[path]`."""
     out = []
     declarer = cargo.crate_target_for_path(raw.path)
     crate_id = ids.crate_id(project_id, declarer.package_dir, declarer.kind, declarer.name)
@@ -713,9 +714,11 @@ def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
                     posixpath.join(below, m.name.removeprefix("r#")))  # `mod r#tree`'s directory is `tree`
                 stack.append((m, name, inner, inner, moved or m.path_attr is not None))
                 continue
-            if not (m.path_attr or moved):
-                continue
             declared = ids.module_id(crate_id, name)
+            if not (m.path_attr or moved):
+                if include_identity:
+                    out.append((declared, declared))
+                continue
             # an ordinary `mod m;` loads `m.rs` below its module's directory, which isn't the usual one
             # when a `#[path]` on an enclosing inline module moved it
             target = posixpath.normpath(posixpath.join(directory, m.path_attr.replace("\\", "/")) if m.path_attr
@@ -723,7 +726,7 @@ def path_module_aliases(raw, project_id: str) -> list[tuple[str, str]]:
             loaded = cargo.crate_target_for_path(target)
             target_scope, target_dotted = file_scope(
                 target, ids.crate_id(project_id, loaded.package_dir, loaded.kind, loaded.name))
-            if target_dotted and target_scope != declared:
+            if target_dotted and (include_identity or target_scope != declared):
                 out.append((declared, target_scope))
     return out
 
@@ -739,13 +742,23 @@ def _loader_imports(raw, project_id, pairs):
                    for u in scope.uses if not u.endswith("::*")})
 
 
+def _path_parents(pairs):
+    """Ordinary declarations can compete with a path alias, but never create aliases on their own."""
+    targets = {t for d, t in pairs if d != t}
+    parents: dict[str, set[str]] = defaultdict(set)
+    for declared, target in pairs:
+        if target in targets and (parent := _module_scope_of(["super"], declared)):
+            parents[target].add(parent)
+    return parents
+
+
 def _index_path_modules(raw_files, project_id, type_index, seed=None):
     """Both the node writer and the SCIP join must see the same names for path-loaded types."""
     # A `#[path = "actual.rs"] mod logical;` module's items are keyed by their file's path (`actual`), but
     # code names them through `logical`: index them under the declared module too.
     module_aliases, imports = [], []
     for rf in raw_files:
-        pairs = path_module_aliases(rf, project_id)
+        pairs = path_module_aliases(rf, project_id, include_identity=True)
         module_aliases.extend(pairs)
         imports.extend(_loader_imports(rf, project_id, pairs))
     if seed is not None:
@@ -756,11 +769,8 @@ def _index_path_modules(raw_files, project_id, type_index, seed=None):
         parent, _, use = entry.partition("\t")
         path, _, alias = use.partition(" as ")
         path_imports[parent, alias or path.rsplit("::", 1)[-1]].add(path)
-    path_parents: dict[str, set[str]] = defaultdict(set)
-    for declared, loaded in module_aliases:
-        parent = _module_scope_of(["super"], declared)
-        if parent:
-            path_parents[loaded].add(parent)
+    path_parents = _path_parents(module_aliases)
+    module_aliases = [(a, b) for a, b in module_aliases if a != b]
     _alias_scopes(type_index, module_aliases, lambda e, scope: replace(e, scope_id=scope), lambda e: e.scope_id)
     return module_aliases, path_parents, path_imports
 
@@ -1036,16 +1046,44 @@ def _direct_parents(scope_id: str, prefix: list[str], path_parents: dict[str, se
     return parents
 
 
+def _loader_types(leaf, parent, imports, type_index):
+    """Candidates from this loader alone. Never use the name-global fallback to establish agreement."""
+    local = {e.type_id: e for e in type_index.get(leaf, ()) if e.scope_id == parent}
+    paths = imports.get((parent, leaf))
+    if not paths:
+        return local
+    if local or len(paths) != 1:
+        return {}  # competing cfg bindings
+    path = next(iter(paths))
+    seen = set()
+    # Expand a loader's own module aliases before looking for a same-named crate-root module.
+    while not path.startswith("::") and "::" in path:
+        head, _, rest = path.partition("::")
+        aliases = imports.get((parent, head))
+        if head in _PROJECT_PATH_ROOTS or not aliases:
+            break
+        if head in seen or len(aliases) != 1:
+            return {}
+        seen.add(head)
+        path = f"{next(iter(aliases))}::{rest}"
+    *prefix, name = path.removeprefix("::").split("::")
+    # Relative first, then crate-root for 2015 imports. An explicit root is never relative.
+    rooted = not prefix or path.startswith("::")
+    scopes = [_module_scope_of(prefix, parent, rooted=rooted)]
+    if not rooted and prefix[0] not in _PROJECT_PATH_ROOTS:
+        scopes.append(_module_scope_of(prefix, parent, rooted=True))
+    for scope in scopes:
+        matches = {e.type_id: e for e in type_index.get(name, ()) if e.scope_id == scope}
+        if matches:
+            return matches
+    return {}
+
+
 def _shared_impl_target(leaf, parents, imports, type_index):
-    """All loaders must explicitly name the same project type. A global name match is insufficient."""
+    """Every loader must bind to one and the same physical type, by declaration or import."""
     owner = None
     for parent in parents:
-        paths = imports.get((parent, leaf))
-        if not paths or len(paths) != 1 or any(e.scope_id == parent for e in type_index.get(leaf, ())):
-            return None
-        *prefix, name = next(iter(paths)).removeprefix("::").split("::")
-        scope = _module_scope_of(prefix, parent, rooted=prefix[:1] not in (["self"], ["super"]))
-        matches = {e.type_id: e for e in type_index.get(name, ()) if e.scope_id == scope}
+        matches = _loader_types(leaf, parent, imports, type_index)
         if len(matches) != 1 or (owner and owner.type_id not in matches):
             return None
         owner = next(iter(matches.values()))
@@ -1122,9 +1160,11 @@ def _bound_impls(collected, type_index, project_modules, path_parents, path_impo
                 root = _root_import_for(name, uses) or (name if name in uses or f"::{name}" in uses else None)
                 if root:
                     name, path = root, f"crate::{root}"
-                elif ("super::*" in uses
-                      and any(e.scope_id in path_parents[scope_id] for e in type_index.get(name, ()))):
-                    path = f"super::{name}"
+                elif "super::*" in uses:
+                    parents = path_parents[scope_id]
+                    if (any(e.scope_id in parents for e in type_index.get(name, ()))
+                            or (len(parents) > 1 and any((p, name) in path_imports for p in parents))):
+                        path = f"super::{name}"
         target, parent_bound, _ = _type_binding(name, path, scope_id, uses, type_index, path_parents,
                                                 impl_imports=path_imports)
         if parent_bound and target is None:
