@@ -197,7 +197,7 @@ dev = [
     # so the embedded/serverless FalkorDB path (auryn quickstart) is exercised in CI. Only where
     # falkordblite ships wheels (Linux, Apple-silicon macOS): `uv sync` still works elsewhere.
     "falkordblite>=1.0.0; sys_platform == 'linux' or (sys_platform == 'darwin' and platform_machine == 'arm64')",
-    "pytest>=8.0,<9.2",  # 9.2 breaks pytest-forked 1.7.5 (every --forked test fails); test impact needs it (#1234)
+    "pytest>=8.0,<9.3",  # 9.2 breaks pytest-forked 1.7.5 (every --forked test fails); test impact needs it (#1234)
     "pytest-benchmark>=5.2.3",
     "pytest-cov>=5.0",
     "pytest-xdist>=3.6",    # parallel test execution (addopts `-n auto`); each worker gets its own embedded FalkorDB
