@@ -432,3 +432,288 @@ def test_deep_inline_resolves_calls_end_to_end(graph, tmp_path):
     # deep resolution zeroes the fast pass's incompleteness count
     r = graph.ro_query("MATCH (f:Function {name:'via_generic'}) RETURN f.unresolved_calls").result_set
     assert r and r[0][0] == 0
+
+
+@pytest.mark.parametrize("imports,owner", [
+    ("use super::*;", "Repair"),
+    ("use super::Repair;", "Repair"),
+    ("", "super::Repair"),
+])
+def test_path_loaded_impl_uses_same_owner_for_locations_and_calls(imports, owner):
+    # The logical path delivery::pattern and the physical file wire.rs name the same
+    # type. The impl in check.rs also reads its parent through a path attribute.
+    files = {
+        "src/lib.rs": "mod a { pub struct Repair; } mod delivery;",
+        "src/delivery.rs": """
+            #[path = "wire.rs"] mod pattern;
+            impl pattern::Repair { fn read(&self) { self.interpret(); } }
+            fn report(r: &pattern::Repair) { r.read(); }
+        """,
+        "src/wire.rs": """
+            pub(super) struct Repair;
+            impl Repair { pub(super) fn interpret(&self) {} }
+            #[path = "check.rs"] mod check;
+        """,
+        "src/check.rs": f"{imports} impl {owner} {{ fn audit(&self) {{ self.read(); }} }}",
+    }
+    raws = [parse_source(source.encode(), path) for path, source in files.items()]
+    proj = project_id("paths")
+    items = list(resolution.resolve(raws, proj))
+    methods = {item.properties["name"]: item.key["id"] for item in items
+               if getattr(item, "label", None) == "Method"}
+    locs = {loc.name: loc for loc in resolution.callable_locations(raws, proj)}
+    for name, path in (("read", "src/delivery.rs"), ("interpret", "src/wire.rs"), ("audit", "src/check.rs")):
+        assert methods[name].endswith(f"/module/wire.struct.repair.method.{name}()")
+        assert locs[name].id == methods[name]
+        assert locs[name].rel_path == path
+    assert {(e.from_key["id"], e.to_key["id"]) for e in items if getattr(e, "rel_type", None) == "CALLS"} == {
+        (locs[src].id, locs[dst].id) for src, dst in (("report", "read"), ("read", "interpret"), ("audit", "read"))
+    }
+
+
+def test_path_loaded_impl_respects_shadowing_and_ambiguous_loaders():
+    files = {
+        "src/lib.rs": "mod a; mod z;",
+        "src/a.rs": 'pub struct T; #[path = "wire.rs"] mod child;',
+        "src/z.rs": 'pub struct T; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": "use super::*; impl T { fn ambiguous(&self) {} }",
+    }
+    proj = project_id("paths")
+    for local in ("", "struct T;"):
+        raw = [parse_source((source + (local if path == "src/wire.rs" else "")).encode(), path)
+               for path, source in files.items()]
+        ids = [loc.id for loc in resolution.callable_locations(raw, proj)]
+        assert ids == [n.key["id"] for n in resolution.resolve(raw, proj) if getattr(n, "label", None) == "Method"]
+        if local:
+            assert len(ids) == 1 and ids[0].endswith("wire.struct.t.method.ambiguous()")
+        else:
+            assert not ids
+
+
+def test_path_loaded_impl_keeps_enclosing_owner_through_reimport():
+    # middle imports Session from its parent instead of defining another type.
+    # Searching the entire project by name here used to let a::Session win.
+    files = {
+        "src/lib.rs": "mod a { pub struct Session; } mod z;",
+        "src/z.rs": "pub struct Session; mod middle;",
+        "src/z/middle.rs": 'use super::Session; #[path = "extra.rs"] mod child;',
+        "src/z/extra.rs": "use super::Session; impl Session { fn observe(&self) {} }",
+    }
+    raws = [parse_source(source.encode(), path) for path, source in files.items()]
+    proj = project_id("paths")
+    (loc,) = resolution.callable_locations(raws, proj)
+    assert loc.id.endswith("/module/z.struct.session.method.observe()")
+    assert [n.key["id"] for n in resolution.resolve(raws, proj) if getattr(n, "label", None) == "Method"] == [loc.id]
+
+
+@pytest.mark.parametrize("loader", ["use T;", "use ::T;", "use T as Alias;"])
+def test_path_loaded_impl_prefers_explicit_root_import_to_parent_glob(loader):
+    name = "Alias" if " as " in loader else "T"
+    files = {
+        "src/lib.rs": "struct T; mod z;",
+        "src/z.rs": 'struct T; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": f"{loader} use super::*; impl {name} {{ fn read(&self) {{}} }}",
+    }
+    raws = [parse_source(src.encode(), path) for path, src in files.items()]
+    proj = project_id("paths")
+    (loc,) = resolution.callable_locations(raws, proj)
+    assert loc.id.endswith("/crate/lib.crate.struct.t.method.read()")
+    assert [n.key["id"] for n in resolution.resolve(raws, proj) if getattr(n, "label", None) == "Method"] == [loc.id]
+
+
+def test_path_loaded_impl_does_not_pick_an_inactive_parent_import_over_a_local_type():
+    files = {
+        "src/lib.rs": "mod z;",
+        "src/z.rs": 'struct T; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": """
+            #[cfg(unix)] struct T;
+            #[cfg(not(unix))] use super::T;
+            impl T { fn read(&self) {} }
+            #[cfg(unix)] fn check(t: &self::T) { t.read(); }
+        """,
+    }
+    raws = [parse_source(src.encode(), path) for path, src in files.items()]
+    proj = project_id("paths")
+    locs = {l.name: l.id for l in resolution.callable_locations(raws, proj)}
+    assert locs["read"].endswith("/module/wire.struct.t.method.read()")
+    assert any(e.from_key["id"] == locs["check"] and e.to_key["id"] == locs["read"]
+               for e in resolution.resolve(raws, proj) if getattr(e, "rel_type", None) == "CALLS")
+
+
+@pytest.mark.parametrize("owner", ["use super::T; impl T", "impl super::T", "use super::*; impl T"])
+@pytest.mark.parametrize("other", ["crate::t::T", "crate::u::T", "absent::T"])
+def test_path_loaded_impl_requires_shared_loaders_to_agree(owner, other):
+    # Both cfg alternatives are parsed. A global name fallback could pick the wrong T.
+    files = {
+        "src/lib.rs": "mod t { pub struct T; } mod u { pub struct T; } #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;",
+        "src/a.rs": 'use crate::t::T; #[path = "wire.rs"] mod child;',
+        "src/z.rs": f'use {other}; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": owner + " { fn read(&self) {} }",
+    }
+    raws = [parse_source(src.encode(), path) for path, src in files.items()]
+    proj = project_id("paths")
+    locs = [l.id for l in resolution.callable_locations(raws, proj)]
+    assert locs == [n.key["id"] for n in resolution.resolve(raws, proj) if getattr(n, "label", None) == "Method"]
+    if other == "crate::t::T":
+        assert len(locs) == 1 and locs[0].endswith("/module/t.struct.t.method.read()")
+    else:
+        assert not locs
+
+
+@pytest.mark.parametrize("imports", ["use super::*;", ""])
+def test_path_loaded_impl_missing_parent_type_keeps_foreign_stub_on_resync(imports):
+    # A surviving file can supply the loader. An unusable declaration without
+    # a parent must not manufacture a second loading scope.
+    proj = project_id("paths")
+    parent = parse_source(b'#[path = "wire.rs"] mod child;', "src/z.rs")
+    child = parse_source(imports.encode() + b" impl LocalTrait for External { fn visit(&self) {} }", "src/wire.rs")
+    (loc,) = resolution.callable_locations([parent, child], proj)
+    assert ".externtype." in loc.id
+    seed = resolution.RustGraphIndex()
+    seed.path_modules = resolution.path_module_aliases(parent, proj)
+    seed.path_modules.append((proj, seed.path_modules[0][1]))
+    methods = [n.key["id"] for n in resolution.resolve_incremental([child], proj, seed)
+               if getattr(n, "label", None) == "Method"]
+    assert methods == [loc.id]
+
+
+@pytest.mark.parametrize(("left", "right", "expected"), [
+    ("pub struct T;", "use crate::a::T;", "a"),
+    ('#[path = "shared.rs"] mod m; use m::T;', '#[path = "shared.rs"] mod m; use m::T;', "shared"),
+    ("use crate::t as m; use m::T;", "use crate::t as m; use m::T;", "t"),
+    ("use crate::t as m; use m::T;", "use crate::u as m; use m::T;", None),
+    ("use crate::t as m; use crate::u as m; use m::T;", "use m::T;", None),
+    ("use n::m; use m::n; use m::T;", "use m::T;", None),
+    ("pub struct T; use crate::t::T;", "use crate::a::T;", None),
+    ("use m::T;", "use ::m::T;", "m"),
+])
+def test_shared_impl_compares_actual_types_in_each_loader(left, right, expected):
+    load = '#[path = "wire.rs"] mod child;'
+    files = {
+        "src/lib.rs": """
+            mod m { pub struct T; } mod t { pub struct T; } mod u { pub struct T; }
+            #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;
+        """,
+        "src/a.rs": left + load,
+        "src/z.rs": right + load,
+        "src/shared.rs": "pub struct T;",
+        "src/wire.rs": "impl super::T { fn read(&self) {} }",
+    }
+    raws = [parse_source(src.encode(), path) for path, src in files.items()]
+    proj = project_id("paths")
+    locs = [l.id for l in resolution.callable_locations(raws, proj)]
+    assert locs == [n.key["id"] for n in resolution.resolve(raws, proj) if getattr(n, "label", None) == "Method"]
+    if expected:
+        assert len(locs) == 1 and locs[0].endswith(f"/module/{expected}.struct.t.method.read()")
+    else:
+        assert not locs
+
+
+@pytest.mark.parametrize("ordinary", ["mod wire;", '#[path = "wire.rs"] mod wire;'])
+def test_shared_impl_also_checks_the_ordinary_parent(ordinary):
+    files = {
+        "src/lib.rs": "struct T; #[cfg(unix)] " + ordinary + " #[cfg(not(unix))] mod z;",
+        "src/z.rs": 'struct T; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": "use super::T; impl T { fn read(&self) {} }",
+    }
+    raws = [parse_source(src.encode(), path) for path, src in files.items()]
+    proj = project_id("paths")
+    assert not resolution.path_module_aliases(raws[0], proj)  # never alias a module back to itself
+    assert not list(resolution.callable_locations(raws, proj))
+    assert not [n for n in resolution.resolve(raws, proj) if getattr(n, "label", None) == "Method"]
+
+
+def _shared_methods(files):
+    raws = [parse_source(src.encode(), path) for path, src in files.items()]
+    proj = project_id("paths")
+    items = list(resolution.resolve(raws, proj))
+    locs = {l.name: l.id for l in resolution.callable_locations(raws, proj)}
+    assert set(locs.values()) == {n.key["id"] for n in items if getattr(n, "label", None) in ("Method", "Function")
+                                  and n.key["id"].startswith(proj + "/")}
+    edges = {(e.from_key["id"], e.rel_type, e.to_key["id"]) for e in items
+             if getattr(e, "rel_type", None) in ("CALLS", "DEPENDS_ON")}
+    return locs, edges
+
+
+@pytest.mark.parametrize("other", ["t", "u"])
+@pytest.mark.parametrize("binding", ["use super::T;", "use super::*;"])
+def test_shared_child_agreement_for_calls_and_dependencies(other, binding):
+    locs, edges = _shared_methods({
+        "src/lib.rs": """
+            mod unrelated { pub struct T; } mod t { pub struct T; } mod u { pub struct T; }
+            use crate::t::T; #[cfg(unix)] mod wire; #[cfg(not(unix))] mod z;
+        """,
+        "src/z.rs": f'use crate::{other}::T; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": binding + " impl T { pub fn read(&self) {} } pub fn check(t: &T) { t.read(); }",
+    })
+    if other == "u":
+        assert "read" not in locs and not any(frm == locs["check"] for frm, _, _ in edges)
+    else:
+        assert (locs["check"], "CALLS", locs["read"]) in edges
+        assert (locs["check"], "DEPENDS_ON", locs["read"].split(".method.")[0]) in edges
+
+
+@pytest.mark.parametrize("other", ["u8", "u16"])
+def test_shared_type_aliases_compare_specializations(other):
+    locs, edges = _shared_methods({
+        "src/lib.rs": "mod common { pub struct Real<P>(P); } #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;",
+        "src/a.rs": 'type T = crate::common::Real<u8>; #[path = "wire.rs"] mod child;',
+        "src/z.rs": f'type T = crate::common::Real<{other}>; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": "use super::T; impl T { pub fn read(&self) {} } pub fn check(t: &T) { t.read(); }",
+    })
+    if other == "u16":
+        assert "read" not in locs and not any(frm == locs["check"] for frm, _, _ in edges)
+    else:
+        assert "/module/common.struct.real" in locs["read"] and "#impl=" in locs["read"]
+        assert (locs["check"], "CALLS", locs["read"]) in edges
+        for name in ("read", "check"):
+            assert {to.split("/module/")[-1] for frm, rel, to in edges
+                    if frm == locs[name] and rel == "DEPENDS_ON" and ".type." in to} == {"a.type.t", "z.type.t"}
+
+
+@pytest.mark.parametrize("export", ["pub use crate::source::Real as T;", "pub use crate::missing::T;", ""])
+def test_loader_local_reexport_shadows_root(export):
+    load = '#[path = "shared.rs"] mod m; use m::T; #[path = "wire.rs"] mod child;'
+    locs, edges = _shared_methods({
+        "src/lib.rs": """
+            mod m { pub struct T; } mod source { pub struct Real; }
+            #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;
+            fn check(t: &source::Real) { t.read(); }
+        """,
+        "src/a.rs": load, "src/z.rs": load, "src/shared.rs": export,
+        "src/wire.rs": "impl super::T { pub fn read(&self) {} }",
+    })
+    if "Real" in export:
+        assert "/module/source.struct.real.method." in locs["read"]
+        assert (locs["check"], "CALLS", locs["read"]) in edges
+    else:
+        assert "read" not in locs
+
+
+def test_local_alias_of_shared_specialization_tracks_both_loaders():
+    load = 'type T = crate::common::Real<u8>; #[path = "wire.rs"] mod child;'
+    locs, edges = _shared_methods({
+        "src/lib.rs": "mod common { pub struct Real<P>(P); } #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;",
+        "src/a.rs": load, "src/z.rs": load,
+        "src/wire.rs": "type Alias = super::T; impl Alias { pub fn read(&self) {} }",
+    })
+    assert "/module/common.struct.real" in locs["read"] and "#impl=" in locs["read"]
+    assert {to.split("/module/")[-1] for frm, rel, to in edges if frm == locs["read"] and rel == "DEPENDS_ON"} == {
+        "wire.type.alias", "a.type.t", "z.type.t",
+    }
+
+
+@pytest.mark.parametrize("binding", [
+    'type T = (crate::m::T,);',
+    'type T<X> = X;',
+    '#[path = "one.rs"] mod m; #[path = "two.rs"] mod m; use m::T;',
+    'pub use crate::a::T;',
+])
+def test_shared_loaders_abstain_on_uncertain_types(binding):
+    load = binding + '#[path = "wire.rs"] mod child;'
+    locs, _ = _shared_methods({
+        "src/lib.rs": "mod m { pub struct T; } #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;",
+        "src/a.rs": load, "src/z.rs": load, "src/one.rs": "pub struct T;", "src/two.rs": "pub struct T;",
+        "src/wire.rs": "impl super::T { pub fn read(&self) {} }",
+    })
+    assert not locs

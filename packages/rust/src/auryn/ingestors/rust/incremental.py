@@ -512,19 +512,41 @@ def _path_module_caller_files(writer: GraphWriter, proj_id: str, emit_raws, touc
     touched file adds, drops or retargets such a declaration, no id the reference reached need go away:
     pull the callers whose resolution refs name the module, and every referrer of an item in the module
     the declaration loaded before or loads now. The graph is still the pre-edit one here."""
-    before = {(str(declared), str(target)) for _fid, pairs in ro_rows_chunked(
-        writer, "MATCH (f:File) WHERE f.id IN $fids AND f._path_modules IS NOT NULL RETURN f.id, f._path_modules",
-        {"fids": list(touched_fids)}, "fids") for declared, target in (str(p).split("\t", 1) for p in pairs)}
-    after = {pair for raw in emit_raws for pair in resolution.path_module_aliases(raw, proj_id)}
-    changed = before ^ after
-    if not changed and not types_changed:
+    before, after, old_uses, new_uses = set(), set(), set(), set()
+    for pairs, imports in ro_rows_chunked(
+            writer, "MATCH (f:File) WHERE f.id IN $fids "
+            "RETURN f._path_modules, f._path_imports", {"fids": list(touched_fids)}, "fids"):
+        before.update(tuple(str(p).split("\t", 1)) for p in pairs or ())
+        old_uses.update(imports or ())
+    for raw in emit_raws:
+        pairs = resolution.path_module_aliases(raw, proj_id, include_identity=True)
+        after.update(pairs)
+        new_uses.update(resolution._loader_imports(raw, proj_id, pairs))
+    delta = before ^ after
+    # A loader's imports can change a shared child's impl owner even if
+    # the declaration and every type id stayed put. Body-only edits cannot.
+    if not delta and not types_changed and old_uses == new_uses:
         return set()
-    # A missing or ambiguous super::T leaves no edge to follow. Adding a type or
-    # removing a competing candidate can bind T even when the declaration is unchanged.
-    loaded = sorted({target for _, target in (before | after if types_changed else changed)})
+    changed = {(d, t) for d, t in delta if d != t}
+    # An ambiguous impl has no edge to follow. Its parents can agree again
+    # after an edit to the imported type or a retargeted module in its path.
+    # Include ordinary declarations only where another loader aliases the file.
+    prefix = proj_id + "/file/"
+    pairs = {tuple(str(p).split("\t", 1)) for (row,) in writer.ro_query(
+        "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi AND f._path_modules IS NOT NULL "
+        "RETURN f._path_modules", {"lo": prefix, "hi": prefix + chr(0xFFFF)}).result_set for p in row}
+    parents = resolution._path_parents(pairs | after)
+    loaded = {t for _, t in before | after if t in parents}
+    # Re-exports can come from a third module that declares no children.
+    loaded.update(t for t, scopes in parents.items() if len(scopes) > 1)
     out = {str(f) for (f,) in ro_rows_chunked(
         writer, "MATCH (f:File)-[:DEFINES]->(m:Module) WHERE m.id IN $loaded RETURN DISTINCT f.id",
-        {"loaded": loaded}, "loaded")}
+        {"loaded": sorted(loaded)}, "loaded")}
+    # A loader edit can remove a method without changing the impl file.
+    # The normal reverse-dependency pass has already run on the edited files.
+    out |= {str(f) for (f,) in ro_rows_chunked(
+        writer, "MATCH (src:File)-[:DEFINES]->(m:Method)<-[:CALLS]-(caller)<-[:DEFINES]-(f:File) "
+        "WHERE src.id IN $src RETURN DISTINCT f.id", {"src": sorted(out)}, "src")}
     if not changed:
         return out
     # A path call records the module it leads with (`logical::f()`) and the function it names (also for
@@ -592,11 +614,16 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
     it (a renamed or removed alias's methodless impl must lose its edge too)."""
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     defs = [d for raw in emit_raws for d in _rust_type_defs(raw, proj_id)]
-    alias_ids = {tid for tid, kind, _ in defs if kind == "TypeAlias"}
     emit_file_ids = [ids.file_id(proj_id, raw.path) for raw in emit_raws]
-    alias_ids |= {str(aid) for (aid,) in ro_rows_chunked(
-        writer, "MATCH (f:File)-[:DEFINES]->(a:TypeAlias) WHERE f.id IN $fids RETURN a.id",
-        {"fids": emit_file_ids}, "fids")}
+    # A specialization or right-hand side can change while its alias id survives.
+    # If a shared impl was previously ambiguous, it has no DEPENDS_ON edge yet.
+    prior_aliases = {(str(aid), rhs or "", spec or "") for aid, rhs, spec in ro_rows_chunked(
+        writer, "MATCH (f:File)-[:DEFINES]->(a:TypeAlias) WHERE f.id IN $fids "
+        "RETURN a.id, a.aliased, a.alias_specialization", {"fids": emit_file_ids}, "fids")}
+    aliases = {(ids.type_id(sid, rt.kind, rt.name, rt.type_parameters), rt.aliased, rt.alias_specialization)
+               for raw in emit_raws for scope, sid, _ in resolution.iter_scopes(raw, _crate_id_of(raw, proj_id))
+               for rt in scope.types if rt.kind == "TypeAlias"}
+    alias_ids = {tid for tid, _, _ in prior_aliases | aliases}
     out: set[str] = set()
     added_any = []
     if defs:
@@ -640,7 +667,7 @@ def _rust_displaced_caller_files(writer: GraphWriter, proj_id: str, emit_raws, r
     out |= _unknown_receiver_caller_files(writer, proj_id, emit_raws, touched)
     out |= _same_name_rebind_files(writer, proj_id, emit_raws)
     out |= _path_module_caller_files(writer, proj_id, emit_raws, touched,
-                                     types_changed=bool(added_any or removed_types))
+                                     types_changed=bool(added_any or removed_types or prior_aliases != aliases))
     if not alias_ids:
         return out
     # Follow each alias's (old) chain to the concrete types it named; collect their impl files.
@@ -699,13 +726,20 @@ def _hashable(v):
     return tuple(v) if isinstance(v, list) else v
 
 
-def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], names: set[str]) -> resolution.RustGraphIndex:
+def package_editions(writer, proj_id):
+    prefix = ids.package_id(proj_id, "")
+    return {str(pid)[len(prefix):].lstrip("/").lower(): edition for pid, edition in writer.ro_query(
+        "MATCH (:Project {id: $id})-[:HAS_PACKAGE]->(p:Package) RETURN p.id, p.edition",
+        {"id": proj_id}).result_set}
+
+
+def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], names: set[str], *, editions=None) -> resolution.RustGraphIndex:
     """Reconstruct Rust's resolution tables from the graph for every file EXCEPT `exclude_keys` (the
     emit + removed set), so `resolve_incremental` resolves an emit file's cross-module/crate refs
     without re-parsing the project. Types come back as lightweight stubs (id/kind/name + fields, the
     last so an emit `impl` method on a non-emit receiver can still resolve field-typed calls). Every
     query is an id-index seek (File range) or an id-IN seek over the surviving file set."""
-    idx = resolution.RustGraphIndex()
+    idx = resolution.RustGraphIndex(editions=package_editions(writer, proj_id) if editions is None else editions)
     lo, hi = proj_id + "/", proj_id + "/" + chr(0xFFFF)
     exclude_file_ids = {ids.file_id(proj_id, k) for k in exclude_keys}
     seed_file_ids = [
@@ -797,22 +831,25 @@ def read_rust_index(writer: GraphWriter, proj_id: str, exclude_keys: set[str], n
     # Project MODULE segments declared by surviving files, so the `_external_path` guard recognizes an
     # intra-project module declared outside the emit set (a `mod x` in a non-emit file) and drops `x::f()`
     # instead of materializing a stale extern placeholder the full path never creates (incremental != full).
-    for (mname,) in ro_rows_chunked(
-        writer, "MATCH (file:File)-[:DEFINES]->(m:Module) WHERE file.id IN $fids RETURN DISTINCT m.name",
+    for mid, mname in ro_rows_chunked(
+        writer, "MATCH (file:File)-[:DEFINES]->(m:Module) WHERE file.id IN $fids RETURN DISTINCT m.id, m.name",
         {"fids": seed_file_ids}, "fids",
     ):
+        idx.module_ids.add(str(mid))
         if mname is not None:
             idx.project_module_names.add(str(mname))
     idx.crate_names = resolution._crate_names(fid[len(proj_id) + len("/file/"):] for fid in seed_file_ids)
     # The surviving files' `#[path]` module declarations, so an emit file's `logical::f()` reads the
     # file the declaration loads as in a full ingest (resolution `path_module_aliases`).
     seeded = set(seed_file_ids)
-    for fid, pairs in writer.ro_query(
-        "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi AND f._path_modules IS NOT NULL "
-        "RETURN f.id, f._path_modules", {"lo": lo, "hi": hi},
+    for fid, pairs, imports in writer.ro_query(
+        "MATCH (f:File) WHERE f.id >= $lo AND f.id < $hi "
+        "AND (f._path_modules IS NOT NULL OR f._path_imports IS NOT NULL) "
+        "RETURN f.id, f._path_modules, f._path_imports", {"lo": lo, "hi": hi},
     ).result_set:
         if str(fid) in seeded:
-            idx.path_modules.extend(tuple(str(p).split("\t", 1)) for p in pairs)
+            idx.path_modules.extend(tuple(str(p).split("\t", 1)) for p in pairs or ())
+            idx.path_imports.extend(imports or ())
     return idx
 
 
