@@ -621,3 +621,99 @@ def test_shared_impl_also_checks_the_ordinary_parent(ordinary):
     assert not resolution.path_module_aliases(raws[0], proj)  # never alias a module back to itself
     assert not list(resolution.callable_locations(raws, proj))
     assert not [n for n in resolution.resolve(raws, proj) if getattr(n, "label", None) == "Method"]
+
+
+def _shared_methods(files):
+    raws = [parse_source(src.encode(), path) for path, src in files.items()]
+    proj = project_id("paths")
+    items = list(resolution.resolve(raws, proj))
+    locs = {l.name: l.id for l in resolution.callable_locations(raws, proj)}
+    assert set(locs.values()) == {n.key["id"] for n in items if getattr(n, "label", None) in ("Method", "Function")
+                                  and n.key["id"].startswith(proj + "/")}
+    edges = {(e.from_key["id"], e.rel_type, e.to_key["id"]) for e in items
+             if getattr(e, "rel_type", None) in ("CALLS", "DEPENDS_ON")}
+    return locs, edges
+
+
+@pytest.mark.parametrize("other", ["t", "u"])
+@pytest.mark.parametrize("binding", ["use super::T;", "use super::*;"])
+def test_shared_child_agreement_for_calls_and_dependencies(other, binding):
+    locs, edges = _shared_methods({
+        "src/lib.rs": """
+            mod unrelated { pub struct T; } mod t { pub struct T; } mod u { pub struct T; }
+            use crate::t::T; #[cfg(unix)] mod wire; #[cfg(not(unix))] mod z;
+        """,
+        "src/z.rs": f'use crate::{other}::T; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": binding + " impl T { pub fn read(&self) {} } pub fn check(t: &T) { t.read(); }",
+    })
+    if other == "u":
+        assert "read" not in locs and not any(frm == locs["check"] for frm, _, _ in edges)
+    else:
+        assert (locs["check"], "CALLS", locs["read"]) in edges
+        assert (locs["check"], "DEPENDS_ON", locs["read"].split(".method.")[0]) in edges
+
+
+@pytest.mark.parametrize("other", ["u8", "u16"])
+def test_shared_type_aliases_compare_specializations(other):
+    locs, edges = _shared_methods({
+        "src/lib.rs": "mod common { pub struct Real<P>(P); } #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;",
+        "src/a.rs": 'type T = crate::common::Real<u8>; #[path = "wire.rs"] mod child;',
+        "src/z.rs": f'type T = crate::common::Real<{other}>; #[path = "wire.rs"] mod child;',
+        "src/wire.rs": "use super::T; impl T { pub fn read(&self) {} } pub fn check(t: &T) { t.read(); }",
+    })
+    if other == "u16":
+        assert "read" not in locs and not any(frm == locs["check"] for frm, _, _ in edges)
+    else:
+        assert "/module/common.struct.real" in locs["read"] and "#impl=" in locs["read"]
+        assert (locs["check"], "CALLS", locs["read"]) in edges
+        for name in ("read", "check"):
+            assert {to.split("/module/")[-1] for frm, rel, to in edges
+                    if frm == locs[name] and rel == "DEPENDS_ON" and ".type." in to} == {"a.type.t", "z.type.t"}
+
+
+@pytest.mark.parametrize("export", ["pub use crate::source::Real as T;", "pub use crate::missing::T;", ""])
+def test_loader_local_reexport_shadows_root(export):
+    load = '#[path = "shared.rs"] mod m; use m::T; #[path = "wire.rs"] mod child;'
+    locs, edges = _shared_methods({
+        "src/lib.rs": """
+            mod m { pub struct T; } mod source { pub struct Real; }
+            #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;
+            fn check(t: &source::Real) { t.read(); }
+        """,
+        "src/a.rs": load, "src/z.rs": load, "src/shared.rs": export,
+        "src/wire.rs": "impl super::T { pub fn read(&self) {} }",
+    })
+    if "Real" in export:
+        assert "/module/source.struct.real.method." in locs["read"]
+        assert (locs["check"], "CALLS", locs["read"]) in edges
+    else:
+        assert "read" not in locs
+
+
+def test_local_alias_of_shared_specialization_tracks_both_loaders():
+    load = 'type T = crate::common::Real<u8>; #[path = "wire.rs"] mod child;'
+    locs, edges = _shared_methods({
+        "src/lib.rs": "mod common { pub struct Real<P>(P); } #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;",
+        "src/a.rs": load, "src/z.rs": load,
+        "src/wire.rs": "type Alias = super::T; impl Alias { pub fn read(&self) {} }",
+    })
+    assert "/module/common.struct.real" in locs["read"] and "#impl=" in locs["read"]
+    assert {to.split("/module/")[-1] for frm, rel, to in edges if frm == locs["read"] and rel == "DEPENDS_ON"} == {
+        "wire.type.alias", "a.type.t", "z.type.t",
+    }
+
+
+@pytest.mark.parametrize("binding", [
+    'type T = (crate::m::T,);',
+    'type T<X> = X;',
+    '#[path = "one.rs"] mod m; #[path = "two.rs"] mod m; use m::T;',
+    'pub use crate::a::T;',
+])
+def test_shared_loaders_abstain_on_uncertain_types(binding):
+    load = binding + '#[path = "wire.rs"] mod child;'
+    locs, _ = _shared_methods({
+        "src/lib.rs": "mod m { pub struct T; } #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;",
+        "src/a.rs": load, "src/z.rs": load, "src/one.rs": "pub struct T;", "src/two.rs": "pub struct T;",
+        "src/wire.rs": "impl super::T { pub fn read(&self) {} }",
+    })
+    assert not locs

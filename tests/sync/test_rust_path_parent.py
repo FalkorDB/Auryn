@@ -182,3 +182,119 @@ def test_shared_impl_rechecks_ordinary_and_retargeted_loaders(tmp_path, falkordb
     walk_and_assert(falkordb_connection, repo, tmp_path / "cache",
                     [first, split, first, ordinary, edit, ordinary, first],
                     project="impl-retarget", label="Rust shared loader declarations", check_hop=check)
+
+
+def test_shared_impl_revisits_untouched_callers(tmp_path, falkordb_connection):
+    repo = GitRepo.init(tmp_path / "repo")
+    load = 'use crate::t::T; #[path = "wire.rs"] mod child;'
+    first = repo.write({
+        "src/lib.rs": "mod t { pub struct T; } mod alt { pub struct T; } #[cfg(unix)] mod a; #[cfg(not(unix))] mod z; mod caller;",
+        "src/a.rs": load, "src/z.rs": load, "src/wire.rs": "impl super::T { pub fn read(&self) {} }",
+        "src/caller.rs": "pub fn check(t: &crate::t::T) { t.read(); }",
+    }).commit("caller reaches shared impl")
+    split = repo.write({"src/z.rs": load.replace("::t::", "::alt::")}).commit("change only a loader import")
+
+    def check(graph, ref):
+        rows = graph.ro_query("MATCH (:Function {name:'check'})-[:CALLS]->(m:Method) RETURN m.id").result_set
+        if ref == first:
+            assert len(rows) == 1 and rows[0][0].endswith("/module/t.struct.t.method.read()")
+        else:
+            # No stale project edge. The differential also checks the full
+            # pass's unresolved placeholder and the caller's metadata.
+            assert len(rows) == 1 and rows[0][0].startswith("extern://")
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, split, first],
+                    project="shared-call", label="Rust shared impl caller", check_hop=check)
+
+
+def test_loader_use_edition_and_manifest_only_edit(tmp_path, falkordb_connection):
+    repo = GitRepo.init(tmp_path / "repo")
+    pkg = '[package]\nname = "editions"\nversion = "0.1.0"\n'
+    load = 'mod m { pub struct T; } use m::T; #[path = "wire.rs"] mod child;'
+    first = repo.write({
+        "Cargo.toml": pkg + 'edition = "2015"\n',
+        "src/lib.rs": "mod m { pub struct T; } #[cfg(unix)] mod a; #[cfg(not(unix))] mod z;",
+        "src/a.rs": load, "src/z.rs": load, "src/wire.rs": "impl super::T { pub fn read(&self) {} }",
+    }).commit("2015 root")
+    edit = repo.write({"src/wire.rs": "impl super::T { pub fn read(&self) { } }"}).commit("seed the loaders")
+    modern = repo.write({"Cargo.toml": pkg + 'edition = "2021"\n\n'}).commit("local modules now disagree")
+    implicit = repo.write({"Cargo.toml": pkg}).commit("omitted edition defaults to 2015")
+
+    def check(graph, ref):
+        rows = graph.ro_query("MATCH (m:Method {name:'read'}) RETURN m.id").result_set
+        if ref == modern:
+            assert not rows
+        else:
+            assert len(rows) == 1 and rows[0][0].endswith("/module/m.struct.t.method.read()")
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, edit, modern, implicit, modern, first],
+                    project="shared-edition", label="Rust loader edition", check_hop=check)
+
+
+def test_shared_reexport_only_change(tmp_path, falkordb_connection):
+    repo = GitRepo.init(tmp_path / "repo")
+    load = '#[path = "shared.rs"] mod m; use m::T; #[path = "wire.rs"] mod child;'
+    wire = "use super::T; impl T { pub fn read(&self) {} } pub fn check(t: &T) { t.read(); }"
+    first = repo.write({
+        "src/lib.rs": "mod m { pub struct T; } mod t { pub struct Real; } mod alt { pub struct Real; } mod a; mod z;",
+        "src/a.rs": load, "src/z.rs": load, "src/shared.rs": "pub use crate::t::Real as T;",
+        "src/wire.rs": wire, "src/unrelated.rs": "pub fn unrelated() {}",
+    }).commit("shared re-export")
+    edit = repo.write({"src/wire.rs": wire + "\n"}).commit("read the export from the seed")
+    other = repo.write({"src/shared.rs": "pub use crate::alt::Real as T;"}).commit("retarget export only")
+    gone = repo.write({"src/shared.rs": ""}).commit("remove the re-export")
+
+    def check(graph, ref):
+        rows = graph.ro_query("MATCH (:Function {name:'check'})-[:CALLS]->(m:Method) RETURN m.id").result_set
+        if ref == gone:
+            assert not rows
+        else:
+            expected = "alt" if ref == other else "t"
+            assert len(rows) == 1 and rows[0][0].endswith(f"/module/{expected}.struct.real.method.read()")
+
+    reports = walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, edit, other, gone, first],
+                              project="shared-export", label="Rust shared re-export", check_hop=check)
+    assert lang_report(reports[1], "rust").result.files_parsed == 1
+
+
+def test_shared_alias_retarget_without_id_change(tmp_path, falkordb_connection):
+    repo = GitRepo.init(tmp_path / "repo")
+    load = 'type T = crate::common::Real<u8>; #[path = "wire.rs"] mod child;'
+    first = repo.write({
+        "src/lib.rs": "mod common { pub struct Real<P>(P); } mod a; mod z;",
+        "src/a.rs": load, "src/z.rs": load,
+        "src/wire.rs": "use super::T; impl T { pub fn read(&self) {} } pub fn check(t: &T) { t.read(); }",
+    }).commit("alias agreement")
+    split = repo.write({"src/z.rs": load.replace("u8", "u16")}).commit("change one specialization")
+
+    def check(graph, ref):
+        rows = graph.ro_query("MATCH (:Function {name:'check'})-[:CALLS]->(m:Method) RETURN m.id").result_set
+        if ref == first:
+            assert len(rows) == 1 and "#impl=" in rows[0][0]
+        else:
+            assert not rows
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, split, first],
+                    project="shared-alias", label="Rust shared alias", check_hop=check)
+
+
+def test_new_package_uses_its_own_edition_on_resync(tmp_path, falkordb_connection):
+    repo = GitRepo.init(tmp_path / "repo")
+    first = repo.write({"src/lib.rs": "fn existing() {}"}).commit("no manifest at root")
+    load = 'mod m { pub struct T; } use m::T; #[path = "wire.rs"] mod child;'
+    added = repo.write({
+        "old/Cargo.toml": '[package]\nname = "old"\nversion = "0.1.0"\nedition = "2015"\n',
+        "old/src/lib.rs": "mod m { pub struct T; } mod a; mod z;",
+        "old/src/a.rs": load, "old/src/z.rs": load,
+        "old/src/wire.rs": "impl super::T { pub fn read(&self) {} }",
+    }).commit("add a Rust 2015 package")
+
+    def check(graph, ref):
+        rows = graph.ro_query("MATCH (m:Method {name:'read'}) RETURN m.id").result_set
+        if ref == added:
+            assert len(rows) == 1 and rows[0][0].endswith("/module/m.struct.t.method.read()")
+        else:
+            assert not rows
+
+    walk_and_assert(falkordb_connection, repo, tmp_path / "cache", [first, added, first],
+                    project="new-package", label="Rust new package edition", check_hop=check)

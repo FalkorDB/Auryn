@@ -1074,7 +1074,10 @@ def parse_source(source: bytes, path_label: str) -> RawFile:
             elif t == "mod_item":
                 target.modules.append(build_module(child, in_test))
             elif t == "use_declaration" and hasattr(target, "uses"):
-                target.uses.extend(_expand_use(fieldn(child, "argument")))
+                paths = _expand_use(fieldn(child, "argument"))
+                target.uses.extend(paths)
+                if visibility(child) != "private":
+                    target.reexports.extend(paths)
 
     def _expand_use(argument) -> list[str]:
         """Flatten use trees to qualified paths, keeping aliases and glob markers."""

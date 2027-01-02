@@ -16,7 +16,8 @@ from __future__ import annotations
 import itertools
 import logging
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from functools import partial
 
 from auryn.core.parallel import parse_blobs_ordered
 from auryn.core.graph_model import GraphNode
@@ -96,9 +97,10 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
     # fully re-analyzes (rust-analyzer is whole-crate), like C#'s Roslyn. When a prior graph exists at a
     # different, reachable commit, move it by processing only the git diff + its graph-derived blast
     # radius instead of recomputing the whole tree. Any failure falls back to the full recompute below.
+    editions = {p.dir.lower(): p.edition for p in cargo_model.packages}
     if engine == "treesitter" and current_sha and current_sha != target_sha:
         incr = _route(writer, source, target_sha, ref, current_sha,
-                      project_name=project_name, repo_uri=repo_uri)
+                      project_name=project_name, repo_uri=repo_uri, editions=editions)
         if incr is not None:
             # A fast incremental resync degrades a deep graph (changed callables get name-resolution,
             # unchanged ones keep their deep edges), so stamp depth="fast" -- else a later deep phase
@@ -128,7 +130,7 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
     project_node = _project_node(proj_id, project_name, repo_uri, target_sha, ref, "fast")
 
     def make_target():  # re-iterable: stream_apply runs it once for nodes, once for edges
-        return itertools.chain([project_node], resolution.resolve(files, proj_id))
+        return itertools.chain([project_node], resolution.resolve(files, proj_id, editions=editions))
 
     result = _apply(writer, proj_id, make_target, target_sha, started, files_parsed=len(files))
     _reconcile_cargo(writer, proj_id, cargo_model)
@@ -137,7 +139,7 @@ def sync_at(writer, source, target_sha: str, project_name: str, repo_uri: str, r
 
 def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_name: str, repo_uri: str,
                   ref: str | None, started: float, *, is_upgrade: bool, entry_sha,
-                  cargo_model=None) -> "SyncStats | None":
+                  cargo_model) -> "SyncStats | None":
     """Deep pass: resolve CALLS precisely via rust-analyzer's SCIP index, layered over the fast pass's
     structural subgraph (same node ids). Returns None (caller falls back to tree-sitter) if rust-analyzer
     can't run. The overlay is SURGICAL -- it only touches the callables SCIP actually analyzed
@@ -181,7 +183,8 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
             return SyncStats(commit_sha=live or target_sha, elapsed_seconds=time.monotonic() - started)
         return None
 
-    locations = resolution.callable_locations(files, proj_id)
+    editions = {p.dir.lower(): p.edition for p in cargo_model.packages}
+    locations = resolution.callable_locations(files, proj_id, editions=editions)
     # DELIBERATELY un-gated (no require_call_site / require_syntactic_call), like C++ (#840) -- the last
     # language decision in the SCIP deep v2 line/column-precise arc (#802). The line/column gate DROPS a
     # SCIP-resolved reference when the fast parse recorded no syntactic call at that (name, line)/position
@@ -204,7 +207,7 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
 
     def make_target():  # a GENERATOR (not a materialized list) -- preserves stream_apply's bounded memory
         yield project_node
-        for item in resolution.resolve(files, proj_id):
+        for item in resolution.resolve(files, proj_id, editions=editions):
             if _is_name_calls_edge(item):
                 if should_drop_name_edge(item, deep, loc_by_id):
                     continue  # deep identified this call -> drop the fast name-edge (deep edge replaces it)
@@ -215,8 +218,6 @@ def _deep_sync_at(writer, source, target_sha: str, files, proj_id: str, project_
                 yield item  # structure, external CALLS, uncovered callables pass through
         yield from deep.edges
 
-    if cargo_model is None:
-        cargo_model = _read_cargo_model(source, target_sha)
     verify_snapshot(source)  # the engine read the live tree: re-check before the freshness guard and the write
     # Freshness guard before the write (see `moved`): discard a stale revision rather than clobber a
     # newer one. Narrows but doesn't fully close the write-time TOCTOU -- a transactional conditional
@@ -265,15 +266,21 @@ def _set_unresolved(node: GraphNode, count: int) -> GraphNode:
     return GraphNode(node.label, node.key, {**node.properties, "unresolved_calls": count})
 
 
-def _route(writer, source, target_sha, ref, current_sha, *, project_name, repo_uri) -> "SyncStats | None":
+def _route(writer, source, target_sha, ref, current_sha, *, project_name, repo_uri, editions) -> "SyncStats | None":
     """Attempt an incremental resync via the shared engine's git routing; return SyncStats or None
     to fall back to the full recompute. RUST_SPEC sets `provenance_rels`, so route_incremental
     dispatches to the authored-shared engine (incremental_sync_authored)."""
     from auryn.core.incremental_scoped import route_incremental
-    from auryn.ingestors.rust.incremental import RUST_SPEC
+    from auryn.ingestors.rust.incremental import RUST_SPEC, package_editions, read_rust_index
 
+    # Switching an existing package's edition can rebind imports in unchanged
+    # Rust files. A newly added package has no prior graph metadata to seed.
+    before = package_editions(writer, project_id(project_name))
+    if any(edition != editions.get(directory) for directory, edition in before.items()):
+        return None
+    spec = replace(RUST_SPEC, read_index=partial(read_rust_index, editions=editions))
     s = route_incremental(
-        writer, RUST_SPEC, source, target_sha, ref, current_sha,
+        writer, spec, source, target_sha, ref, current_sha,
         project_name=project_name, repo_uri=repo_uri, logger=logger,
     )
     if s is None:

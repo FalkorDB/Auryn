@@ -175,6 +175,7 @@ class RawModule:
     source: str = ""
     line_start: int = 0
     line_end: int = 0
+    reexports: list[str] = field(default_factory=list)
 
 
 @dataclass
@@ -190,3 +191,4 @@ class RawFile:
     functions: list[RawFunction] = field(default_factory=list)
     consts: list[RawConst] = field(default_factory=list)
     modules: list[RawModule] = field(default_factory=list)
+    reexports: list[str] = field(default_factory=list)

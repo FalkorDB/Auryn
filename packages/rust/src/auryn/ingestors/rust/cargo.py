@@ -204,7 +204,9 @@ def parse_manifest(dir_path: str, data: bytes) -> PackageManifest:
         m.version = _as_str(pkg.get("version"))
         # edition can be `edition = "2021"` or `edition.workspace = true` (inherited) -- capture the
         # literal form; inheritance is resolved by the reconcile against the workspace root.
-        m.edition = _as_str(pkg.get("edition"))
+        # Cargo defaults to 2015 when omitted. Only an explicit workspace
+        # inheritance request should pick up the workspace edition below.
+        m.edition = _as_str(pkg.get("edition", "2015"))
 
     ws = doc.get("workspace")
     if isinstance(ws, dict):
